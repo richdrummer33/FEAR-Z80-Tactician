@@ -24,6 +24,8 @@ on:
       - "tools/polar_baked_composite.[ch]"
       - "tools/room_mesh_bake.[ch]"
       - "tools/room_bundle_poc_gen.c"
+      - "tools/glb_rmb/**"
+      - "assets/gg-hero/hunyuan_diorama_vertical_112-optimized.glb"
       - "tests/**"
   workflow_dispatch:
 
@@ -36,6 +38,16 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     env:
+      # The three material families are MEASURED out of this asset's texture.
+      # Not the classic statue (FullDoomguyclassic-single-notex.glb), which
+      # carries no material information at all and whose families have to be
+      # authored -- it currently has two, so three stops x three materials is
+      # not a configuration it can express without a third authored region.
+      ASSET: assets/gg-hero/hunyuan_diorama_vertical_112-optimized.glb
+      IMPORT: >-
+        --name doomguy --up y --height 12.2
+        --visual-tris 5200 --shadow-tris 200 --recess-radius 0.5
+        --hue-families 3
       LOCK: >-
         -DROOM_BUNDLE_DOOMGUY_GENERATED
         -DROOM_BUNDLE_DOOMGUY_FLOOR_MOUNT=1
@@ -51,6 +63,8 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m pip install --user pillow pytest
+          cd tools/glb_rmb
+          npm install --no-audit --no-fund
 
       - name: Unit tests
         run: |
@@ -60,6 +74,26 @@ jobs:
           cc $WARN tools/polar_baked_composite.c tools/room_mesh_bake.c \
             tests/test_rmb_shadow_map.c -lm -o build/lock/test-shadow
           build/lock/test-shadow
+
+      - name: Import the statue, and check it really has three materials
+        run: |
+          set -euo pipefail
+          mkdir -p tools/generated build/lock
+          node --max-old-space-size=6144 tools/glb_rmb/convert.mjs "$ASSET" \
+            tools/generated/doomguy_mesh.inc $IMPORT > build/lock/import.json
+          python3 - <<'PY'
+          import json
+          p = json.load(open("build/lock/import.json"))["palette"]
+          # Three families is the premise of the whole palette result, and here
+          # it is measured rather than authored, so it can move if the importer
+          # or the clustering changes. If this asset ever comes back with two,
+          # the 19-colour universe below is not the one that was solved.
+          assert p["source"]["albedoTexture"] is True, p["source"]
+          assert p["requestedFamilies"] == 3 and p["families"] == 3, p
+          assert p["layout"] == "family-split", p["layout"]
+          print("measured %d families from the texture (%d vertices)"
+                % (p["families"], p["source"]["vertices"]))
+          PY
 
       - name: Measure the lattice in the locked configuration
         run: |

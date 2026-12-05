@@ -2,10 +2,25 @@
 
 ## What this settles
 
-The classic Doomguy statue can be drawn **entirely in the background plane**,
-in **three material colours** with **three shade stops each**, over the full
+A three-material statue can be drawn **entirely in the background plane**, in
+**three material colours** with **three shade stops each**, over the full
 free-walk lattice, with no cell violating the hardware's one-palette-per-cell
 rule. `assets/gg-hero/doomguy-bg-palettes.json` holds the result.
+
+### Which statue
+
+Measured on `hunyuan_diorama_vertical_112-optimized.glb`, whose three
+materials are measured out of its texture. **Not** the classic statue
+(`FullDoomguyclassic-single-notex.glb`): that asset carries no material
+information whatsoever, so its families are authored in
+`FullDoomguyclassic-regions.json`, and there are currently two of them.
+
+This matters for what transfers and what does not. The palette result is about
+the colour *budget* -- families x stops, plus the room's ten abstract colours
+-- so it holds for any asset that can supply three families. The classic
+statue needs a third authored region before it is one of them, and the exact
+drop-sets below would then want re-solving against its own geometry, since
+which cells put green next to a lit floor is a question about shape.
 
 ## Why the background plane at all
 

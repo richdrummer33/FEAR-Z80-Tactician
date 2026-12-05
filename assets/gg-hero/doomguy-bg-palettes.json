@@ -17,6 +17,17 @@
     "optimum, not an annealing result."
   ],
   "config": {
+    "asset": "assets/gg-hero/hunyuan_diorama_vertical_112-optimized.glb",
+    "asset_note": [
+      "The three material families are measured out of this asset's texture.",
+      "The classic statue (FullDoomguyclassic-single-notex.glb) carries no",
+      "material information at all, so its families are authored in",
+      "FullDoomguyclassic-regions.json and there are currently two of them.",
+      "The palette result here is about the colour BUDGET, which depends only",
+      "on families x stops plus the room alphabet, so it transfers to any",
+      "asset that can supply three families -- but the classic statue needs a",
+      "third authored region before it is one of them."
+    ],
     "families": 3,
     "ramp_stops": 3,
     "statue_unlit": true,
