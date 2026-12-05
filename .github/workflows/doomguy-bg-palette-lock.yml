@@ -136,7 +136,7 @@ jobs:
           grep -q '^EXACT_BG_PALETTES colours=19 unsatisfied=3 total=86400$' \
             build/lock/exact.txt
           python3 - <<'PY'
-          import json
+          import json, os
           cfg = json.load(open("assets/gg-hero/doomguy-bg-palettes.json"))
           m = cfg["measured"]
           # The file quotes the optimum, so the file has to agree with it.
@@ -144,10 +144,19 @@ jobs:
           assert m["fit_after_substitution"] == 3, m
           assert m["unsatisfied"] == 0, m
           assert m["cells"] == 86400 and m["states"] == 240, m
-          assert cfg["config"] == {"families": 3, "ramp_stops": 3,
-                                   "statue_unlit": True, "grounding": True,
-                                   "floor_mount": True}, cfg["config"]
-          print("committed file agrees with the solved optimum")
+          # Checked key by key rather than as one dict: the block carries
+          # prose alongside the settings, and a comparison against a literal
+          # fails the build for an added note, which is not a regression.
+          want = {"families": 3, "ramp_stops": 3, "statue_unlit": True,
+                  "grounding": True, "floor_mount": True}
+          for k, v in want.items():
+              assert cfg["config"].get(k) == v, (k, cfg["config"].get(k), v)
+          # The asset is the one half of the config that cannot be read off the
+          # defines, so it is pinned to what this workflow actually imported --
+          # the numbers above describe that mesh and no other.
+          assert cfg["config"]["asset"] == os.environ["ASSET"], cfg["config"]["asset"]
+          print("committed file agrees with the solved optimum, for %s"
+                % cfg["config"]["asset"])
           PY
 
       - name: The statue-unlit sweep is doing real work
