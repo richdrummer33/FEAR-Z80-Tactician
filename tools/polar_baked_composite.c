@@ -1816,6 +1816,31 @@ static uint8_t g_probe_last[TSP_MAP_CELLS];
  * 180-pattern VRAM pools, so a state needing more than that cannot be shown
  * however cheap the whole-lattice vocabulary is. */
 static uint16_t g_probe_frame_max; static uint32_t g_probe_frame_sum;
+/*
+ * Per-cell requirement as a set of ABSTRACT COLOURS rather than byte values,
+ * which is what the palette assignment problem is actually over. A byte means
+ * different things in the two palettes (v is the ambient colour of v in
+ * palette 0 and the lit colour of v in palette 1), so counting bytes would
+ * conflate colours that have to coexist.
+ *
+ *   id  0..7    ambient colour of semantic v
+ *   id  8..15   lit colour of semantic v
+ *   id 16..     hero colour, (family*5 + shade)*2 + lit
+ */
+#define PROBE_ID_HERO 16u
+static FILE *g_probe_sets;
+static uint64_t g_probe_set_key[PROBE_HASH];
+static uint32_t g_probe_set_cnt[PROBE_HASH];
+static uint32_t g_probe_set_n;
+static void probe_set_add(uint64_t m){
+    uint32_t pos=(uint32_t)((m*UINT64_C(0x9e3779b97f4a7c15))&(PROBE_HASH-1u)),i;
+    for(i=0u;i<PROBE_HASH;++i){
+        if(!g_probe_set_cnt[pos]){g_probe_set_key[pos]=m;g_probe_set_cnt[pos]=1u;
+                                  ++g_probe_set_n;return;}
+        if(g_probe_set_key[pos]==m){++g_probe_set_cnt[pos];return;}
+        pos=(pos+1u)&(PROBE_HASH-1u);
+    }
+}
 
 static void probe_pat_add(uint64_t h){
     uint32_t pos=(uint32_t)(h&(PROBE_HASH-1u)),i;
@@ -1843,6 +1868,13 @@ void tsp_host_composite_palette_probe_begin(uint8_t hero_sid,uint8_t families){
     if(!g_probe_pat)die("probe pattern table allocation failed");
     g_probe_pat_n=0u;
     g_probe_frame_max=0u;g_probe_frame_sum=0u;
+    memset(g_probe_set_key,0,sizeof(g_probe_set_key));
+    memset(g_probe_set_cnt,0,sizeof(g_probe_set_cnt));
+    g_probe_set_n=0u;
+    {   const char *sp=getenv("ROOM_BUNDLE_PALETTE_SETS");
+        if(sp){g_probe_sets=fopen(sp,"w");
+               if(!g_probe_sets)die("cannot open palette set dump");}
+    }
 }
 
 void tsp_host_composite_palette_probe_frame(void){
@@ -1856,7 +1888,7 @@ void tsp_host_composite_palette_probe_frame(void){
         uint8_t seen_hero[16],seen_room[16];
         uint8_t i,hero_n=0u,room_n=0u,total;
         uint16_t attr;
-        uint64_t h;
+        uint64_t h,mask=0u;
         /* Room side is measured through the SAME encode the exporter uses,
          * so a cell straddling a light/shadow edge is counted as needing both
          * the lit value and its v+7 ambient alias -- which is what the
@@ -1878,10 +1910,18 @@ void tsp_host_composite_palette_probe_frame(void){
                 v=(uint8_t)(1u+fam*SHADE_RAMP_LEN+rp);
                 recoded[i]=v;
                 if(v<16u&&!seen_hero[v]){seen_hero[v]=1u;++hero_n;}
+                {   uint8_t lit=(uint8_t)(g_lit[cell][i]&&
+                                light_reactive(g_cells[cell][i]));
+                    mask|=UINT64_C(1)<<(PROBE_ID_HERO+
+                         (uint64_t)((fam*SHADE_RAMP_LEN+rp)*2u+lit));
+                }
             }else{
                 uint8_t v=encoded[i];
+                uint8_t raw=g_cells[cell][i];
+                uint8_t lit=(uint8_t)(g_lit[cell][i]&&light_reactive(raw));
                 recoded[i]=v;
                 if(v<16u&&!seen_room[v]){seen_room[v]=1u;++room_n;}
+                if(raw<8u)mask|=UINT64_C(1)<<(lit?(8u+raw):raw);
             }
         }
 
@@ -1900,6 +1940,7 @@ void tsp_host_composite_palette_probe_frame(void){
             if(total>g_probe_worst)g_probe_worst=total;
         }
         g_probe_last[cell]=total;
+        probe_set_add(mask);
         canonicalize(recoded,canon,&attr);
         h=fnv64(canon);
         if(!h)h=1u;
@@ -1926,6 +1967,16 @@ int tsp_host_composite_palette_probe_write_cells(const char *path){
 
 void tsp_host_composite_palette_probe_report(void){
     uint8_t k;
+    if(g_probe_sets){
+        uint32_t i;
+        for(i=0u;i<PROBE_HASH;++i)if(g_probe_set_cnt[i])
+            fprintf(g_probe_sets,"%llu %u\n",
+                    (unsigned long long)g_probe_set_key[i],
+                    (unsigned)g_probe_set_cnt[i]);
+        fclose(g_probe_sets);g_probe_sets=(FILE *)0;
+        printf("PALETTE_PROBE_SETS families=%u distinct_requirement_sets=%u\n",
+               (unsigned)g_probe_families,(unsigned)g_probe_set_n);
+    }
     uint32_t cum=0u;
     if(!g_probe_on)return;
     printf("PALETTE_PROBE families=%u frames=%u cells=%u "
