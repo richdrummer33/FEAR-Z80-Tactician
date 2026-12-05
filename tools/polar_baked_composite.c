@@ -151,6 +151,24 @@ static uint8_t g_ready;
 static uint16_t g_hw_tile_limit=HW_TILES;
 
 /*
+ * An owner whose pixels never take the room's lit palette bit.
+ *
+ * The lit bit exists so a background tile can show the point light's effect by
+ * flipping one name-table bit instead of needing a second pattern. For the
+ * ROOM that is exactly right. For a baked mesh it is a second helping of
+ * lighting on a surface that was already lit offline -- its incident angle,
+ * cast visibility, cavity occlusion and creases are all folded into the shade
+ * value before it ever reaches here.
+ *
+ * It is also the single most expensive thing in the palette budget. Each of
+ * the mesh's material shades needs an ambient AND a lit entry while this is
+ * on, so the hero's colour count is 10F rather than 5F; three materials at
+ * five stops wants 36 distinct colours and two palettes hold 32. Switching it
+ * off is what brings that back inside the hardware.
+ */
+static uint8_t g_unlit_owner=0xffu;
+
+/*
  * Enclosed-cell hero dictionary.
  *
  * This is deliberately host-only policy wrapped around the ordinary tile
@@ -1631,6 +1649,19 @@ void tsp_host_composite_export(uint16_t out[TSP_MAP_CELLS]){
     ensure_init();
     if(g_lighting_stage>=TSP_HOST_LIGHT_HARD&&scene_light_count())
         apply_point_light();
+    /*
+     * Clear the unlit owner's bits HERE rather than where its pixels are
+     * written. The mesh rasteriser is not the only thing that sets g_lit --
+     * the point-light pass, the soft-shadow coverage pass and the dither
+     * sweep all write it afterwards -- so a flag applied at write time is
+     * simply overwritten. This is the last moment before point_tile_encode()
+     * reads the bits, which makes it the only place the exclusion holds.
+     */
+    if(g_unlit_owner!=0xffu){
+        uint16_t c; uint8_t i;
+        for(c=0u;c<TSP_MAP_CELLS;++c)for(i=0u;i<PIXELS;++i)
+            if(g_owner[c][i]==g_unlit_owner)g_lit[c][i]=0u;
+    }
     ++g_frame_no;
     memset(htab,0xff,sizeof(htab));
     memset(needed,0,sizeof(needed));
@@ -1825,6 +1856,11 @@ static uint32_t g_probe_pat_n;
 /* Per-cell totals for the most recently probed frame, so the
  * requirement can be looked at as a picture rather than a count. */
 static uint8_t g_probe_last[TSP_MAP_CELLS];
+/* The requirement mask of each cell on the most recent frame. The histogram
+ * in g_probe_set_* says how often each requirement occurs but not where, and
+ * checking a solved palette pair needs the where: which cell picks which
+ * palette, and which cells had to be nudged. */
+static uint64_t g_probe_last_mask[TSP_MAP_CELLS];
 /* Distinct patterns a SINGLE state needs. This is the number that decides
  * whether a walkable build fits: the playable bake streams through two
  * 180-pattern VRAM pools, so a state needing more than that cannot be shown
@@ -1863,6 +1899,10 @@ static void probe_pat_add(uint64_t h){
         if(g_probe_pat[pos]==h)return;
         pos=(pos+1u)&(PROBE_HASH-1u);
     }
+}
+
+void tsp_host_composite_set_owner_unlit(uint8_t sid){
+    g_unlit_owner=sid;
 }
 
 void tsp_host_composite_palette_probe_set_shades(uint8_t shades){
@@ -1960,6 +2000,7 @@ void tsp_host_composite_palette_probe_frame(void){
             if(total>g_probe_worst)g_probe_worst=total;
         }
         g_probe_last[cell]=total;
+        g_probe_last_mask[cell]=mask;
         probe_set_add(mask);
         canonicalize(recoded,canon,&attr);
         h=fnv64(canon);
@@ -1981,6 +2022,17 @@ int tsp_host_composite_palette_probe_write_cells(const char *path){
     fprintf(f,"P5\n%u %u\n255\n",
             (unsigned)TSP_COLS,(unsigned)TSP_ROWS);
     for(i=0u;i<TSP_MAP_CELLS;++i)fputc(g_probe_last[i],f);
+    fclose(f);
+    return 1;
+}
+
+int tsp_host_composite_palette_probe_write_cell_masks(const char *path){
+    FILE *f=fopen(path,"wb");
+    uint16_t i;
+    if(!f)return 0;
+    fprintf(f,"%u %u\n",(unsigned)TSP_COLS,(unsigned)TSP_ROWS);
+    for(i=0u;i<TSP_MAP_CELLS;++i)
+        fprintf(f,"%llu\n",(unsigned long long)g_probe_last_mask[i]);
     fclose(f);
     return 1;
 }

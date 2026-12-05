@@ -267,11 +267,14 @@ uint16_t tsp_host_composite_owner_pixel_count(uint8_t sid);
  * and counts distinct canonicalised patterns so vocabulary growth can be
  * compared against the shared-alphabet baseline at F=1.
  */
+/* Exclude one owner from the room's lit palette bit; 0xff disables. */
+void tsp_host_composite_set_owner_unlit(uint8_t sid);
 void tsp_host_composite_palette_probe_set_shades(uint8_t shades);
 void tsp_host_composite_palette_probe_begin(uint8_t hero_sid, uint8_t families);
 void tsp_host_composite_palette_probe_frame(void);
 void tsp_host_composite_palette_probe_report(void);
 int tsp_host_composite_palette_probe_write_cells(const char *path);
+int tsp_host_composite_palette_probe_write_cell_masks(const char *path);
 uint16_t tsp_host_composite_lit_owner_pixel_count(uint8_t sid);
 /* Exact final screen-space ownership bounds. Returns the visible pixel count;
  * zero means the owner is fully outside the view or occluded. */

@@ -89,6 +89,15 @@
  * Defaults to GROUNDING because it answers the same complaint about the same
  * figure, and is separable for the same reason everything else here is.
  */
+/*
+ * Keep the statue out of the room's lit palette bit. Its lighting is already
+ * baked into its own shade ramp, and leaving the bit on doubles its palette
+ * cost; see tsp_host_composite_set_owner_unlit(). Off by default so no
+ * existing bake moves.
+ */
+#ifndef ROOM_BUNDLE_DOOMGUY_UNLIT
+#define ROOM_BUNDLE_DOOMGUY_UNLIT 0
+#endif
 #ifndef ROOM_BUNDLE_DOOMGUY_DEEP_SHADING
 #define ROOM_BUNDLE_DOOMGUY_DEEP_SHADING ROOM_BUNDLE_DOOMGUY_GROUNDING
 #endif
@@ -1159,6 +1168,9 @@ static void add_doomguy_proxy_mesh(RMBScene *m){
                                doomguy_visual_indices,
                                DOOMGUY_VISUAL_TRIANGLE_COUNT,0,
                                doomguy_visual_recess);
+#endif
+#if ROOM_BUNDLE_DOOMGUY_UNLIT
+    tsp_host_composite_set_owner_unlit(ROOM_BUNDLE_DOOMGUY_VISUAL_OWNER);
 #endif
 #if ROOM_BUNDLE_DOOMGUY_STATIC_LIGHT
     rmb_set_object_incident_weight(m,visual,
@@ -2844,6 +2856,9 @@ static void probe_doomguy_palette(void){
                 snprintf(q,sizeof(q),"%s/probe-cells.pgm",dump);
                 if(!tsp_host_composite_palette_probe_write_cells(q))
                     die("probe cell dump failed");
+                snprintf(q,sizeof(q),"%s/probe-cell-masks.txt",dump);
+                if(!tsp_host_composite_palette_probe_write_cell_masks(q))
+                    die("probe cell mask dump failed");
                 dumped=1u;
             }
         }

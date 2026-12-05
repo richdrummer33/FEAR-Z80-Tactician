@@ -1,0 +1,64 @@
+{
+  "_comment": [
+    "The locked two-palette assignment for the coloured walkable statue, drawn",
+    "entirely in the background plane. Game Gear CRAM is 32 words: two 16-entry",
+    "palettes, and a background name-table word selects one of them per 8x8",
+    "cell (bit 11). So every cell must find all of its colours inside ONE of",
+    "these two lists.",
+    "",
+    "Colour names are abstract, not RGB. 'amb:V' and 'lit:V' are the ambient",
+    "and lit variants of semantic shade V; 'hero:fNsM' is material family N at",
+    "ramp stop M (0 darkest). The Oklab values come from gg_palette_design.mjs.",
+    "",
+    "Derived by tools/palette/exact_bg_palettes.py over the full free-walk",
+    "lattice (15 positions x 16 yaws = 240 states, 86,400 cells). With 19",
+    "colours in the universe each palette drops exactly 3, so the solver",
+    "enumerates all C(19,3)*C(16,3) = 542,640 drop-pairs: this is the exact",
+    "optimum, not an annealing result."
+  ],
+  "config": {
+    "families": 3,
+    "ramp_stops": 3,
+    "statue_unlit": true,
+    "grounding": true,
+    "floor_mount": true
+  },
+  "measured": {
+    "states": 240,
+    "cells": 86400,
+    "colours": 19,
+    "fit_directly": 86397,
+    "fit_after_substitution": 3,
+    "unsatisfied": 0,
+    "distinct_canonical_patterns": 9495,
+    "patterns_per_state_max": 178
+  },
+  "palette0": {
+    "_comment": "Carries all three material families. Drops the floor shades.",
+    "entries": ["amb:BLACK","amb:CEILING","amb:FAR","amb:MID",
+                "lit:CEILING","lit:FAR","lit:MID",
+                "hero:f0s0","hero:f0s2","hero:f0s4",
+                "hero:f1s0","hero:f1s2","hero:f1s4",
+                "hero:f2s0","hero:f2s2","hero:f2s4"]
+  },
+  "palette1": {
+    "_comment": "Carries the full room alphabet. Drops the green family (f2).",
+    "entries": ["amb:BLACK","amb:CEILING","amb:FAR","amb:FLOOR","amb:MID","amb:NEAR",
+                "lit:CEILING","lit:FAR","lit:FLOOR","lit:MID",
+                "hero:f0s0","hero:f0s2","hero:f0s4",
+                "hero:f1s0","hero:f1s2","hero:f1s4"]
+  },
+  "substitutions": {
+    "_comment": [
+      "Applied only to a cell that fits neither palette, and only when the",
+      "target colour is ALREADY present in that same cell. That restriction is",
+      "what makes the nudge safe: the cell loses a shade boundary it was",
+      "already standing next to, rather than gaining a colour or shifting hue,",
+      "and its colour count cannot grow. Three cells in 86,400 use this."
+    ],
+    "amb:NEAR": "amb:MID",
+    "amb:FLOOR": "amb:MID",
+    "lit:NEAR": "lit:MID",
+    "lit:FLOOR": "lit:FAR"
+  }
+}
