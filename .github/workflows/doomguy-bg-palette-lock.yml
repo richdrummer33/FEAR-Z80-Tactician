@@ -27,6 +27,10 @@ on:
       - "tools/glb_rmb/**"
       - "assets/gg-hero/hunyuan_diorama_vertical_112-optimized.glb"
       - "tests/**"
+      - "tools/lint_gg_palette_usage.py"
+      - "tools/gg_palette_lint_waivers.json"
+      - "src/main_hero_sprite_lod_flat_room_gg.c"
+      - "src/main_hero_sprite_lod_room_gg.c"
   workflow_dispatch:
 
 concurrency:
@@ -71,6 +75,10 @@ jobs:
           set -euo pipefail
           mkdir -p build/lock
           python3 -m pytest tests/ -q
+          # No ROM in this repository is ever executed by CI, so a build that
+          # displays an empty, wrongly-coloured screen still passes. This lint
+          # covers the two VDP mistakes that produce exactly that.
+          python3 tools/lint_gg_palette_usage.py
           cc $WARN tools/polar_baked_composite.c tools/room_mesh_bake.c \
             tests/test_rmb_shadow_map.c -lm -o build/lock/test-shadow
           build/lock/test-shadow

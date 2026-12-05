@@ -183,6 +183,11 @@ void main(void){
     hero_lod_load_vocabulary();
     apply_hero();
 
+    /* HIDE_SPRITES during setup sets _sprites_OFF, and the ISR then
+     * writes the 0xD0 sprite-table terminator every frame. DISPLAY_ON
+     * only touches VDP R1 and does not clear it, so without this the
+     * hero is never drawn at all and the room looks empty. */
+    SHOW_SPRITES;
     DISPLAY_ON;
     g_hero_lod_room_status=1u;
 

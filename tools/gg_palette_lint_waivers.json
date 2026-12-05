@@ -1,0 +1,13 @@
+{
+  "_comment": [
+    "Known instances of the palette-1 conflict, with the reason each is still",
+    "open. The lint fails on anything NOT listed here, so a new occurrence is",
+    "caught while these stay visible instead of being silently suppressed.",
+    "Remove an entry when the ROM is reworked; do not add one to quiet a new",
+    "finding without reading tools/lint_gg_palette_usage.py first."
+  ],
+  "palette1_conflict": {
+    "src/main_hero_sprite_lod_flat_room_gg.c": "The hero is a sprite, so it can only use palette 1; the room is baked with lighting, so its lit tiles also select palette 1. Both cannot have it, which is why the room renders in the hero's material ramps. Resolving it is a design choice for this proof -- bake the room unlit and leave palette 1 to the sprite, or move the hero into the background plane as docs/experiments/DOOMGUY_BG_PALETTE_LOCK.md does -- so it is recorded rather than patched here.",
+    "src/main_hero_sprite_lod_room_gg.c": "The same conflict as the flat-room proof, stated in full because a waiver that points at another waiver is not a reason. The hero is a sprite and so can only use palette 1; this room is baked with lighting, so its lit tiles select palette 1 as well, and set_sprite_palette overwrites what the background loaded there. The two resolutions are to bake the room unlit and leave palette 1 to the sprite, or to move the hero into the background plane as docs/experiments/DOOMGUY_BG_PALETTE_LOCK.md does."
+  }
+}
