@@ -2745,6 +2745,8 @@ static void probe_doomguy_orbit(double radius,uint8_t angles,uint8_t families,
     make_world(11u,&w);
     tsp_host_composite_codec_disable();
     tsp_host_composite_set_scene(&w.scene);
+    {   const char *sh=getenv("ROOM_BUNDLE_PALETTE_PROBE_SHADES");
+        if(sh)tsp_host_composite_palette_probe_set_shades((uint8_t)atoi(sh)); }
     tsp_host_composite_palette_probe_begin(
         ROOM_BUNDLE_DOOMGUY_VISUAL_OWNER,families);
     for(a=0u;a<angles;++a){
@@ -2811,6 +2813,8 @@ static void probe_doomguy_palette(void){
             lut[(uint16_t)iy*DOOM_PLAY_GRID_W+ix]=pos_count++;
     if(!pos_count)die("probe found no valid lattice positions");
 
+    {   const char *sh=getenv("ROOM_BUNDLE_PALETTE_PROBE_SHADES");
+        if(sh)tsp_host_composite_palette_probe_set_shades((uint8_t)atoi(sh)); }
     tsp_host_composite_palette_probe_begin(
         ROOM_BUNDLE_DOOMGUY_VISUAL_OWNER,families);
 

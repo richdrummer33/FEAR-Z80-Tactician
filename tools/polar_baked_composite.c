@@ -1798,6 +1798,20 @@ uint32_t tsp_host_composite_total_load_count(void){return g_total_loads;}
 #define PROBE_MAX_ENTRIES 40u
 #define PROBE_HASH 16384u
 static uint8_t g_probe_sid, g_probe_families, g_probe_on;
+/*
+ * Hero shade stops. Five is the compositor's own ramp; fewer trades tonal
+ * resolution on the statue for palette entries, which is the only currency
+ * that is actually short. The remap keeps BOTH endpoints -- the darkest and
+ * brightest stops carry the extremes of the form and merging either away
+ * flattens the silhouette's reading -- and collapses an interior pair, so
+ * 5 -> 4 merges MID and MID_NEAR.
+ */
+static uint8_t g_probe_shades=5u;
+static uint8_t probe_shade(uint8_t rp){
+    if(g_probe_shades>=SHADE_RAMP_LEN)return rp;
+    return (uint8_t)(((uint16_t)rp*(uint16_t)(g_probe_shades-1u)+
+                      (SHADE_RAMP_LEN-1u)/2u)/(SHADE_RAMP_LEN-1u));
+}
 static uint32_t g_probe_cells, g_probe_hero_only, g_probe_room_only,
                 g_probe_mixed, g_probe_empty;
 static uint32_t g_probe_need[PROBE_MAX_ENTRIES];        /* mixed cells only */
@@ -1849,6 +1863,11 @@ static void probe_pat_add(uint64_t h){
         if(g_probe_pat[pos]==h)return;
         pos=(pos+1u)&(PROBE_HASH-1u);
     }
+}
+
+void tsp_host_composite_palette_probe_set_shades(uint8_t shades){
+    if(shades<2u||shades>SHADE_RAMP_LEN)die("probe shades outside 2..5");
+    g_probe_shades=shades;
 }
 
 void tsp_host_composite_palette_probe_begin(uint8_t hero_sid,uint8_t families){
@@ -1906,14 +1925,15 @@ void tsp_host_composite_palette_probe_frame(void){
                 uint8_t fam=g_family[cell][i];
                 uint8_t v;
                 if(rp==0xffu)rp=0u;
+                rp=probe_shade(rp);
                 if(fam>=g_probe_families)fam=(uint8_t)(g_probe_families-1u);
-                v=(uint8_t)(1u+fam*SHADE_RAMP_LEN+rp);
+                v=(uint8_t)(1u+fam*g_probe_shades+rp);
                 recoded[i]=v;
                 if(v<16u&&!seen_hero[v]){seen_hero[v]=1u;++hero_n;}
                 {   uint8_t lit=(uint8_t)(g_lit[cell][i]&&
                                 light_reactive(g_cells[cell][i]));
                     mask|=UINT64_C(1)<<(PROBE_ID_HERO+
-                         (uint64_t)((fam*SHADE_RAMP_LEN+rp)*2u+lit));
+                         (uint64_t)((fam*g_probe_shades+rp)*2u+lit));
                 }
             }else{
                 uint8_t v=encoded[i];
@@ -1979,8 +1999,9 @@ void tsp_host_composite_palette_probe_report(void){
     }
     uint32_t cum=0u;
     if(!g_probe_on)return;
-    printf("PALETTE_PROBE families=%u frames=%u cells=%u "
+    printf("PALETTE_PROBE shades=%u families=%u frames=%u cells=%u "
            "empty=%u room_only=%u hero_only=%u mixed=%u\n",
+           (unsigned)g_probe_shades,
            (unsigned)g_probe_families,(unsigned)g_probe_frames,
            (unsigned)g_probe_cells,(unsigned)g_probe_empty,
            (unsigned)g_probe_room_only,(unsigned)g_probe_hero_only,

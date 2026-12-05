@@ -267,6 +267,7 @@ uint16_t tsp_host_composite_owner_pixel_count(uint8_t sid);
  * and counts distinct canonicalised patterns so vocabulary growth can be
  * compared against the shared-alphabet baseline at F=1.
  */
+void tsp_host_composite_palette_probe_set_shades(uint8_t shades);
 void tsp_host_composite_palette_probe_begin(uint8_t hero_sid, uint8_t families);
 void tsp_host_composite_palette_probe_frame(void);
 void tsp_host_composite_palette_probe_report(void);
