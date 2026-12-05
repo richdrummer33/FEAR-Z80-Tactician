@@ -84,3 +84,6 @@ tools/glb_rmb/package-lock.json
 # Python bytecode from host tooling
 __pycache__/
 *.pyc
+
+# Toolchains fetched by CI and by local reproduction steps; never committed.
+.toolchain/
