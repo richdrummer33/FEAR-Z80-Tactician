@@ -248,6 +248,29 @@ uint16_t tsp_host_composite_peak_load_count(void);
 uint32_t tsp_host_composite_total_load_count(void);
 /* Host-only semantic probes used to validate portal sidedness. */
 uint16_t tsp_host_composite_owner_pixel_count(uint8_t sid);
+
+/*
+ * Palette-feasibility probe.
+ *
+ * Measures the question a coloured statue in the BACKGROUND plane actually
+ * turns on: the VDP picks a palette per 8x8 CELL, not per pixel, so every
+ * distinct colour a cell needs has to come out of one 16-entry palette. The
+ * host preview (tools/recolour_semantic_frames.py) picks per PIXEL from the
+ * owner mask, so it cannot see this constraint at all.
+ *
+ * Per cell it records, under a hypothetical F-material hero alphabet:
+ *   - how many distinct HERO entries the cell needs (1 + family*5 + ramp pos)
+ *   - how many distinct ROOM entries it needs, measured AFTER the existing
+ *     lit/ambient encode so the v+7 shadow aliases are counted the way the
+ *     hardware would have to carry them
+ *   - whether the cell is hero-only, room-only, or MIXED (the interesting one)
+ * and counts distinct canonicalised patterns so vocabulary growth can be
+ * compared against the shared-alphabet baseline at F=1.
+ */
+void tsp_host_composite_palette_probe_begin(uint8_t hero_sid, uint8_t families);
+void tsp_host_composite_palette_probe_frame(void);
+void tsp_host_composite_palette_probe_report(void);
+int tsp_host_composite_palette_probe_write_cells(const char *path);
 uint16_t tsp_host_composite_lit_owner_pixel_count(uint8_t sid);
 /* Exact final screen-space ownership bounds. Returns the visible pixel count;
  * zero means the owner is fully outside the view or occluded. */

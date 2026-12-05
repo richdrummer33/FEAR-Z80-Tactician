@@ -1791,6 +1791,169 @@ uint16_t tsp_host_composite_peak_unique_count(void){return g_peak_unique;}
 uint16_t tsp_host_composite_peak_load_count(void){return g_peak_loads;}
 uint32_t tsp_host_composite_total_load_count(void){return g_total_loads;}
 
+
+/* ---- Palette-feasibility probe ------------------------------------------
+ * See the header for what this measures and why the host preview cannot.
+ */
+#define PROBE_MAX_ENTRIES 40u
+#define PROBE_HASH 16384u
+static uint8_t g_probe_sid, g_probe_families, g_probe_on;
+static uint32_t g_probe_cells, g_probe_hero_only, g_probe_room_only,
+                g_probe_mixed, g_probe_empty;
+static uint32_t g_probe_need[PROBE_MAX_ENTRIES];        /* mixed cells only */
+static uint32_t g_probe_hero_need[PROBE_MAX_ENTRIES];
+static uint32_t g_probe_room_need[PROBE_MAX_ENTRIES];
+static uint32_t g_probe_over16, g_probe_frames;
+static uint8_t  g_probe_worst;
+/* Distinct canonicalised recoded patterns, to compare vocabulary growth. */
+static uint64_t *g_probe_pat;
+static uint32_t g_probe_pat_n;
+/* Per-cell totals for the most recently probed frame, so the
+ * requirement can be looked at as a picture rather than a count. */
+static uint8_t g_probe_last[TSP_MAP_CELLS];
+/* Distinct patterns a SINGLE state needs. This is the number that decides
+ * whether a walkable build fits: the playable bake streams through two
+ * 180-pattern VRAM pools, so a state needing more than that cannot be shown
+ * however cheap the whole-lattice vocabulary is. */
+static uint16_t g_probe_frame_max; static uint32_t g_probe_frame_sum;
+
+static void probe_pat_add(uint64_t h){
+    uint32_t pos=(uint32_t)(h&(PROBE_HASH-1u)),i;
+    for(i=0u;i<PROBE_HASH;++i){
+        if(g_probe_pat[pos]==0u){g_probe_pat[pos]=h;++g_probe_pat_n;return;}
+        if(g_probe_pat[pos]==h)return;
+        pos=(pos+1u)&(PROBE_HASH-1u);
+    }
+}
+
+void tsp_host_composite_palette_probe_begin(uint8_t hero_sid,uint8_t families){
+    /* families==0 is TODAY's behaviour: the hero carries no material of its
+     * own and is drawn in the room's semantic alphabet, so no cell can ever
+     * be "mixed". It is the baseline every other row is compared against. */
+    if(families>3u)die("probe family count outside 0..3");
+    g_probe_sid=hero_sid;g_probe_families=families;g_probe_on=1u;
+    g_probe_cells=g_probe_hero_only=g_probe_room_only=0u;
+    g_probe_mixed=g_probe_empty=g_probe_over16=g_probe_frames=0u;
+    g_probe_worst=0u;
+    memset(g_probe_need,0,sizeof(g_probe_need));
+    memset(g_probe_hero_need,0,sizeof(g_probe_hero_need));
+    memset(g_probe_room_need,0,sizeof(g_probe_room_need));
+    free(g_probe_pat);
+    g_probe_pat=(uint64_t *)calloc(PROBE_HASH,sizeof(uint64_t));
+    if(!g_probe_pat)die("probe pattern table allocation failed");
+    g_probe_pat_n=0u;
+    g_probe_frame_max=0u;g_probe_frame_sum=0u;
+}
+
+void tsp_host_composite_palette_probe_frame(void){
+    uint16_t cell;
+    uint64_t seen[TSP_MAP_CELLS];
+    uint16_t seen_n=0u;
+    if(!g_probe_on)return;
+    ++g_probe_frames;
+    for(cell=0u;cell<TSP_MAP_CELLS;++cell){
+        uint8_t encoded[PIXELS],recoded[PIXELS],canon[PIXELS];
+        uint8_t seen_hero[16],seen_room[16];
+        uint8_t i,hero_n=0u,room_n=0u,total;
+        uint16_t attr;
+        uint64_t h;
+        /* Room side is measured through the SAME encode the exporter uses,
+         * so a cell straddling a light/shadow edge is counted as needing both
+         * the lit value and its v+7 ambient alias -- which is what the
+         * hardware actually has to hold. */
+        if(g_lighting_stage>=TSP_HOST_LIGHT_HARD)
+            (void)point_tile_encode(g_cells[cell],g_lit[cell],encoded);
+        else memcpy(encoded,g_cells[cell],PIXELS);
+
+        memset(seen_hero,0,sizeof(seen_hero));
+        memset(seen_room,0,sizeof(seen_room));
+        for(i=0u;i<PIXELS;++i){
+            if(g_probe_families&&g_owner[cell][i]==g_probe_sid&&
+               g_cells[cell][i]!=SEM_BLACK){
+                uint8_t rp=ramp_pos(g_cells[cell][i]);
+                uint8_t fam=g_family[cell][i];
+                uint8_t v;
+                if(rp==0xffu)rp=0u;
+                if(fam>=g_probe_families)fam=(uint8_t)(g_probe_families-1u);
+                v=(uint8_t)(1u+fam*SHADE_RAMP_LEN+rp);
+                recoded[i]=v;
+                if(v<16u&&!seen_hero[v]){seen_hero[v]=1u;++hero_n;}
+            }else{
+                uint8_t v=encoded[i];
+                recoded[i]=v;
+                if(v<16u&&!seen_room[v]){seen_room[v]=1u;++room_n;}
+            }
+        }
+
+        ++g_probe_cells;
+        if(!hero_n&&!room_n){++g_probe_empty;continue;}
+        total=(uint8_t)(hero_n+room_n);
+        if(total>=PROBE_MAX_ENTRIES)total=PROBE_MAX_ENTRIES-1u;
+        if(!hero_n){++g_probe_room_only;}
+        else if(!room_n){++g_probe_hero_only;}
+        else{
+            ++g_probe_mixed;
+            ++g_probe_need[total];
+            ++g_probe_hero_need[hero_n<PROBE_MAX_ENTRIES?hero_n:PROBE_MAX_ENTRIES-1u];
+            ++g_probe_room_need[room_n<PROBE_MAX_ENTRIES?room_n:PROBE_MAX_ENTRIES-1u];
+            if(total>16u)++g_probe_over16;
+            if(total>g_probe_worst)g_probe_worst=total;
+        }
+        g_probe_last[cell]=total;
+        canonicalize(recoded,canon,&attr);
+        h=fnv64(canon);
+        if(!h)h=1u;
+        probe_pat_add(h);
+        {   uint16_t q; uint8_t dup=0u;
+            for(q=0u;q<seen_n;++q)if(seen[q]==h){dup=1u;break;}
+            if(!dup)seen[seen_n++]=h;
+        }
+    }
+    if(seen_n>g_probe_frame_max)g_probe_frame_max=seen_n;
+    g_probe_frame_sum+=seen_n;
+}
+
+int tsp_host_composite_palette_probe_write_cells(const char *path){
+    FILE *f=fopen(path,"wb");
+    uint16_t i;
+    if(!f)return 0;
+    fprintf(f,"P5\n%u %u\n255\n",
+            (unsigned)TSP_COLS,(unsigned)TSP_ROWS);
+    for(i=0u;i<TSP_MAP_CELLS;++i)fputc(g_probe_last[i],f);
+    fclose(f);
+    return 1;
+}
+
+void tsp_host_composite_palette_probe_report(void){
+    uint8_t k;
+    uint32_t cum=0u;
+    if(!g_probe_on)return;
+    printf("PALETTE_PROBE families=%u frames=%u cells=%u "
+           "empty=%u room_only=%u hero_only=%u mixed=%u\n",
+           (unsigned)g_probe_families,(unsigned)g_probe_frames,
+           (unsigned)g_probe_cells,(unsigned)g_probe_empty,
+           (unsigned)g_probe_room_only,(unsigned)g_probe_hero_only,
+           (unsigned)g_probe_mixed);
+    printf("PALETTE_PROBE_PATTERNS families=%u distinct_canonical=%u "
+           "per_state_max=%u per_state_mean_x10=%u\n",
+           (unsigned)g_probe_families,(unsigned)g_probe_pat_n,
+           (unsigned)g_probe_frame_max,
+           (unsigned)(g_probe_frames?(g_probe_frame_sum*10u)/g_probe_frames:0u));
+    printf("PALETTE_PROBE_OVER16 families=%u mixed_needing_more_than_16=%u "
+           "worst_total=%u\n",
+           (unsigned)g_probe_families,(unsigned)g_probe_over16,
+           (unsigned)g_probe_worst);
+    for(k=1u;k<PROBE_MAX_ENTRIES;++k){
+        if(!g_probe_need[k]&&!g_probe_hero_need[k]&&!g_probe_room_need[k])continue;
+        cum+=g_probe_need[k];
+        printf("PALETTE_PROBE_HIST families=%u entries=%u mixed_total=%u "
+               "cum_pct_x100=%u hero_side=%u room_side=%u\n",
+               (unsigned)g_probe_families,(unsigned)k,(unsigned)g_probe_need[k],
+               (unsigned)(g_probe_mixed?(uint32_t)((uint64_t)cum*10000u/g_probe_mixed):0u),
+               (unsigned)g_probe_hero_need[k],(unsigned)g_probe_room_need[k]);
+    }
+}
+
 uint16_t tsp_host_composite_owner_pixel_count(uint8_t sid){
     uint16_t cell,n=0u;uint8_t i;
     for(cell=0u;cell<TSP_MAP_CELLS;++cell)

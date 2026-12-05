@@ -2721,6 +2721,79 @@ static uint8_t doom_play_grid_connected(const uint8_t *lut,uint8_t count){
     return (uint8_t)(visited==count);
 }
 
+/*
+ * Palette-feasibility probe over the playable lattice.
+ *
+ * Same camera states the playable bake uses -- an 8x8 grid of positions
+ * filtered for clearance and framing, 16 yaws each -- but instead of writing
+ * a pack it asks, per 8x8 cell, how many distinct palette entries that cell
+ * would need if the statue carried its own materials. The VDP chooses a
+ * palette per cell, so a cell needing more than 16 distinct entries cannot be
+ * drawn at all; the host preview picks per pixel and cannot see this.
+ */
+static void probe_doomguy_palette(void){
+    World w;
+    uint8_t lut[DOOM_PLAY_GRID_W*DOOM_PLAY_GRID_H];
+    uint8_t pos_count=0u,ix,iy,yaw_i,families;
+    uint16_t map[TSP_MAP_CELLS];
+    uint8_t dumped=0u;
+    const char *dump=getenv("ROOM_BUNDLE_PALETTE_PROBE_DUMP");
+    const char *fam_env=getenv("ROOM_BUNDLE_PALETTE_PROBE");
+    long want=fam_env?strtol(fam_env,(char **)0,10):3;
+
+    if(want<0||want>3)die("ROOM_BUNDLE_PALETTE_PROBE must be 0..3");
+    families=(uint8_t)want;
+
+    make_world(11u,&w);
+    tsp_host_composite_codec_disable();
+    tsp_host_composite_set_scene(&w.scene);
+
+    memset(lut,0xff,sizeof(lut));
+    for(iy=0u;iy<DOOM_PLAY_GRID_H;++iy)for(ix=0u;ix<DOOM_PLAY_GRID_W;++ix)
+        if(doom_play_position_valid(&w,ix,iy)&&
+           doom_play_position_framed(&w,ix,iy))
+            lut[(uint16_t)iy*DOOM_PLAY_GRID_W+ix]=pos_count++;
+    if(!pos_count)die("probe found no valid lattice positions");
+
+    tsp_host_composite_palette_probe_begin(
+        ROOM_BUNDLE_DOOMGUY_VISUAL_OWNER,families);
+
+    for(iy=0u;iy<DOOM_PLAY_GRID_H;++iy)for(ix=0u;ix<DOOM_PLAY_GRID_W;++ix){
+        if(lut[(uint16_t)iy*DOOM_PLAY_GRID_W+ix]==0xffu)continue;
+        for(yaw_i=0u;yaw_i<DOOM_PLAY_YAWS;++yaw_i){
+            Pose p;
+            p.x=(double)(DOOM_PLAY_ORIGIN_X+(int)ix*DOOM_PLAY_STEP);
+            p.y=(double)(DOOM_PLAY_ORIGIN_Y+(int)iy*DOOM_PLAY_STEP);
+            p.z=16.0;
+            p.yaw=(uint8_t)(yaw_i*16u);
+            tsp_host_composite_reset_cache();
+            render_pose(&w,&p,map);
+            tsp_host_composite_palette_probe_frame();
+            /* One aimed state dumped as pictures: the frame itself, which
+             * owner each pixel belongs to, and the per-cell requirement, so
+             * the histogram can be checked against where the cells actually
+             * are on screen. */
+            if(dump&&yaw_i==doom_play_target_yaw(p.x,p.y)&&!dumped){
+                char q[512];
+                snprintf(q,sizeof(q),"%s/probe-frame.ppm",dump);
+                if(!tsp_host_composite_write_ppm(q))die("probe frame dump failed");
+                snprintf(q,sizeof(q),"%s/probe-owner.ppm",dump);
+                if(!tsp_host_composite_write_owner_contrast_ppm(
+                       q,ROOM_BUNDLE_DOOMGUY_VISUAL_OWNER))
+                    die("probe owner dump failed");
+                snprintf(q,sizeof(q),"%s/probe-cells.pgm",dump);
+                if(!tsp_host_composite_palette_probe_write_cells(q))
+                    die("probe cell dump failed");
+                dumped=1u;
+            }
+        }
+    }
+    printf("PALETTE_PROBE_LATTICE positions=%u yaws=%u states=%u\n",
+           (unsigned)pos_count,(unsigned)DOOM_PLAY_YAWS,
+           (unsigned)((uint16_t)pos_count*DOOM_PLAY_YAWS));
+    tsp_host_composite_palette_probe_report();
+}
+
 static void bake_doomguy_playable(const char *outdir){
     World w;
     FILE *pack,*manifest;
@@ -3278,6 +3351,10 @@ int main(int argc,char **argv){
     }
 
 #ifdef ROOM_BUNDLE_DOOMGUY_GENERATED
+    if(getenv("ROOM_BUNDLE_PALETTE_PROBE")){
+        probe_doomguy_palette();
+        return 0;
+    }
     if(getenv("ROOM_BUNDLE_PLAYABLE")){
         bake_doomguy_playable(outdir);
         return 0;
