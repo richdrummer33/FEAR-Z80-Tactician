@@ -113,9 +113,45 @@ python3 tools/palette/nudge_check.py build/lock 3
 per-cell requirement mask for one aimed frame, which is what lets the palette
 decision be checked *where it happens on screen* rather than only in aggregate.
 
-## What this does not settle
+## The pattern vocabulary, which is a separate wall
 
-The pattern vocabulary. 9,495 distinct canonical patterns across the lattice,
-178 at the busiest single state, against 512 name-table slots and a 384-entry
-dictionary top. The palette question is closed; the tile-dictionary question
-is not.
+The palette question is closed. The pattern question is not, and it turns out
+to be the harder of the two. Measured by `tools/palette/state_transitions.py`
+over the same lattice:
+
+| | |
+| --- | --- |
+| distinct canonical patterns, all 240 states | 9,495 |
+| occupancy, worst single state | 178 of a 180 pattern pool |
+| full upload per move (double buffered) | 178 tiles worst, 62 median |
+| delta upload per move (incremental) | 167 tiles worst, 53 median |
+
+Three numbers that are easy to conflate, so worth separating: **occupancy** is
+how many patterns one state needs on screen at once and is bounded by the
+pool; **full** is what a double-buffered design uploads per move, the whole
+next state into the pool not being displayed; **delta** is what an incremental
+design would upload, only what the next state needs and the current one lacks.
+
+Occupancy fits -- 178 against a 180 pool, with two slots spare. That is the
+good news and it is the smaller of the two constraints.
+
+The traffic does not. At roughly 48 tiles per VBlank, 178 tiles is about 3.7
+frames, call it 62ms per move: a visible hitch rather than a walk.
+
+**And incremental uploading does not rescue it.** This is the result worth
+recording, because the intuition runs the other way. Two states one step or
+one yaw apart look almost identical, so one expects them to share nearly all
+of their patterns and the delta to come in far under the full upload. It does
+not: 167 against 178, a saving of about 6% in the worst case, and 53 against
+62 at the median. The reason is that the tiles are *baked*, so they encode
+position-dependent shading -- the dithered penumbra and contact gradient are
+per-pixel patterns that shift as the camera moves. Almost every tile is a
+different tile from a slightly different place, even where the picture looks
+the same.
+
+So the obvious optimisation is already spent, and the lever has to be
+something that reduces the vocabulary itself rather than the traffic between
+entries in it. The fixed-camera idea in `IDEAS.md` is exactly such a lever,
+and this measurement is the argument for it: with the viewpoint fixed, the
+background stops contributing to the per-state vocabulary at all, and only the
+statue and the region its shadow falls on remain.

@@ -1879,6 +1879,14 @@ static uint16_t g_probe_frame_max; static uint32_t g_probe_frame_sum;
  */
 #define PROBE_ID_HERO 16u
 static FILE *g_probe_sets;
+/* Per-state pattern vocabulary. The aggregate counts say how many distinct
+ * patterns exist and how many one frame needs, but the number that decides
+ * whether a walkable build is possible is neither: it is how many patterns
+ * CHANGE between two states the player can move between, because that is what
+ * has to cross the VBlank upload budget. That needs the sets themselves, one
+ * line per state, labelled with the pose so the lattice can be reconstructed. */
+static FILE *g_probe_states;
+static int g_probe_label_ix=-1,g_probe_label_iy=-1,g_probe_label_yaw=-1;
 static uint64_t g_probe_set_key[PROBE_HASH];
 static uint32_t g_probe_set_cnt[PROBE_HASH];
 static uint32_t g_probe_set_n;
@@ -2013,6 +2021,24 @@ void tsp_host_composite_palette_probe_frame(void){
     }
     if(seen_n>g_probe_frame_max)g_probe_frame_max=seen_n;
     g_probe_frame_sum+=seen_n;
+    if(g_probe_states&&g_probe_label_ix>=0){
+        uint16_t q;
+        fprintf(g_probe_states,"%d %d %d %u",
+                g_probe_label_ix,g_probe_label_iy,g_probe_label_yaw,
+                (unsigned)seen_n);
+        for(q=0u;q<seen_n;++q)
+            fprintf(g_probe_states," %llu",(unsigned long long)seen[q]);
+        fputc('\n',g_probe_states);
+    }
+}
+
+void tsp_host_composite_palette_probe_state_label(int ix,int iy,int yaw){
+    g_probe_label_ix=ix;g_probe_label_iy=iy;g_probe_label_yaw=yaw;
+}
+
+int tsp_host_composite_palette_probe_open_states(const char *path){
+    g_probe_states=fopen(path,"wb");
+    return g_probe_states?1:0;
 }
 
 int tsp_host_composite_palette_probe_write_cells(const char *path){
@@ -2039,6 +2065,7 @@ int tsp_host_composite_palette_probe_write_cell_masks(const char *path){
 
 void tsp_host_composite_palette_probe_report(void){
     uint8_t k;
+    if(g_probe_states){fclose(g_probe_states);g_probe_states=(FILE *)0;}
     if(g_probe_sets){
         uint32_t i;
         for(i=0u;i<PROBE_HASH;++i)if(g_probe_set_cnt[i])

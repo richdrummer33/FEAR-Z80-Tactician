@@ -2808,6 +2808,9 @@ static void probe_doomguy_palette(void){
     uint16_t map[TSP_MAP_CELLS];
     uint8_t dumped=0u;
     const char *dump=getenv("ROOM_BUNDLE_PALETTE_PROBE_DUMP");
+    const char *states=getenv("ROOM_BUNDLE_PALETTE_STATE_SETS");
+    if(states&&!tsp_host_composite_palette_probe_open_states(states))
+        die("palette state-set file could not be opened");
     const char *fam_env=getenv("ROOM_BUNDLE_PALETTE_PROBE");
     long want=fam_env?strtol(fam_env,(char **)0,10):3;
 
@@ -2840,6 +2843,8 @@ static void probe_doomguy_palette(void){
             p.yaw=(uint8_t)(yaw_i*16u);
             tsp_host_composite_reset_cache();
             render_pose(&w,&p,map);
+            tsp_host_composite_palette_probe_state_label(
+                (int)ix,(int)iy,(int)yaw_i);
             tsp_host_composite_palette_probe_frame();
             /* One aimed state dumped as pictures: the frame itself, which
              * owner each pixel belongs to, and the per-cell requirement, so

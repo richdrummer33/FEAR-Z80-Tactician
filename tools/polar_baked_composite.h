@@ -275,6 +275,8 @@ void tsp_host_composite_palette_probe_frame(void);
 void tsp_host_composite_palette_probe_report(void);
 int tsp_host_composite_palette_probe_write_cells(const char *path);
 int tsp_host_composite_palette_probe_write_cell_masks(const char *path);
+int tsp_host_composite_palette_probe_open_states(const char *path);
+void tsp_host_composite_palette_probe_state_label(int ix,int iy,int yaw);
 uint16_t tsp_host_composite_lit_owner_pixel_count(uint8_t sid);
 /* Exact final screen-space ownership bounds. Returns the visible pixel count;
  * zero means the owner is fully outside the view or occluded. */

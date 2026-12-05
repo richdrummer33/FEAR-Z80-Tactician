@@ -102,6 +102,7 @@ jobs:
           cc $WARN $LOCK $SRC -lm -o build/lock/bake
           ROOM_BUNDLE_PALETTE_PROBE=3 \
           ROOM_BUNDLE_PALETTE_SETS=build/lock/sets-3.txt \
+          ROOM_BUNDLE_PALETTE_STATE_SETS=build/lock/states-3.txt \
           ROOM_BUNDLE_PALETTE_PROBE_DUMP=build/lock/dump \
             build/lock/bake build/lock/out | tee build/lock/probe.txt
           # 15 reachable positions x 16 yaws. If the lattice shrinks, the
@@ -239,6 +240,32 @@ jobs:
           shadowfrac -DROOM_BUNDLE_DOOMGUY_GENERATED -DROOM_BUNDLE_DOOMGUY_FLOOR_MOUNT=1 -DROOM_BUNDLE_DOOMGUY_SHADOW_FRACTION=0.225
           COMBOS
 
+      - name: What a move costs in patterns
+        run: |
+          set -euo pipefail
+          python3 tools/palette/state_transitions.py build/lock/states-3.txt \
+            --pool 180 --per-vblank 48 | tee build/lock/transitions.txt
+          # Occupancy over the pool would mean a state cannot be displayed at
+          # all, so that one is a hard failure rather than a tracked number.
+          python3 - <<'PY'
+          import re
+          line = re.search(r"^TRANSITIONS .*$",
+                           open("build/lock/transitions.txt").read(),
+                           re.M).group(0)
+          v = dict(kv.split("=") for kv in line.split()[1:])
+          assert int(v["occupancy_max"]) <= int(v["pool"]), v
+          print("occupancy %s of pool %s" % (v["occupancy_max"], v["pool"]))
+          PY
+          # The upload figures are asserted exactly, in the house style, so a
+          # bake change that moves them has to be looked at and re-blessed
+          # rather than drifting. They are quoted in the docs as the reason a
+          # walkable build is not viable as it stands, which is not a claim
+          # that should age silently.
+          grep -q '^TRANSITIONS occupancy_max=178 pool=180 full_max=178 delta_max=167$' \
+            build/lock/transitions.txt
+          python3 tools/palette/render_transitions.py \
+            build/lock/states-3.txt build/lock/transitions.png --pool 180
+
       - name: Palette decision, resolved on a real frame
         run: |
           set -euo pipefail
@@ -255,6 +282,8 @@ jobs:
             build/lock/nudge.txt
             build/lock/exact.txt
             build/lock/decision.txt
+            build/lock/transitions.txt
+            build/lock/transitions.png
             build/lock/sets-3.txt
             build/lock/palette-decision.png
             assets/gg-hero/doomguy-bg-palettes.json

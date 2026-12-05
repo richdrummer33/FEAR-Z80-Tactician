@@ -17,6 +17,14 @@ orbit experiment kept the camera moving and so kept the whole room in the
 per-state vocabulary. Worth measuring: how many patterns does the changing
 region actually need, per angle, to represent the cast-shadow shape decently?
 
+The transition measurement in DOOMGUY_BG_PALETTE_LOCK.md has since made this
+the leading candidate rather than merely a nice idea. Incremental uploading
+between neighbouring walkable states saves only about 6% over re-uploading
+everything, because baked tiles encode position-dependent shading and so
+almost all of them change when the camera moves. Fixing the camera is the
+only lever measured so far that attacks the vocabulary itself instead of the
+traffic between its entries.
+
 The palette finding above is unaffected — fixing the camera does not change
 the colour universe, as the orbit probe already showed (37 colours vs 36).
 
