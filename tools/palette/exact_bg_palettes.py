@@ -68,6 +68,9 @@ for A in combinations(U,drop):
 
 n,ma,mb=best
 P0=uni&~ma; P1=uni&~mb
+# One stable line for CI to assert against, so a change in the human-readable
+# report below cannot silently break the check.
+print(f"EXACT_BG_PALETTES colours={len(U)} unsatisfied={n} total={total}")
 print(f"  EXACT OPTIMUM: unsatisfied={n} cells ({100.0*n/total:.4f}%)")
 print(f"  |P0|={bin(P0).count('1')} drops {[name(b) for b in bits(ma)]}")
 print(f"  |P1|={bin(P1).count('1')} drops {[name(b) for b in bits(mb)]}")

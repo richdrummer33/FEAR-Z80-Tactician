@@ -1,0 +1,219 @@
+name: Doomguy background palette lock
+
+# Proves the configuration locked in docs/experiments/DOOMGUY_BG_PALETTE_LOCK.md:
+# the coloured statue drawn entirely in the BACKGROUND plane, three material
+# families at three shade stops, with every 8x8 cell on the free-walk lattice
+# finding all of its colours inside one of the two 16-entry palettes.
+#
+# This branch had no workflow at all for its first four commits, which is worse
+# than it sounds: the work here edits tools/polar_baked_composite.[ch] and
+# tools/room_bundle_poc_gen.c, which a dozen other workflows compile. Rather
+# than add this branch to a dozen allowlists, the last job here compiles those
+# shared sources in the define combinations the other branches use, so a change
+# made for the palette work cannot reach them as a surprise compile error. That
+# has happened before -- see the comment in hero-sprite-lod-flat-room-proof.yml.
+
+on:
+  push:
+    branches:
+      - temp/doomguy-bg-palette-assignment
+    paths:
+      - ".github/workflows/doomguy-bg-palette-lock.yml"
+      - "assets/gg-hero/doomguy-bg-palettes.json"
+      - "tools/palette/**"
+      - "tools/polar_baked_composite.[ch]"
+      - "tools/room_mesh_bake.[ch]"
+      - "tools/room_bundle_poc_gen.c"
+      - "tests/**"
+  workflow_dispatch:
+
+concurrency:
+  group: bg-palette-lock-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  palette-lock:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      LOCK: >-
+        -DROOM_BUNDLE_DOOMGUY_GENERATED
+        -DROOM_BUNDLE_DOOMGUY_FLOOR_MOUNT=1
+        -DROOM_BUNDLE_DOOMGUY_GROUNDING=1
+        -DROOM_BUNDLE_DOOMGUY_RAMP=3
+        -DROOM_BUNDLE_DOOMGUY_UNLIT=1
+      WARN: -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc -Itools
+      SRC: tools/polar_baked_composite.c tools/room_mesh_bake.c tools/room_bundle_poc_gen.c
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user pillow pytest
+
+      - name: Unit tests
+        run: |
+          set -euo pipefail
+          mkdir -p build/lock
+          python3 -m pytest tests/ -q
+          cc $WARN tools/polar_baked_composite.c tools/room_mesh_bake.c \
+            tests/test_rmb_shadow_map.c -lm -o build/lock/test-shadow
+          build/lock/test-shadow
+
+      - name: Measure the lattice in the locked configuration
+        run: |
+          set -euo pipefail
+          mkdir -p build/lock/dump
+          cc $WARN $LOCK $SRC -lm -o build/lock/bake
+          ROOM_BUNDLE_PALETTE_PROBE=3 \
+          ROOM_BUNDLE_PALETTE_SETS=build/lock/sets-3.txt \
+          ROOM_BUNDLE_PALETTE_PROBE_DUMP=build/lock/dump \
+            build/lock/bake build/lock/out | tee build/lock/probe.txt
+          # 15 reachable positions x 16 yaws. If the lattice shrinks, the
+          # feasibility result below is being proved over less than it claims.
+          grep -q '^PALETTE_PROBE_LATTICE positions=15 yaws=16 states=240$' \
+            build/lock/probe.txt
+          grep -q '^PALETTE_PROBE .*frames=240 cells=86400 ' build/lock/probe.txt
+
+      - name: The committed palette pair satisfies every cell
+        run: |
+          set -euo pipefail
+          python3 tools/palette/nudge_check.py build/lock 3 \
+            assets/gg-hero/doomguy-bg-palettes.json \
+            | tee build/lock/nudge.txt
+          # nudge_check.py already exits non-zero on failure and on a stale
+          # measured block. Asserting the line too keeps a future refactor of
+          # its exit handling from turning this job into a no-op.
+          grep -q '^NUDGE_CHECK_PASS$' build/lock/nudge.txt
+          grep -q '^NUDGE_CHECK direct=86397 nudged=3 unsatisfied=0 total=86400$' \
+            build/lock/nudge.txt
+
+      - name: Three unsatisfiable cells is the exact optimum, not a search result
+        run: |
+          set -euo pipefail
+          # With 19 colours each 16-entry palette drops exactly three, and a
+          # colour dropped by both could never be drawn, so the drop-sets are
+          # disjoint and every one of the C(19,3)*C(16,3) = 542,640 pairs is
+          # enumerable. That makes 3 a proven floor: no assignment does better,
+          # so the substitution nudge is not papering over a worse palette.
+          python3 tools/palette/exact_bg_palettes.py build/lock 3 \
+            | tee build/lock/exact.txt
+          grep -q '^EXACT_BG_PALETTES colours=19 unsatisfied=3 total=86400$' \
+            build/lock/exact.txt
+          python3 - <<'PY'
+          import json
+          cfg = json.load(open("assets/gg-hero/doomguy-bg-palettes.json"))
+          m = cfg["measured"]
+          # The file quotes the optimum, so the file has to agree with it.
+          assert m["colours"] == 19, m
+          assert m["fit_after_substitution"] == 3, m
+          assert m["unsatisfied"] == 0, m
+          assert m["cells"] == 86400 and m["states"] == 240, m
+          assert cfg["config"] == {"families": 3, "ramp_stops": 3,
+                                   "statue_unlit": True, "grounding": True,
+                                   "floor_mount": True}, cfg["config"]
+          print("committed file agrees with the solved optimum")
+          PY
+
+      - name: The statue-unlit sweep is doing real work
+        run: |
+          set -euo pipefail
+          # Halving the statue's palette cost is the whole reason three
+          # families fit, so the gate must not be vacuous. Built with the sweep
+          # off, the lit variants come back and the universe must exceed what
+          # two palettes can hold -- which is also the exact regression that
+          # went unnoticed when the exclusion was applied at the wrong point in
+          # the pass order.
+          mkdir -p build/unlit-off
+          cc $WARN -DROOM_BUNDLE_DOOMGUY_GENERATED \
+            -DROOM_BUNDLE_DOOMGUY_FLOOR_MOUNT=1 \
+            -DROOM_BUNDLE_DOOMGUY_GROUNDING=1 \
+            -DROOM_BUNDLE_DOOMGUY_RAMP=3 \
+            -DROOM_BUNDLE_DOOMGUY_UNLIT=0 \
+            $SRC -lm -o build/unlit-off/bake
+          ROOM_BUNDLE_PALETTE_PROBE=3 \
+          ROOM_BUNDLE_PALETTE_SETS=build/unlit-off/sets-3.txt \
+            build/unlit-off/bake build/unlit-off/out > /dev/null
+          python3 - <<'PY'
+          def universe(path):
+              u = 0
+              for line in open(path):
+                  u |= int(line.split()[0])
+              return u
+          def ids(u):
+              out, i = [], 0
+              while u:
+                  if u & 1:
+                      out.append(i)
+                  u >>= 1
+                  i += 1
+              return out
+          off = ids(universe("build/unlit-off/sets-3.txt"))
+          on = ids(universe("build/lock/sets-3.txt"))
+          lit_off = [b for b in off if b >= 16 and (b - 16) % 2]
+          assert lit_off, "sweep off and still no lit statue pixels: gate is vacuous"
+          assert not [b for b in on if b >= 16 and (b - 16) % 2], "sweep leaked"
+          assert len(on) == 19, len(on)
+          assert len(off) > len(on), (len(off), len(on))
+          print("sweep off: %d colours (%d lit statue variants) -> on: %d"
+                % (len(off), len(lit_off), len(on)))
+          PY
+
+      - name: Sanitized bake
+        run: |
+          set -euo pipefail
+          cc -std=c99 -O1 -g -Wall -Wextra -Wpedantic -Werror \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            $LOCK -Isrc -Itools $SRC -lm -o build/lock/bake-san
+          mkdir -p build/lock/san
+          ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 \
+          UBSAN_OPTIONS=halt_on_error=1 \
+            ROOM_BUNDLE_ONLY=11 ROOM_BUNDLE_SCHEDULER_MAX_UPLOADS=512 \
+            build/lock/bake-san build/lock/san > /dev/null
+
+      - name: Shared bake sources still build for the other branches
+        run: |
+          set -euo pipefail
+          # These are the define combinations the other workflows compile the
+          # same three translation units with. Checking them here is cheap and
+          # means palette work cannot land a compile error that only shows up
+          # on a branch nobody is looking at.
+          mkdir -p build/compat
+          while read -r label defines; do
+            [ -n "$label" ] || continue
+            echo "=== $label"
+            # shellcheck disable=SC2086
+            cc $WARN $defines $SRC -lm -o "build/compat/$label"
+          done <<'COMBOS'
+          plain
+          generated -DROOM_BUNDLE_DOOMGUY_GENERATED
+          mount -DROOM_BUNDLE_DOOMGUY_GENERATED -DROOM_BUNDLE_DOOMGUY_FLOOR_MOUNT=1
+          grounding -DROOM_BUNDLE_DOOMGUY_GENERATED -DROOM_BUNDLE_DOOMGUY_FLOOR_MOUNT=1 -DROOM_BUNDLE_DOOMGUY_GROUNDING=1
+          ramp4 -DROOM_BUNDLE_DOOMGUY_GENERATED -DROOM_BUNDLE_DOOMGUY_FLOOR_MOUNT=1 -DROOM_BUNDLE_DOOMGUY_RAMP=4
+          ramp5 -DROOM_BUNDLE_DOOMGUY_GENERATED -DROOM_BUNDLE_DOOMGUY_FLOOR_MOUNT=1 -DROOM_BUNDLE_DOOMGUY_RAMP=5
+          deep -DROOM_BUNDLE_DOOMGUY_GENERATED -DROOM_BUNDLE_DOOMGUY_FLOOR_MOUNT=1 -DROOM_BUNDLE_DOOMGUY_DEEP_SHADING=1
+          shadowfrac -DROOM_BUNDLE_DOOMGUY_GENERATED -DROOM_BUNDLE_DOOMGUY_FLOOR_MOUNT=1 -DROOM_BUNDLE_DOOMGUY_SHADOW_FRACTION=0.225
+          COMBOS
+
+      - name: Palette decision, resolved on a real frame
+        run: |
+          set -euo pipefail
+          python3 tools/palette/render_palette_decision.py \
+            assets/gg-hero/doomguy-bg-palettes.json build/lock/dump \
+            build/lock/palette-decision.png | tee build/lock/decision.txt
+          grep -q '^DECISION_RENDER ' build/lock/decision.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: doomguy-bg-palette-lock
+          path: |
+            build/lock/probe.txt
+            build/lock/nudge.txt
+            build/lock/exact.txt
+            build/lock/decision.txt
+            build/lock/sets-3.txt
+            build/lock/palette-decision.png
+            assets/gg-hero/doomguy-bg-palettes.json
+          if-no-files-found: error
+          retention-days: 30
