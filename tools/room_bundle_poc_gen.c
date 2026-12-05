@@ -2731,6 +2731,62 @@ static uint8_t doom_play_grid_connected(const uint8_t *lut,uint8_t count){
  * palette per cell, so a cell needing more than 16 distinct entries cannot be
  * drawn at all; the host preview picks per pixel and cannot see this.
  */
+/*
+ * Orbit variant: the camera rides a circle around the statue at one fixed
+ * radius, always aimed inward -- "free rotate about" rather than free walk.
+ * Distance is no longer a degree of freedom, so this is the cheapest viewing
+ * model that still shows every side.
+ */
+static void probe_doomguy_orbit(double radius,uint8_t angles,uint8_t families,
+                                const char *dump,double eye_z){
+    World w;
+    uint8_t a;uint8_t dumped=0u;(void)dumped;
+    uint16_t map[TSP_MAP_CELLS];
+    make_world(11u,&w);
+    tsp_host_composite_codec_disable();
+    tsp_host_composite_set_scene(&w.scene);
+    tsp_host_composite_palette_probe_begin(
+        ROOM_BUNDLE_DOOMGUY_VISUAL_OWNER,families);
+    for(a=0u;a<angles;++a){
+        Pose p;
+        double th=(double)a*(2.0*3.14159265358979323846/(double)angles);
+        uint8_t x0=0u,y0=0u,x1=0u,y1=0u;
+        uint16_t px;
+        p.x=78.0+radius*cos(th);
+        p.y=24.0+radius*sin(th);
+        /* Eye height IS the aim point: the renderer has no pitch, so whatever
+         * world Z the camera sits at is what lands on the screen's centre
+         * line. Putting it at the figure's hips is what keeps the statue
+         * centred instead of sliding up the frame as it gets closer.
+         *
+         * Yaw is computed at full 8-bit resolution rather than through
+         * doom_play_target_yaw(), which quantises to the walkable build's 16
+         * facings (and returns 0..15, needing a x16 to become a yaw). For a
+         * pure orbit there is no reason to snap: a 22.5 degree aim error is
+         * what makes the subject drift across the frame between steps. */
+        p.z=eye_z;
+        p.yaw=(uint8_t)(((int)lround(atan2(24.0-p.y,78.0-p.x)*256.0/(2.0*PI)))&255);
+        tsp_host_composite_reset_cache();
+        render_pose(&w,&p,map);
+        px=tsp_host_composite_owner_bounds(
+               ROOM_BUNDLE_DOOMGUY_VISUAL_OWNER,&x0,&y0,&x1,&y1);
+        printf("ORBIT angle=%u radius=%.1f eye=%.1f px=%u bounds=(%u,%u)-(%u,%u)"
+               " top_clip=%u side_clip=%u\n",
+               (unsigned)a,radius,eye_z,(unsigned)px,
+               (unsigned)x0,(unsigned)y0,(unsigned)x1,(unsigned)y1,
+               (unsigned)(px&&y0==0u),(unsigned)(px&&(x0==0u||x1==159u)));
+        tsp_host_composite_palette_probe_frame();
+        if(dump&&px){
+            char q[512];
+            snprintf(q,sizeof(q),"%s/orbit-%03u.ppm",dump,(unsigned)a);
+            (void)tsp_host_composite_write_ppm(q);
+            dumped=1u;
+        }
+    }
+    printf("ORBIT_DONE radius=%.1f angles=%u\n",radius,(unsigned)angles);
+    tsp_host_composite_palette_probe_report();
+}
+
 static void probe_doomguy_palette(void){
     World w;
     uint8_t lut[DOOM_PLAY_GRID_W*DOOM_PLAY_GRID_H];
@@ -3352,6 +3408,18 @@ int main(int argc,char **argv){
 
 #ifdef ROOM_BUNDLE_DOOMGUY_GENERATED
     if(getenv("ROOM_BUNDLE_PALETTE_PROBE")){
+        const char *orb=getenv("ROOM_BUNDLE_PALETTE_PROBE_ORBIT");
+        if(orb){
+            const char *fe=getenv("ROOM_BUNDLE_PALETTE_PROBE");
+            const char *ae=getenv("ROOM_BUNDLE_PALETTE_PROBE_ANGLES");
+            const char *ey=getenv("ROOM_BUNDLE_PALETTE_PROBE_EYE");
+            probe_doomguy_orbit(atof(orb),
+                                (uint8_t)(ae?atoi(ae):32),
+                                (uint8_t)atoi(fe),
+                                getenv("ROOM_BUNDLE_PALETTE_PROBE_DUMP"),
+                                ey?atof(ey):16.0);
+            return 0;
+        }
         probe_doomguy_palette();
         return 0;
     }
