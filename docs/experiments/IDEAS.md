@@ -5,6 +5,10 @@ are started.
 
 ## Fixed camera frame, spinning statue
 
+**Started -- see `DOOMGUY_TURNTABLE.md`.** Built as a Game Gear ROM and
+verified pixel-exact against the host bake in an emulator. The notes below are
+the original rationale, kept as written.
+
 Drop free walk for a single fixed viewpoint and let the statue rotate in place.
 The win is not the pattern count — it is that **almost the entire background
 becomes one static image**. Only the region the statue casts shadow onto (the

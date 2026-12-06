@@ -2276,6 +2276,32 @@ int tsp_host_composite_write_owner_contrast_ppm(const char *path,uint8_t sid){
     fclose(f);return 1;
 }
 
+int tsp_host_composite_write_colour_ids(const char *path,uint8_t hero_sid){
+    /* Classification mirrors tsp_host_composite_palette_probe_frame exactly,
+     * so a frame written here resolves against the same palette lock. */
+    FILE *f=fopen(path,"wb");
+    uint16_t y,x;
+    if(!f)return 0;
+    for(y=0u;y<144u;++y)for(x=0u;x<160u;++x){
+        uint16_t cell=(uint16_t)(y>>3)*TSP_COLS+(uint16_t)(x>>3);
+        uint16_t i=(uint16_t)((y&7u)*8u+(x&7u));
+        uint8_t raw=g_cells[cell][i],id;
+        uint8_t lit=(uint8_t)(g_lighting_stage>=TSP_HOST_LIGHT_HARD&&
+                              g_lit[cell][i]&&light_reactive(raw));
+        if(g_owner[cell][i]==hero_sid&&raw!=SEM_BLACK){
+            uint8_t rp=ramp_pos(raw),fam=g_family[cell][i];
+            if(rp==0xffu)rp=0u;
+            if(fam>2u)fam=2u;
+            id=(uint8_t)(16u+(fam*SHADE_RAMP_LEN+rp)*2u+lit);
+        }else{
+            if(raw>7u)raw=0u;
+            id=(uint8_t)(lit?8u+raw:raw);
+        }
+        fputc(id,f);
+    }
+    fclose(f);return 1;
+}
+
 int tsp_host_composite_write_ppm(const char *path){
     /* Preview ramp. Indices 0..5 are unchanged so every previously captured
      * frame still compares byte-for-byte; 6 and 7 are the interstitial bands,

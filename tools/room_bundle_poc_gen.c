@@ -1113,6 +1113,14 @@ static void add_showcase_shell(World *w){
 }
 
 
+/* Statue yaw about its own vertical axis, in degrees. Zero everywhere except
+ * the turntable bake, which re-makes the world once per angle so the cast
+ * shadow, AO and crease terms are all re-measured on the turned geometry
+ * rather than rotated as a picture. */
+#ifdef ROOM_BUNDLE_DOOMGUY_GENERATED
+static double g_doomguy_yaw_deg=0.0;
+#endif
+
 static void add_doomguy_proxy_mesh(RMBScene *m){
 #ifdef ROOM_BUNDLE_DOOMGUY_GENERATED
 #if ROOM_BUNDLE_DOOMGUY_FLOOR_MOUNT
@@ -1122,14 +1130,15 @@ static void add_doomguy_proxy_mesh(RMBScene *m){
      * ROOM_BUNDLE_DOOMGUY_FLOOR_Z (0.0) places that bound flush on the floor
      * at any scale -- no separate plinth-height bookkeeping required. */
     RMBTransform t=rmb_transform(78.0,24.0,(double)ROOM_BUNDLE_DOOMGUY_FLOOR_Z,
-                                 0,0,0,
+                                 0,0,g_doomguy_yaw_deg,
                                  (double)ROOM_BUNDLE_DOOMGUY_SCALE,
                                  (double)ROOM_BUNDLE_DOOMGUY_SCALE,
                                  (double)ROOM_BUNDLE_DOOMGUY_SCALE);
 #else
     /* Fixed art-direction scale: 135% of the original 19-unit normalization.
      * Plinth height is NOT part of this scale. */
-    RMBTransform t=rmb_transform(78.0,24.0,3.0,0,0,0,1.35,1.35,1.35);
+    RMBTransform t=rmb_transform(78.0,24.0,3.0,0,0,g_doomguy_yaw_deg,
+                                 1.35,1.35,1.35);
 #endif
     uint8_t visual=rmb_new_object(m,RMB_OUTLINE_NONE);
     uint8_t lighting=rmb_new_object(m,RMB_OUTLINE_NONE);
@@ -2749,6 +2758,61 @@ static uint8_t doom_play_grid_connected(const uint8_t *lut,uint8_t count){
  * Distance is no longer a degree of freedom, so this is the cheapest viewing
  * model that still shows every side.
  */
+/*
+ * Fixed camera, turning statue.
+ *
+ * The camera never moves, so the room is one static picture and only the
+ * statue and the floor its shadow falls on change from angle to angle. Each
+ * angle re-makes the world with the statue turned in place, so the light stays
+ * fixed in the room and the shadow swings round the base the way it would on
+ * a real turntable.
+ *
+ * Writes, per angle, the frame as per-pixel abstract colour ids (the same
+ * alphabet the palette probe and doomguy-bg-palettes.json use) plus a PPM
+ * preview. tools/turntable/pack_turntable.py turns those into a ROM pack.
+ *
+ *   ROOM_BUNDLE_TURNTABLE=<angles>        default 64
+ *   ROOM_BUNDLE_TURNTABLE_CAM=x,y,z,yaw   camera, yaw in 0..255 units
+ */
+static void bake_doomguy_turntable(const char *outdir){
+    const char *ae=getenv("ROOM_BUNDLE_TURNTABLE");
+    const char *ce=getenv("ROOM_BUNDLE_TURNTABLE_CAM");
+    unsigned angles=ae?(unsigned)atoi(ae):64u;
+    double cx=78.0-30.0,cy=24.0,cz=13.0;int cyaw=-1;
+    unsigned a;
+    uint16_t map[TSP_MAP_CELLS];
+    if(!angles||angles>256u)die("ROOM_BUNDLE_TURNTABLE must be 1..256");
+    if(ce&&sscanf(ce,"%lf,%lf,%lf,%d",&cx,&cy,&cz,&cyaw)<3)
+        die("ROOM_BUNDLE_TURNTABLE_CAM wants x,y,z[,yaw]");
+    if(cyaw<0)
+        cyaw=(int)lround(atan2(24.0-cy,78.0-cx)*256.0/(2.0*PI))&255;
+    for(a=0u;a<angles;++a){
+        World w;Pose p;char q[512];
+        uint8_t x0=0u,y0=0u,x1=0u,y1=0u;uint16_t px;
+        g_doomguy_yaw_deg=360.0*(double)a/(double)angles;
+        make_world(11u,&w);
+        tsp_host_composite_codec_disable();
+        tsp_host_composite_set_scene(&w.scene);
+        p.x=cx;p.y=cy;p.z=cz;p.yaw=(uint8_t)cyaw;
+        tsp_host_composite_reset_cache();
+        render_pose(&w,&p,map);
+        px=tsp_host_composite_owner_bounds(
+               ROOM_BUNDLE_DOOMGUY_VISUAL_OWNER,&x0,&y0,&x1,&y1);
+        snprintf(q,sizeof(q),"%s/tt-%03u.ids",outdir,a);
+        if(!tsp_host_composite_write_colour_ids(q,ROOM_BUNDLE_DOOMGUY_VISUAL_OWNER))
+            die("turntable id dump failed");
+        snprintf(q,sizeof(q),"%s/tt-%03u.ppm",outdir,a);
+        (void)tsp_host_composite_write_ppm(q);
+        printf("TURNTABLE angle=%u yaw_deg=%.2f px=%u bounds=(%u,%u)-(%u,%u)\n",
+               a,g_doomguy_yaw_deg,(unsigned)px,(unsigned)x0,(unsigned)y0,
+               (unsigned)x1,(unsigned)y1);
+        fflush(stdout);
+    }
+    printf("TURNTABLE_DONE angles=%u cam=%.2f,%.2f,%.2f,%d\n",
+           angles,cx,cy,cz,cyaw);
+    g_doomguy_yaw_deg=0.0;
+}
+
 static void probe_doomguy_orbit(double radius,uint8_t angles,uint8_t families,
                                 const char *dump,double eye_z){
     World w;
@@ -3445,6 +3509,10 @@ int main(int argc,char **argv){
             return 0;
         }
         probe_doomguy_palette();
+        return 0;
+    }
+    if(getenv("ROOM_BUNDLE_TURNTABLE")){
+        bake_doomguy_turntable(outdir);
         return 0;
     }
     if(getenv("ROOM_BUNDLE_PLAYABLE")){
