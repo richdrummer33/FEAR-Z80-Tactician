@@ -2,49 +2,58 @@
  * Fixed-camera turntable: the coloured diorama statue turning in place in the
  * lit room, on a Game Gear.
  *
- * The camera never moves, so the room is a static picture loaded once at boot.
- * Each angle only replaces the statue and the floor its shadow sweeps:
+ * The camera never moves, so only the statue and the floor its shadows sweep
+ * change from angle to angle. All tiles share one VRAM pool (built by
+ * tools/turntable/pack_turntable.py):
  *
- *   - its tiles stream into whichever of the two VRAM buffers is NOT on screen
- *     (angle i always uses buffer i & 1), a fixed number of tiles per frame;
- *   - when an angle's tiles are all resident, its name-table spans are written
- *     at the start of the next VBlank, so the switch is atomic and a half-drawn
- *     angle is never shown.
+ *   - a tile still needed by the next angle keeps its slot; a new one goes to
+ *     a free slot that the angle on screen does not use, so the next angle's
+ *     tiles stream in during active display without disturbing the picture;
+ *   - when they are all in and the angle has had TT_FRAMES_PER_ANGLE frames,
+ *     only the name-table cells that change are rewritten, at the start of
+ *     VBlank, so the switch is atomic and a half-drawn angle is never shown.
  *
- * Every angle takes exactly TT_FRAMES_PER_ANGLE frames, so the statue turns
- * at a constant speed whatever each angle's upload size.
+ * Tile streaming is paced by the V counter rather than a fixed tile count:
+ * it stops a few lines before VBlank (TT_UPLOAD_LIMIT) and resumes, mid-run
+ * if need be, in the next frame.
  *
  * Interrupts stay off and VBlank is found by polling the V counter: the
  * GBDK frame ISR touches the VDP address register, which would silently
  * redirect a tile stream that it interrupted.
  *
- * Tile streaming runs during active display as well, at 28 T-states per byte
- * (OUTI plus three NOPs), which is inside the VDP's safe access rate outside
- * VBlank. Name-table spans use OTIR and are only ever written inside VBlank.
+ * Tiles stream at 28 T-states per byte (OUTI plus three NOPs), inside the
+ * VDP's safe rate during active display. Name spans use OTIR, VBlank only.
  *
  * Controls: none needed. START pauses or resumes the turn; holding LEFT or
- * RIGHT while paused steps it a frame at a time.
+ * RIGHT while paused lets it run.
  */
 #include <stdint.h>
 #include <gbdk/platform.h>
 #include "turntable_data.h"
 
-/* One frame is 59,736 T and a streamed tile costs ~940 T. The first frame of
- * an angle carries the name swap (~9 kT) plus TT_FIRST_CAP tiles; later frames
- * stream TT_UPLOAD_CAP. Both are set by the packer and leave margin before the
- * next VBlank; g_tt_vline records where each frame's work ended. */
-#define TT_FRAMES_PER_ANGLE TT_VBLANKS_PER_ANGLE
+/* Last V-counter line on which a tile may start: a tile takes ~4.2 lines, so
+ * the stream is always idle again before line 192 (0xC0) starts VBlank. */
+#define TT_UPLOAD_LIMIT 0xBAu
 
 /* VDP_CMD (0xBF) and VDP_DATA (0xBE) come from <sms/hardware.h>. */
 #define VDP_CTRL VDP_CMD
 
-/* Parameters for the two naked routines below. */
 const uint8_t *g_src;
 uint8_t g_count;
 
 volatile uint8_t g_tt_angle;     /* angle on screen, for an emulator to read */
 volatile uint16_t g_tt_frames;   /* frames since boot */
 volatile uint8_t g_tt_vline;     /* V counter when this frame's work finished */
+volatile uint8_t g_tt_late;      /* angles that needed more than their frames */
+volatile uint8_t g_tt_swapline;  /* V counter after the last name swap */
+
+/* Upload cursor: next byte of the run stream, runs not yet started, tiles
+ * left in the current run, VRAM address (hi|0x40) of its next tile. */
+const uint8_t *g_up_ptr;
+uint8_t g_up_runs;
+uint8_t g_up_left;
+uint16_t g_up_addr;
+uint8_t g_up_limit;
 __sfr __at 0x7E VDP_VCOUNT;
 
 static void vram_addr(uint16_t a){
@@ -52,16 +61,44 @@ static void vram_addr(uint16_t a){
     VDP_CTRL=(uint8_t)((a>>8)|0x40u);
 }
 
-/* g_count tiles from g_src to the current VRAM address, 28 T per byte. */
-void tt_stream_tiles(void) __naked {
+/* Stream the upload cursor's tiles until it is empty or the V counter
+ * reaches g_up_limit (somewhere in 0x00..0xBF; 0xC0 never stops). */
+void tt_upload(void) __naked {
     __asm
-    ld hl,(_g_src)
-    ld a,(_g_count)
-    or a
-    ret z
-    ld e,a
+    ld hl,(_g_up_ptr)
+    ld de,(_g_up_addr)
     ld c,#0xBE
+    ld a,(_g_up_left)
+    or a
+    jr nz,00004$
+00003$:
+    ld a,(_g_up_runs)
+    or a
+    jp z,00009$
+    dec a
+    ld (_g_up_runs),a
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    inc hl
+    ld a,(hl)
+    inc hl
+    ld (_g_up_left),a
+00004$:
+    ld a,e
+    out (0xBF),a
+    ld a,d
+    out (0xBF),a
 00001$:
+    in a,(0x7E)
+    cp #0xC0
+    jr nc,00002$
+    ld b,a
+    ld a,(_g_up_limit)
+    cp b
+    jp c,00009$
+    jp z,00009$
+00002$:
     outi
     nop
     nop
@@ -190,8 +227,20 @@ void tt_stream_tiles(void) __naked {
     nop
     nop
     nop
-    dec e
+    ld a,e
+    add a,#32
+    ld e,a
+    jr nc,00005$
+    inc d
+00005$:
+    ld a,(_g_up_left)
+    dec a
+    ld (_g_up_left),a
     jp nz,00001$
+    jp 00003$
+00009$:
+    ld (_g_up_ptr),hl
+    ld (_g_up_addr),de
     ret
     __endasm;
 }
@@ -208,20 +257,8 @@ void tt_out_fast(void) __naked {
     __endasm;
 }
 
-/* Wait for the start of the next VBlank: V counter == 192.
- *
- * The status flag is not used. Polling it races the VDP (a read that lands as
- * the flag is set can clear it unseen, losing a whole frame), and in practice
- * it dropped a frame most of the time. The V counter visits 0xC0 exactly once
- * per frame on NTSC (0x00..0xDA, then 0xD5..0xFF), and a line lasts 228 T,
- * far longer than this loop, so it cannot be stepped over. */
-static void wait_vblank(void){
-    while(VDP_VCOUNT!=0xC0u){}
-    ++g_tt_frames;
-}
-
-/* g_count spans from g_src: VRAM address (lo, hi|0x40), byte count, words.
- * ~21 T per byte plus ~70 T per span: well inside VBlank. */
+/* g_count (>0) spans from g_src: VRAM address (lo, hi|0x40), byte count,
+ * words. ~21 T per byte plus ~70 T per span: well inside VBlank. */
 void tt_play_spans(void) __naked {
     __asm
     ld hl,(_g_src)
@@ -244,52 +281,59 @@ void tt_play_spans(void) __naked {
     __endasm;
 }
 
+/* Wait for the start of the next VBlank: V counter == 192.
+ *
+ * The status flag is not used. Polling it races the VDP (a read that lands as
+ * the flag is set can clear it unseen, losing a whole frame). The V counter
+ * visits 0xC0 exactly once per frame on NTSC (0x00..0xDA, then 0xD5..0xFF),
+ * and a line lasts 228 T, far longer than this loop, so it cannot be missed. */
+static void wait_vblank(void){
+    while(VDP_VCOUNT!=0xC0u){}
+    ++g_tt_frames;
+}
+
+static void start_upload(uint8_t angle){
+    g_up_ptr=tt_up[angle];
+    g_up_runs=tt_up_runs[angle];
+    g_up_left=0u;
+}
+
+static uint8_t upload_done(void){
+    return (uint8_t)(g_up_runs==0u&&g_up_left==0u);
+}
+
 static void write_spans(uint8_t angle){
+    const uint8_t *p;
     SWITCH_ROM(TT_BANK(angle));
-    g_src=tt_names[angle];
-    g_count=TT_SPANS;
-    tt_play_spans();
-}
-
-static void upload_chunk(uint8_t angle,uint8_t first,uint8_t n){
-    SWITCH_ROM(TT_BANK(angle));
-    vram_addr((uint16_t)((tt_first_slot[angle]+first)*32u));
-    g_src=tt_tiles[angle]+(uint16_t)first*32u;
-    g_count=n;
-    tt_stream_tiles();
-}
-
-static void upload_all(uint8_t angle){
-    uint8_t done=0u,n=tt_ntiles[angle];
-    while(done<n){
-        uint8_t k=(uint8_t)(n-done>TT_UPLOAD_CAP?TT_UPLOAD_CAP:n-done);
-        upload_chunk(angle,done,k);
-        done=(uint8_t)(done+k);
+    p=tt_names[angle];
+    if(*p){
+        g_src=p+1;
+        g_count=*p;
+        tt_play_spans();
     }
 }
 
 void main(void){
-    uint8_t row,shown=0u,next,frame=0u,done=0u,paused=0u,prev_keys=0u;
+    uint8_t row,shown=0u,next=1u,frame=0u,paused=0u,prev_keys=0u;
 
     DISPLAY_OFF;
     __WRITE_VDP_REG(VDP_R2,R2_MAP_0x3800);
     /* No sprites are used, but the VDP still walks a sprite table every
      * line. Pin it to 0x3F00 (terminated below) and pin sprite patterns to
-     * the low 256 slots explicitly rather than trusting start-up defaults: the
-     * streamed tile buffers live in slots 256+ too. */
+     * the low 256 slots explicitly rather than trusting start-up defaults. */
     __WRITE_VDP_REG(VDP_R5,R5_SAT_0x3F00);
     __WRITE_VDP_REG(VDP_R6,R6_DATA_0x0000);
     HIDE_SPRITES;
     SET_BORDER_COLOR(0u);
     set_bkg_palette(0u,2u,(const palette_color_t *)tt_cram);
     __critical {
-        /* Sprite table terminator, so no stray sprite is ever drawn. */
-        vram_addr(0x3F00u);VDP_DATA=0xD0u;
-        vram_addr(0u);
-        g_src=tt_resident;
-        g_count=(uint8_t)TT_RESIDENT_TILES;
-        tt_stream_tiles();
-        upload_all(0u);
+        vram_addr(0x3F00u);VDP_DATA=0xD0u;   /* empty sprite table */
+        SWITCH_ROM(BANK(tt_boot));
+        g_up_ptr=tt_boot_tiles;
+        g_up_runs=(uint8_t)TT_BOOT_RUNS;
+        g_up_left=0u;
+        g_up_limit=0xC0u;                    /* display is off: no deadline */
+        tt_upload();
         for(row=0u;row<18u;++row){
             vram_addr((uint16_t)(0x3800u+((uint16_t)(TT_NT_ROW0+row)*32u+TT_NT_COL0)*2u));
             g_src=(const uint8_t *)(tt_boot_names+(uint16_t)row*20u);
@@ -298,33 +342,36 @@ void main(void){
         }
     }
     disable_interrupts();
+    g_up_limit=TT_UPLOAD_LIMIT;
+    start_upload(next);
     DISPLAY_ON;
 
-    next=1u;
     wait_vblank();
     for(;;){
         uint8_t keys;
         wait_vblank();
         /* Name swap first, while VBlank is still young. */
-        if(frame==0u&&done){
-            write_spans(next);
-            shown=next;g_tt_angle=shown;
-            next=(uint8_t)(shown+1u==TT_ANGLES?0u:shown+1u);
-            done=0u;
+        if(frame>=TT_FRAMES_PER_ANGLE){
+            if(upload_done()){
+                write_spans(next);
+                g_tt_swapline=VDP_VCOUNT;
+                shown=next;g_tt_angle=shown;
+                next=(uint8_t)(shown+1u==TT_ANGLES?0u:shown+1u);
+                start_upload(next);
+                frame=0u;
+            }else{
+                ++g_tt_late;
+            }
         }
         keys=joypad();
         if((keys&J_START)&&!(prev_keys&J_START))paused^=1u;
         prev_keys=keys;
         if(paused&&!(keys&(J_LEFT|J_RIGHT))){continue;}
-        if(!done){
-            /* Frame 0 also carried the swap, so it streams fewer tiles. */
-            uint8_t n=tt_ntiles[next];
-            uint8_t first=frame?(uint8_t)(TT_FIRST_CAP+(frame-1u)*TT_UPLOAD_CAP):0u;
-            uint8_t cap=frame?TT_UPLOAD_CAP:TT_FIRST_CAP;
-            if(first<n)
-                upload_chunk(next,first,(uint8_t)(n-first>cap?cap:n-first));
+        if(!upload_done()){
+            SWITCH_ROM(TT_BANK(next));
+            tt_upload();
         }
         g_tt_vline=VDP_VCOUNT;
-        if(++frame==TT_FRAMES_PER_ANGLE){frame=0u;done=1u;}
+        if(frame<TT_FRAMES_PER_ANGLE)++frame;
     }
 }

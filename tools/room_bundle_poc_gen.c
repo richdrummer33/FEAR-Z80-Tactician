@@ -2779,14 +2779,20 @@ static void bake_doomguy_turntable(const char *outdir){
     const char *ce=getenv("ROOM_BUNDLE_TURNTABLE_CAM");
     unsigned angles=ae?(unsigned)atoi(ae):64u;
     double cx=78.0-30.0,cy=24.0,cz=13.0;int cyaw=-1;
-    unsigned a;
+    unsigned a,shard_k=0u,shard_n=1u;
     uint16_t map[TSP_MAP_CELLS];
     if(!angles||angles>256u)die("ROOM_BUNDLE_TURNTABLE must be 1..256");
     if(ce&&sscanf(ce,"%lf,%lf,%lf,%d",&cx,&cy,&cz,&cyaw)<3)
         die("ROOM_BUNDLE_TURNTABLE_CAM wants x,y,z[,yaw]");
     if(cyaw<0)
         cyaw=(int)lround(atan2(24.0-cy,78.0-cx)*256.0/(2.0*PI))&255;
-    for(a=0u;a<angles;++a){
+    /* ROOM_BUNDLE_TURNTABLE_SHARD=k/n bakes angles k, k+n, k+2n, ... so a
+     * long bake can run as n processes writing into one directory. */
+    {   const char *sh=getenv("ROOM_BUNDLE_TURNTABLE_SHARD");
+        if(sh&&(sscanf(sh,"%u/%u",&shard_k,&shard_n)!=2||!shard_n||shard_k>=shard_n))
+            die("ROOM_BUNDLE_TURNTABLE_SHARD wants k/n with k < n");
+    }
+    for(a=shard_k;a<angles;a+=shard_n){
         World w;Pose p;char q[512];
         uint8_t x0=0u,y0=0u,x1=0u,y1=0u;uint16_t px;
         g_doomguy_yaw_deg=360.0*(double)a/(double)angles;
@@ -2854,6 +2860,15 @@ static void probe_doomguy_orbit(double radius,uint8_t angles,uint8_t families,
                (unsigned)x0,(unsigned)y0,(unsigned)x1,(unsigned)y1,
                (unsigned)(px&&y0==0u),(unsigned)(px&&(x0==0u||x1==159u)));
         tsp_host_composite_palette_probe_frame();
+        {   const char *fd=getenv("ROOM_BUNDLE_PALETTE_PROBE_FRAMES");
+            if(fd){
+                char q[512];
+                snprintf(q,sizeof(q),"%s/orbit-%03u.ids",fd,(unsigned)a);
+                if(!tsp_host_composite_write_colour_ids(
+                       q,ROOM_BUNDLE_DOOMGUY_VISUAL_OWNER))
+                    die("orbit frame dump failed");
+            }
+        }
         if(dump&&px){
             char q[512];
             snprintf(q,sizeof(q),"%s/orbit-%03u.ppm",dump,(unsigned)a);
@@ -2909,6 +2924,18 @@ static void probe_doomguy_palette(void){
             render_pose(&w,&p,map);
             tsp_host_composite_palette_probe_state_label(
                 (int)ix,(int)iy,(int)yaw_i);
+            /* Every lattice state as colour ids, so a frame seen elsewhere
+             * can be traced back to the camera that produced it. */
+            {   const char *fd=getenv("ROOM_BUNDLE_PALETTE_PROBE_FRAMES");
+                if(fd){
+                    char q[512];
+                    snprintf(q,sizeof(q),"%s/state-%u-%u-%02u.ids",fd,
+                             (unsigned)ix,(unsigned)iy,(unsigned)yaw_i);
+                    if(!tsp_host_composite_write_colour_ids(
+                           q,ROOM_BUNDLE_DOOMGUY_VISUAL_OWNER))
+                        die("lattice frame dump failed");
+                }
+            }
             tsp_host_composite_palette_probe_frame();
             /* One aimed state dumped as pictures: the frame itself, which
              * owner each pixel belongs to, and the per-cell requirement, so
