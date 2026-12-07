@@ -2796,12 +2796,20 @@ static void bake_doomguy_turntable(const char *outdir){
         World w;Pose p;char q[512];
         uint8_t x0=0u,y0=0u,x1=0u,y1=0u;uint16_t px;
         g_doomguy_yaw_deg=360.0*(double)a/(double)angles;
+        /* Same-sized scene rebuilt at the same address: without this the
+         * statue keeps the first angle's per-vertex light and AO. */
+        rmb_invalidate_static_lighting();
         make_world(11u,&w);
         tsp_host_composite_codec_disable();
         tsp_host_composite_set_scene(&w.scene);
         p.x=cx;p.y=cy;p.z=cz;p.yaw=(uint8_t)cyaw;
         tsp_host_composite_reset_cache();
+        rmb_capture_begin();
         render_pose(&w,&p,map);
+        snprintf(q,sizeof(q),"%s/tt-%03u.cap",outdir,a);
+        if(!rmb_capture_write(q))die("turntable capture dump failed");
+        snprintf(q,sizeof(q),"%s/tt-%03u.fcov",outdir,a);
+        if(!tsp_host_composite_write_floor_cov(q))die("turntable floor dump failed");
         px=tsp_host_composite_owner_bounds(
                ROOM_BUNDLE_DOOMGUY_VISUAL_OWNER,&x0,&y0,&x1,&y1);
         snprintf(q,sizeof(q),"%s/tt-%03u.ids",outdir,a);

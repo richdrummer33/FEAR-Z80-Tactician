@@ -304,6 +304,7 @@ int tsp_host_composite_write_ppm(const char *path);
 /* The frame as one byte per pixel (160x144, row-major) in the abstract colour
  * alphabet of the palette probe: 0..7 ambient semantic, 8..15 lit semantic,
  * 16 + (family*5 + stop)*2 + lit for pixels owned by hero_sid. */
+int tsp_host_composite_write_floor_cov(const char *path);
 int tsp_host_composite_write_colour_ids(const char *path,uint8_t hero_sid);
 /* Diagnostics: same preview but masked to one owner id, so a histogram
  * measures a single object's shade distribution. */

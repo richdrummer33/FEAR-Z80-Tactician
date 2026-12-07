@@ -13,36 +13,56 @@ How the screen is split:
   dynamic cells   everything else: the statue and the floor its shadow
                   sweeps. Rewritten every angle, row span by row span.
 
-How VRAM is used (448 pattern slots below the name table at 0x3800):
+How VRAM is used (475 tile slots: the 448 below the name table at 0x3800,
+plus the name-table rows and sprite-table bytes the Game Gear never reads):
 
   one shared pool. A tile the next angle still needs keeps its slot; the
   next angle's NEW tiles are written into slots the angle on screen does not
   use, so the picture is never disturbed while they stream in. Then only the
   name-table cells that change are rewritten, in a single VBlank, so a
   half-drawn angle is never visible. This needs any two consecutive angles to
-  fit 448 tiles between them, which at 1.4 degree steps they do with room to
-  spare -- far less than two full per-angle buffers would need.
+  fit the pool between them.
 
-  Slot assignment is deterministic (survivors stay put, new tiles take the
-  lowest free slots), and the whole revolution is iterated to a fixed point,
-  so the state after angle N-1 -> 0 is exactly the state the ROM boots with
-  and the loop has no seam.
+  Slots are assigned per arc -- a stretch of consecutive angles a tile is on
+  screen, from the frame it is uploaded to its last angle -- by colouring
+  those arcs around the revolution (assign_slots). That is periodic by
+  construction, so the loop has no seam and the boot image is simply angle
+  0's slots.
+
+Two temporal phases (tools/turntable/tt_shade.py): when tt-NNN.a.ids and
+tt-NNN.b.ids exist, every angle is two pictures shown on alternate frames.
+Both phases' tiles count as the angle's set, so the next angle's uploads stay
+clear of either, and per angle there are two more span streams that flip the
+cells that differ between the phases. The swap always goes from phase B of
+one angle to phase A of the next, so frames per angle is even.
 
 Usage:
   pack_turntable.py DESIGN_JSON LOCK_JSON FRAME_DIR OUT_DIR [--step N]
-                    [--min-frames N] [--first-cap N] [--upload-cap N]
+                    [--min-frames N] [--hold N] [--first-cap N] [--upload-cap N]
+
+LOCK_JSON is the palette pair: the free-walk lock, or one solved for this
+bake by tools/turntable/tt_palettes.py.
 """
 import argparse
 import glob
 import json
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ttcolours import gg_colours, load_ids, name  # noqa: E402
+from ttcolours import gg_colours, load_ids, name, swap_cost  # noqa: E402
 
 COLS, ROWS = 20, 18
-SLOTS = 448                 # 0x3800 / 32: pattern RAM below the name table
+SLOTS = 512                 # tile indices a name word can address
+# Pattern RAM below the name table (0x3800 / 32 = 448 slots), plus the parts
+# of the name table the Game Gear never shows: its 160x144 window is rows
+# 3-20 of the map, so rows 0-2 (0x3800-0x38BF) and rows 21-27 (0x3D40-0x3EFF)
+# can hold tiles. 0x3F00 is the sprite table, but no sprite is used: only its
+# first byte (the 0xD0 terminator) is ever read, so slot 504 stays clear and
+# 505-511 (0x3F20-0x3FFF) are free too.
+FREE_SLOTS = (list(range(448)) + list(range(448, 454)) + list(range(490, 504))
+              + list(range(505, 512)))
 NT_COL0, NT_ROW0 = 6, 3     # where the GG's 160x144 window sits in the 32x28 map
 
 
@@ -60,6 +80,9 @@ def parse():
     ap.add_argument("--min-frames", type=int, default=1,
                     help="frames each angle is held at least; sets the turn "
                          "speed (60 / frames angle steps per second)")
+    ap.add_argument("--hold", type=int, default=0,
+                    help="force frames per angle, overriding the estimate "
+                         "from the caps (check g_tt_late in the emulator)")
     ap.add_argument("--upload-cap", type=int, default=56,
                     help="tiles streamed in each later frame")
     return ap.parse_args()
@@ -116,9 +139,9 @@ class Palettes:
                 if v in self.lists[p]:
                     out.append(self.lists[p].index(v))
                     continue
-                k = min(range(16), key=lambda k: rgb_dist(
-                    self.rgb[self.lists[p][k]], self.rgb[v]))
-                err += rgb_dist(self.rgb[self.lists[p][k]], self.rgb[v])
+                k = min(range(16), key=lambda k: swap_cost(
+                    self.rgb, v, self.lists[p][k]))
+                err += swap_cost(self.rgb, v, self.lists[p][k])
                 moved += 1
                 out.append(k)
             if best is None or err < best[0]:
@@ -151,14 +174,22 @@ def encode_tile(idx):
     return bytes(out)
 
 
-def cells_of(ids, pal):
+def cells_of(ids, pal, shown=None):
+    """ids -> [(palette, tile)] per cell. If shown is a list, it receives the
+    160x144 colour ids as they will actually appear (after any substitution
+    or nearest-colour fallback), for the emulator check."""
     out = []
+    eff = [0] * (160 * 144)
     for cy in range(ROWS):
         for cx in range(COLS):
             px = [pal.canon[ids[(cy * 8 + y) * 160 + cx * 8 + x]]
                   for y in range(8) for x in range(8)]
             p, idx = pal.index_cell(px)
             out.append((p, encode_tile(idx)))
+            for k in range(64):
+                eff[(cy * 8 + k // 8) * 160 + cx * 8 + k % 8] = pal.lists[p][idx[k]]
+    if shown is not None:
+        shown[:] = eff
     return out
 
 
@@ -171,24 +202,155 @@ def ordered_tiles(fr):
     return out
 
 
-def transition(state, tiles):
-    """state: tile -> slot for the angle on screen. Returns the next angle's
-    state and its uploads [(slot, tile)], sorted by slot."""
-    used = set(state.values())
-    nxt, ups = {}, []
-    for t in tiles:
-        if t in state:
-            nxt[t] = state[t]
-    free = (s for s in range(SLOTS) if s not in used)
-    for t in tiles:
-        if t not in nxt:
-            slot = next(free, None)
-            if slot is None:
-                raise SystemExit("two consecutive angles exceed %d slots" % SLOTS)
-            nxt[t] = slot
-            ups.append((slot, t))
-    ups.sort()
-    return nxt, ups
+class SlotsExhausted(Exception):
+    pass
+
+
+def fit_phases(framesA, framesB, limit):
+    """Make every pair of consecutive angles fit `limit` tiles (both phases)
+    by reverting phase-B cells to their phase-A tile. Returns the reverted
+    (angle, cell) pairs."""
+    n = len(framesA)
+
+    def tileset(i):
+        return {t for _, t in framesA[i]} | {t for _, t in framesB[i]}
+    sets = [tileset(i) for i in range(n)]
+    done = []
+    changed = True
+    while changed:
+        changed = False
+        for i in range(n):
+            while len(sets[i] | sets[i - 1]) > limit:
+                # Revert in whichever of the two has more phase-B-only cells.
+                cand = []
+                for j in (i, (i - 1) % n):
+                    onlyb = [c for c in range(len(framesB[j]))
+                             if framesB[j][c] != framesA[j][c]]
+                    cand.append((len(onlyb), j, onlyb))
+                cnt, j, onlyb = max(cand)
+                if not cnt:
+                    raise SlotsExhausted()
+                c = onlyb[-1]
+                framesB[j][c] = framesA[j][c]
+                sets[j] = tileset(j)
+                done.append((j, c))
+                changed = True
+    return done
+
+
+def assign_slots(tiles):
+    """Give every tile a VRAM slot for each stretch of angles it is on screen.
+
+    A tile's presence over the revolution splits into arcs of consecutive
+    angles (circularly). An arc starting at angle s is uploaded while angle
+    s-1 is shown and stays until its last angle e has been shown, so it holds
+    its slot over display times s-1..e. Two arcs that overlap in that time
+    need different slots; that is colouring a circular-arc graph, done here
+    greedily: whole-revolution tiles first, then arcs that run across the
+    seam (all of which are live at angle 0, so they are the boot image), then
+    the rest by start time, each into the first slot free for its whole span.
+    Because slots are assigned per arc rather than by replaying the loop, the
+    result is periodic by construction: there is no seam to settle.
+
+    Returns per-angle state (tile -> slot), per-angle uploads [(slot, tile)]
+    sorted, and the arc count."""
+    n = len(tiles)
+    present = {}
+    for i, ts in enumerate(tiles):
+        for t in ts:
+            present.setdefault(t, set()).add(i)
+    # Cut the circle where the fewest arcs are live, so as few arcs as
+    # possible run across the cut (each of those needs a slot of its own).
+    occ = [0] * n
+    arcs = []
+    for t, S in present.items():
+        if len(S) == n:
+            continue
+        for s0 in sorted(S):
+            if (s0 - 1) % n in S:
+                continue
+            e = s0
+            while (e + 1) % n in S:
+                e = (e + 1) % n
+            o = (s0 - 1) % n
+            ln = min((e - s0) % n + 2, n)
+            arcs.append((o, ln, s0, e, t))
+            for k2 in range(ln):
+                occ[(o + k2) % n] += 1
+    cut = min(range(n), key=lambda k2: occ[k2])
+    full, wrap, lin = [], [], []
+    for t, S in present.items():
+        if len(S) == n:
+            full.append(t)
+    for o, ln, s0, e, t in arcs:
+        o = (o - cut) % n                      # display time, from the cut
+        arc = (o, ln, s0, e, t)
+        if ln >= n:
+            full.append(arc)
+        elif o + ln - 1 >= n:
+            wrap.append(arc)
+        else:
+            lin.append(arc)
+    free = list(FREE_SLOTS)
+    k = len(free)
+    lo_end = [-1] * k            # wrap arc's part [0, lo_end]
+    hi_start = [n] * k           # wrap arc's part [hi_start, n-1]
+    busy_end = [-1] * k
+    used = [False] * k
+    slot_of = []                 # (s0, e, t, slot) with s0 None for full
+    ci = 0
+    for item in full:
+        if ci >= k:
+            raise SlotsExhausted()
+        used[ci] = True
+        if isinstance(item, tuple):
+            _, _, s0, e, t = item
+            slot_of.append((s0, e, t, free[ci]))
+        else:
+            slot_of.append((None, None, item, free[ci]))
+        ci += 1
+    for o, ln, s0, e, t in sorted(wrap):
+        if ci >= k:
+            raise SlotsExhausted()
+        lo_end[ci], hi_start[ci] = o + ln - 1 - n, o
+        slot_of.append((s0, e, t, free[ci]))
+        ci += 1
+    # Best fit: of the slots free for the arc's whole span, take the one whose
+    # free window it fills most tightly (the earliest next wrap-arc start, then
+    # the latest previous end), so long windows are kept for long arcs.
+    import numpy as np
+    lo = np.array(lo_end)
+    hi = np.array(hi_start)
+    busy = np.array(busy_end)
+    avail = ~np.array(used)
+    for o, ln, s0, e, t in sorted(lin):
+        end = o + ln - 1
+        ok = avail & (busy < o) & (lo < o) & (hi > end)
+        if not ok.any():
+            raise SlotsExhausted()
+        cand = np.nonzero(ok)[0]
+        key = (hi[cand] - end) * (4 * n) + (o - np.maximum(busy[cand], lo[cand]))
+        c = int(cand[np.argmin(key)])
+        busy[c] = end
+        slot_of.append((s0, e, t, free[c]))
+    states = [dict() for _ in range(n)]
+    uploads = [[] for _ in range(n)]
+    for s0, e, t, slot in slot_of:
+        if s0 is None:
+            for i in range(n):
+                states[i][t] = slot
+            continue
+        i = s0
+        while True:
+            states[i][t] = slot
+            if i == e:
+                break
+            i = (i + 1) % n
+        if (e - s0) % n + 1 < n:
+            uploads[s0].append((slot, t))
+    for u in uploads:
+        u.sort()
+    return states, uploads, len(slot_of)
 
 
 def runs_of(ups):
@@ -209,41 +371,57 @@ def word(p, slot):
 def main():
     a = parse()
     pal = Palettes(a.design, a.lock)
-    files = sorted(glob.glob(os.path.join(a.frames, "tt-*.ids")))[::a.step]
-    frames = [cells_of(load_ids(f), pal) for f in files]
-    n = len(frames)
-    tiles = [ordered_tiles(fr) for fr in frames]
-
-    # Fixed point over the revolution: boot state == state after the wrap.
-    boot = {t: i for i, t in enumerate(tiles[0])}
-    for it in range(64):
-        s = boot
-        for i in list(range(1, n)) + [0]:
-            s, _ = transition(s, tiles[i])
-        if s == boot:
+    nums = sorted({int(m.group(1)) for m in (
+        re.search(r"tt-(\d{3})(\.a)?\.ids$", f)
+        for f in glob.glob(os.path.join(a.frames, "tt-*.ids"))) if m})
+    files = [os.path.join(a.frames, "tt-%03d.ids" % k) for k in nums][::a.step]
+    framesA, framesB, shownA, shownB = [], [], [], []
+    for k, f in enumerate(files):
+        fa, fb = f[:-4] + ".a.ids", f[:-4] + ".b.ids"
+        if not os.path.exists(fa):
+            fa = fb = f
+        for path, dst, sh in ((fa, framesA, shownA), (fb, framesB, shownB)):
+            shown = []
+            dst.append(cells_of(load_ids(path), pal, shown))
+            sh.append(shown)
+    n = len(framesA)
+    # Phase B is an option, not a requirement: where two consecutive angles'
+    # tiles (both phases) would not fit the pool, cells of phase B fall back
+    # to their phase A tile, one at a time, until they do. Then the slots are
+    # assigned; if the greedy colouring still runs out, tighten and retry.
+    limit = len(FREE_SLOTS)
+    reverted = []
+    while True:
+        reverted += fit_phases(framesA, framesB, limit)
+        tiles = [ordered_tiles(fa + fb) for fa, fb in zip(framesA, framesB)]
+        try:
+            states, uploads, n_arcs = assign_slots(tiles)
             break
-        boot = s
-    else:
-        raise SystemExit("slot assignment did not settle to a periodic loop")
-    iterations = it + 1
+        except SlotsExhausted:
+            limit -= 2
+            if limit < len(FREE_SLOTS) - 40:
+                raise SystemExit("slots exhausted even without phase B tiles")
+    boot = states[0]
+    for j, c in reverted:
+        cy, cx = divmod(c, COLS)
+        for y in range(8):
+            o = (cy * 8 + y) * 160 + cx * 8
+            shownB[j][o:o + 8] = shownA[j][o:o + 8]
+    shown_dir = os.path.join(a.out, "shown")
+    os.makedirs(shown_dir, exist_ok=True)
+    for k in range(n):
+        for ph, sh in (("a", shownA), ("b", shownB)):
+            open(os.path.join(shown_dir, "tt-%03d.%s.ids" % (k, ph)), "wb").write(bytes(sh[k]))
+        open(os.path.join(shown_dir, "tt-%03d.ids" % k), "wb").write(bytes(shownA[k]))
 
-    states, uploads, prev = [None] * n, [None] * n, boot
-    states[0] = boot
-    for i in list(range(1, n)) + [0]:
-        st, ups = transition(prev, tiles[i])
-        if i == 0:
-            assert st == boot
-        states[i], uploads[i] = st, ups
-        prev = st
+    wordsA = [[word(p, states[i][t]) for p, t in framesA[i]] for i in range(n)]
+    wordsB = [[word(p, states[i][t]) for p, t in framesB[i]] for i in range(n)]
 
-    words = [[word(p, states[i][t]) for p, t in frames[i]] for i in range(n)]
-    spans = []
-    for i in range(n):
-        prev_w = words[i - 1]
+    def diff_spans(old, new):
         sp = []
         for cy in range(ROWS):
             xs = [cx for cx in range(COLS)
-                  if words[i][cy * COLS + cx] != prev_w[cy * COLS + cx]]
+                  if new[cy * COLS + cx] != old[cy * COLS + cx]]
             for cx in xs:
                 # Merge across gaps of up to 2 unchanged cells: rewriting a
                 # word with its own value is cheaper than a new span header.
@@ -251,13 +429,19 @@ def main():
                     sp[-1][2] = cx - sp[-1][1] + 1
                 else:
                     sp.append([cy, cx, 1])
-        spans.append(sp)
+        return sp
+    # The swap leaves the previous angle's phase B for this angle's phase A;
+    # the flips toggle this angle between its two phases.
+    spans = [diff_spans(wordsB[i - 1], wordsA[i]) for i in range(n)]
+    flips = [diff_spans(wordsA[i], wordsB[i]) for i in range(n)]
 
     up_n = [len(u) for u in uploads]
     need = [1 if u <= a.first_cap else
             1 + -(-(u - a.first_cap) // a.upload_cap) for u in up_n]
-    fpa = max(max(need), a.min_frames)
+    fpa = a.hold or max(max(need), a.min_frames)
+    fpa += fpa & 1
     span_words = [sum(w for _, _, w in sp) for sp in spans]
+    flip_words = [sum(w for _, _, w in sp) for sp in flips]
     report = {
         "angles": n,
         "pool_slots_max": max(len(states[i - 1]) + len(uploads[i]) for i in range(n)),
@@ -268,51 +452,72 @@ def main():
         "name_words_per_angle": {"max": max(span_words),
                                  "mean": round(sum(span_words) / n, 1)},
         "name_spans_max": max(len(sp) for sp in spans),
+        "flip_words_per_angle": {"max": max(flip_words),
+                                 "mean": round(sum(flip_words) / n, 1)},
+        "flip_spans_max": max(len(sp) for sp in flips),
         "frames_needed_per_angle": max(need),
         "frames_per_angle": fpa,
         "first_cap": a.first_cap,
         "upload_cap": a.upload_cap,
-        "fixed_point_iterations": iterations,
+        "slot_arcs": n_arcs,
+        "slots_available": len(FREE_SLOTS),
+        "pair_limit_used": limit,
+        "phase_b_cells_reverted": len(reverted),
+        "slot_max_used": max(max(st.values()) for st in states),
         "palette_cells": pal.stats,
     }
-    if report["name_spans_max"] > 255 or max(len(runs_of(u)) for u in uploads) > 255:
+    if (report["name_spans_max"] > 255 or report["flip_spans_max"] > 255
+            or max(len(runs_of(u)) for u in uploads) > 255):
         raise SystemExit("span or run count exceeds the ROM's 8-bit counters")
-    report["replay_mismatched_cells"] = replay(frames, boot, words, spans, uploads)
+    report["replay_mismatched_cells"] = replay(
+        framesA, framesB, boot, wordsA, wordsB, spans, flips, uploads)
     os.makedirs(a.out, exist_ok=True)
-    emit(a.out, pal.cram(), boot, words[0], spans, words, uploads, fpa,
-         a.first_cap, a.upload_cap, report)
+    emit(a.out, pal.cram(), boot, wordsA[0], spans, flips, wordsA, wordsB,
+         uploads, fpa, a.first_cap, a.upload_cap, report)
     json.dump(report, open(os.path.join(a.out, "turntable_pack.json"), "w"), indent=2)
     print(json.dumps(report, indent=2))
 
 
-def replay(frames, boot, words, spans, uploads):
-    """Run the ROM's VRAM sequence on the host -- boot image, then for every
-    angle its uploads followed by its changed spans -- around the loop twice,
-    and count cells whose (palette, tile) differs from the bake. Also checks
-    that no upload ever lands on a slot the angle on screen is using."""
+def replay(framesA, framesB, boot, wordsA, wordsB, spans, flips, uploads):
+    """Run the ROM's VRAM sequence on the host -- boot image in phase A, then
+    for every angle: a flip to B, its uploads, the swap to the next angle's
+    phase A, a flip to B and back -- around the loop twice, and count cells
+    whose (palette, tile) differs from the bake. Also checks that no upload
+    ever lands on a slot either phase on screen is using."""
     vram = [None] * SLOTS
     for t, s in boot.items():
         vram[s] = t
-    nt = list(words[0])
-    n = len(frames)
+    nt = list(wordsA[0])
+    n = len(framesA)
     bad = 0
 
-    def check(i):
+    def check(fr):
         return sum(1 for c in range(COLS * ROWS)
-                   if (1 if nt[c] & 0x0800 else 0, vram[nt[c] & 0x1FF]) != frames[i][c])
+                   if (1 if nt[c] & 0x0800 else 0, vram[nt[c] & 0x1FF]) != fr[c])
 
-    bad += check(0)
+    def play(sp, words):
+        for cy, x0, w in sp:
+            for cx in range(x0, x0 + w):
+                nt[cy * COLS + cx] = words[cy * COLS + cx]
+
+    bad += check(framesA[0])
+    cur = 0
     for step in range(1, 2 * n + 1):
         i = step % n
-        on_screen = {w & 0x1FF for w in nt}
+        play(flips[cur], wordsB[cur])
+        bad += check(framesB[cur])
+        on_screen = {w & 0x1FF for w in wordsA[cur] + wordsB[cur]}
         for slot, t in uploads[i]:
             if slot in on_screen:
                 bad += 1000000      # would corrupt the visible picture
             vram[slot] = t
-        for cy, x0, w in spans[i]:
-            for cx in range(x0, x0 + w):
-                nt[cy * COLS + cx] = words[i][cy * COLS + cx]
-        bad += check(i)
+        play(spans[i], wordsA[i])
+        bad += check(framesA[i])
+        play(flips[i], wordsB[i])
+        bad += check(framesB[i])
+        play(flips[i], wordsA[i])
+        bad += check(framesA[i])
+        cur = i
     return bad
 
 
@@ -348,9 +553,9 @@ def upload_stream(ups):
     return bytes(out)
 
 
-def emit(out, cram, boot, boot_words, spans, words, uploads, fpa, first_cap,
-         cap, report):
-    n = len(words)
+def emit(out, cram, boot, boot_words, spans, flips, wordsA, wordsB, uploads,
+         fpa, first_cap, cap, report):
+    n = len(wordsA)
     boot_ups = sorted((s, t) for t, s in boot.items())
     hdr = ["/* GENERATED by tools/turntable/pack_turntable.py -- do not edit. */",
            "#ifndef TURNTABLE_DATA_H", "#define TURNTABLE_DATA_H",
@@ -375,6 +580,11 @@ def emit(out, cram, boot, boot_words, spans, words, uploads, fpa, first_cap,
            "extern const uint8_t * const tt_up[TT_ANGLES];",
            "extern const uint8_t tt_up_runs[TT_ANGLES];",
            "extern const uint8_t * const tt_names[TT_ANGLES];",
+           "/* Per angle: the cells that differ between its two temporal",
+           " * phases, as spans in the same format, with phase A's and phase",
+           " * B's words. The span count may be 0. */",
+           "extern const uint8_t * const tt_flipa[TT_ANGLES];",
+           "extern const uint8_t * const tt_flipb[TT_ANGLES];",
            "#endif", ""]
     open(os.path.join(out, "turntable_data.h"), "w").write("\n".join(hdr))
 
@@ -385,6 +595,8 @@ def emit(out, cram, boot, boot_words, spans, words, uploads, fpa, first_cap,
         fixed.append("BANKREF_EXTERN(tt_angle_%03d)" % i)
         fixed.append("extern const uint8_t tt_up_%03d[];" % i)
         fixed.append("extern const uint8_t tt_names_%03d[];" % i)
+        fixed.append("extern const uint8_t tt_flipa_%03d[];" % i)
+        fixed.append("extern const uint8_t tt_flipb_%03d[];" % i)
     # BANK() is not a constant expression, but the address of the bank symbol
     # is; its low byte is the bank number.
     fixed.append("const void * const tt_bank_ref[TT_ANGLES] = {\n%s\n};" % ",\n".join(
@@ -395,6 +607,9 @@ def emit(out, cram, boot, boot_words, spans, words, uploads, fpa, first_cap,
         str(len(runs_of(u))) for u in uploads))
     fixed.append("const uint8_t * const tt_names[TT_ANGLES] = {\n%s\n};" % ",\n".join(
         "    tt_names_%03d" % i for i in range(n)))
+    for ph in "ab":
+        fixed.append("const uint8_t * const tt_flip%s[TT_ANGLES] = {\n%s\n};" % (
+            ph, ",\n".join("    tt_flip%s_%03d" % (ph, i) for i in range(n))))
     open(os.path.join(out, "turntable_fixed.c"), "w").write("\n".join(fixed) + "\n")
 
     boot_src = ["/* GENERATED turntable boot image. */",
@@ -416,10 +631,15 @@ def emit(out, cram, boot, boot_words, spans, words, uploads, fpa, first_cap,
              "const uint8_t tt_up_%03d[] = {\n%s\n};" % (
                  i, carray(upload_stream(uploads[i])) or "    0"),
              "const uint8_t tt_names_%03d[] = {\n%s\n};" % (
-                 i, carray(name_stream(spans[i], words[i])))]
+                 i, carray(name_stream(spans[i], wordsA[i]))),
+             "const uint8_t tt_flipa_%03d[] = {\n%s\n};" % (
+                 i, carray(name_stream(flips[i], wordsA[i]))),
+             "const uint8_t tt_flipb_%03d[] = {\n%s\n};" % (
+                 i, carray(name_stream(flips[i], wordsB[i])))]
         open(os.path.join(out, "tt_angle_%03d.c" % i), "w").write("\n".join(s) + "\n")
-    report["rom_stream_bytes"] = sum(len(upload_stream(u)) + len(name_stream(sp, w))
-                                     for u, sp, w in zip(uploads, spans, words))
+    report["rom_stream_bytes"] = sum(
+        len(upload_stream(uploads[i])) + len(name_stream(spans[i], wordsA[i])) +
+        2 * len(name_stream(flips[i], wordsA[i])) for i in range(n))
 
 
 if __name__ == "__main__":

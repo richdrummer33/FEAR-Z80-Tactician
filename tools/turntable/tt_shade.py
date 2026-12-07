@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Re-shade a turntable bake offline and split it into two temporal phases.
+
+The baker writes, per angle, the final colour ids (`tt-NNN.ids`) and the
+statue's shading ingredients (`tt-NNN.cap`: incident term, light visibility,
+openness, crease, depth, 4x4 coverage mask, family). This script recomputes
+the statue's brightness from those ingredients and writes two id frames per
+angle, `tt-NNN.a.ids` and `tt-NNN.b.ids`, which the ROM shows on alternate
+frames. On the Game Gear's slow LCD (and to the eye at 60 Hz) a pixel that
+alternates between two neighbouring stops reads as the shade between them, so:
+
+  * brightness is quantized to HALF stops, and a half stop is shown as one
+    stop in phase A and the next in phase B: no spatial (Bayer) dither, so no
+    isolated dark "pepper" dots on flat areas;
+  * the silhouette is anti-aliased the same way: a pixel the statue covers by
+    about half shows the statue in one phase and the room in the other;
+  * self-shading is strengthened: openness (AO) and creases weigh more, and a
+    screen-space occlusion term darkens surfaces lying just behind a nearer
+    part of the statue, which is what draws the edges between overlapping
+    parts (wing over body);
+  * the floor's soft cast-shadow edge (`tt-NNN.fcov`, the coverage the
+    baker's 4x4 Bayer dither thresholds) is re-dithered with the complementary
+    threshold in phase B, so its dots land in different places each frame and
+    average to the coverage instead of standing still as grit;
+  * the top stop is kept for the true highlights (`--peak` of the visible
+    statue), so the statue is no longer a blanket of its brightest colour.
+
+Usage: tt_shade.py BAKE_DIR OUT_DIR [options]
+"""
+import argparse
+import collections
+import glob
+import json
+import os
+
+import numpy as np
+
+W, H = 160, 144
+CAP = np.dtype([("incident", "<f4"), ("vis", "<f4"), ("open", "<f4"),
+                ("crease", "<f4"), ("depth", "<f4"), ("cover", "<u2"),
+                ("family", "u1"), ("hit", "u1")])
+BAYER4 = np.array([0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]).reshape(4, 4)
+AMB_FLOOR, LIT_FLOOR = 2, 10
+POP = np.array([bin(i).count("1") for i in range(1 << 16)], np.uint8)
+
+
+def load(bake, a):
+    ids = np.fromfile(os.path.join(bake, "tt-%03d.ids" % a), np.uint8).reshape(H, W)
+    cap = np.fromfile(os.path.join(bake, "tt-%03d.cap" % a), CAP).reshape(H, W)
+    return ids, cap
+
+
+def brightness(cap, o):
+    b = (1 - o.incident_weight) * 0.5 + o.incident_weight * cap["incident"]
+    b = b * (o.shadow_floor + (1 - o.shadow_floor) * cap["vis"])
+    b = b * (1 - o.ao * (1 - cap["open"]))
+    b = b * (1 - o.crease * cap["crease"])
+    return np.clip(b, 0, 1)
+
+
+def ssao(cap, statue, o):
+    """Fraction of nearby statue pixels that are nearer to the camera by more
+    than o.ssao_gap: high where this surface sits just behind another part."""
+    d = np.where(statue, cap["depth"], np.inf)
+    occ = np.zeros((H, W))
+    n = 0
+    r = o.ssao_radius
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            if (dx or dy) and dx * dx + dy * dy <= r * r:
+                sh = np.full((H, W), np.inf)
+                ys, yd = slice(max(dy, 0), H + min(dy, 0)), slice(max(-dy, 0), H + min(-dy, 0))
+                xs, xd = slice(max(dx, 0), W + min(dx, 0)), slice(max(-dx, 0), W + min(-dx, 0))
+                sh[yd, xd] = d[ys, xs]
+                occ += (sh < d - o.ssao_gap)
+                n += 1
+    return np.where(statue, occ / n, 0.0)
+
+
+def nearest(mask, values, fill):
+    """For every pixel, the value of the nearest pixel in mask (3x3, then 5x5)."""
+    out = np.full((H, W), fill, values.dtype)
+    got = mask.copy()
+    out[mask] = values[mask]
+    for r in (1, 2):
+        for dy in range(-r, r + 1):
+            for dx in range(-r, r + 1):
+                ys, yd = slice(max(dy, 0), H + min(dy, 0)), slice(max(-dy, 0), H + min(-dy, 0))
+                xs, xd = slice(max(dx, 0), W + min(dx, 0)), slice(max(-dx, 0), W + min(-dx, 0))
+                src_ok = np.zeros((H, W), bool)
+                src_ok[yd, xd] = got[ys, xs]
+                src_v = np.zeros((H, W), values.dtype)
+                src_v[yd, xd] = out[ys, xs]
+                take = src_ok & ~got
+                out[take] = src_v[take]
+                got |= take
+    return out, got
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("bake")
+    ap.add_argument("out")
+    ap.add_argument("--incident-weight", type=float, default=0.75)
+    ap.add_argument("--shadow-floor", type=float, default=0.45)
+    ap.add_argument("--ao", type=float, default=0.95)
+    ap.add_argument("--crease", type=float, default=0.80)
+    ap.add_argument("--ssao", type=float, default=0.9,
+                    help="how much the screen-space occlusion darkens")
+    ap.add_argument("--ssao-radius", type=int, default=3)
+    ap.add_argument("--ssao-gap", type=float, default=1.5,
+                    help="depth step (world units) that counts as occluding")
+    ap.add_argument("--peak", type=float, default=0.15,
+                    help="share of visible statue pixels on the top stop")
+    ap.add_argument("--dark", type=float, default=0.25,
+                    help="share of visible statue pixels on the bottom stop")
+    ap.add_argument("--stops", type=int, default=3, choices=(3, 5),
+                    help="5: use all five design stops statically (needs a "
+                         "palette that carries them); no temporal phases")
+    ap.add_argument("--no-temporal", action="store_true",
+                    help="whole stops only, phases identical (for comparison)")
+    ap.add_argument("--no-aa", action="store_true")
+    ap.add_argument("--design", default=os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "generated",
+        "hero_colour_palette.json"))
+    ap.add_argument("--aa-cells", type=int, default=0,
+                    help="temporal edge AA: at most this many cells per angle "
+                         "get a phase-B variant (each costs VRAM); 0 = spatial "
+                         "AA only, phases identical")
+    ap.add_argument("--floor", action="store_true",
+                    help="also re-dither the floor shadow's soft edge "
+                         "temporally (needs far more VRAM than a 256-angle "
+                         "turntable at this framing has; see the notes)")
+    o = ap.parse_args()
+    os.makedirs(o.out, exist_ok=True)
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from ttcolours import gg_colours
+    rgb = gg_colours(o.design)
+    angles = sorted(int(os.path.basename(p)[3:6])
+                    for p in glob.glob(os.path.join(o.bake, "tt-*.cap")))
+
+    # Pass 1: brightness of every visible statue pixel, all angles, so the
+    # stop thresholds are global and cannot shimmer from angle to angle.
+    shaded = {}
+    pool = []
+    for a in angles:
+        ids, cap = load(o.bake, a)
+        statue = ids >= 16
+        b = brightness(cap, o) * (1 - o.ssao * ssao(cap, statue, o))
+        shaded[a] = (ids, cap, statue, b)
+        pool.append(b[statue & (cap["hit"] > 0)])
+    pool = np.concatenate(pool)
+    lo, hi = np.quantile(pool, [o.dark, 1 - o.peak])
+    mid = 1 - o.dark - o.peak
+    q5 = np.quantile(pool, [o.dark, o.dark + mid / 3, o.dark + 2 * mid / 3, 1 - o.peak])
+
+    stats = {"angles": len(angles), "thresholds": [float(lo), float(hi)],
+             "flicker_px": 0, "aa_px": 0, "statue_px": 0}
+    for a in angles:
+        ids, cap, statue, b = shaded[a]
+        # Continuous stop position 0..2 (stop 0, 2, 4 of the design ramp),
+        # placed so `dark` of the statue sits under stop 0's band and `peak`
+        # above stop 2's, then quantized to half stops.
+        t = np.where(b <= lo, b / max(lo, 1e-6) * 0.5,
+                     np.where(b >= hi, 1.5 + (b - hi) / max(1 - hi, 1e-6) * 0.5,
+                              0.5 + (b - lo) / max(hi - lo, 1e-6)))
+        t = np.clip(t, 0, 2)
+        h = np.clip(np.floor(t * 2 + 0.5), 0, 4).astype(int)   # half stops 0..4
+        if o.stops == 5:
+            # Five real stops: `dark` of the statue on stop 0, `peak` on stop
+            # 4, the middle split evenly between stops 1-3.
+            sa = sb = np.searchsorted(q5, b)
+        elif o.no_temporal:
+            sa = sb = np.clip(np.floor(t + 0.5), 0, 2).astype(int)
+        else:
+            sa = h // 2 + (h % 2)          # phase A rounds the half stop up
+            sb = h // 2                    # phase B rounds it down
+        fam = np.where(statue, (ids.astype(int) - 16) // 2 // 5, 0)
+        lit = np.where(statue, (ids.astype(int) - 16) % 2, 0)
+        # Pixels the statue covers but whose centre the bake gave to the room:
+        # borrow the nearest statue pixel's family and stops.
+        cov = POP[cap["cover"]] / 16.0
+        famn, _ = nearest(statue, fam, 0)
+        san, _ = nearest(statue, sa, 0)
+        sbn, _ = nearest(statue, sb, 0)
+        roomn, okr = nearest(~statue, ids.astype(int), 0)
+
+        def sid(f, s):
+            return 16 + (f * 5 + s * (1 if o.stops == 5 else 2)) * 2
+
+        A = ids.astype(int).copy()
+        B = A.copy()
+        A[statue] = sid(fam, sa)[statue] + lit[statue]
+        B[statue] = sid(fam, sb)[statue] + lit[statue]
+        if not o.no_aa:
+            # Silhouette anti-aliasing from the 4x4 coverage mask. A pixel
+            # the statue only partly covers takes whichever available colour
+            # -- a stop of the statue's family or the room colour behind --
+            # is nearest the coverage-weighted mix of the two (spatial AA).
+            # With --aa-cells, the cells where that is furthest from the mix
+            # also get a phase B that rounds the other way (temporal AA).
+            part = (cov > 0) & (cov < 1) & okr
+            ys, xs = np.nonzero(part)
+            errs = {}
+            for y, x in zip(ys, xs):
+                f = famn[y, x]
+                st = sa[y, x] if statue[y, x] else san[y, x]
+                sc = np.array(rgb[sid(f, st)], float)
+                bg = roomn[y, x]
+                want = cov[y, x] * sc + (1 - cov[y, x]) * np.array(rgb[bg], float)
+                opts = [(sid(f, k), np.array(rgb[sid(f, k)], float)) for k in range(5 if o.stops == 5 else 3)]
+                opts.append((bg, np.array(rgb[bg], float)))
+                ds = sorted((float(((c - want) ** 2).sum()), i) for i, c in opts)
+                A[y, x] = B[y, x] = ds[0][1]
+                # Best pair to alternate: the two colours whose average is
+                # nearest the mix. Gain = how much closer that gets.
+                bp = min(((float((((ci + cj) / 2 - want) ** 2).sum()), i, j)
+                          for i, ci in opts for j, cj in opts if i != j),
+                         default=None)
+                if bp and bp[0] < ds[0][0]:
+                    errs[(y, x)] = (ds[0][0] - bp[0], bp[1], bp[2])
+            stats["aa_px"] += int(part.sum())
+            if o.aa_cells:
+                gain = collections.Counter()
+                for (y, x), (g, _, _) in errs.items():
+                    gain[(y // 8, x // 8)] += g
+                pick = {c for c, _ in gain.most_common(o.aa_cells)}
+                for (y, x), (g, i, j) in errs.items():
+                    if (y // 8, x // 8) in pick:
+                        # Checkerboard the order so neighbours are out of step
+                        # and an edge never blinks as one block.
+                        A[y, x], B[y, x] = (i, j) if (x + y) & 1 else (j, i)
+                stats["aa_temporal_cells"] = stats.get("aa_temporal_cells", 0) + len(pick)
+        fpath = os.path.join(o.bake, "tt-%03d.fcov" % a)
+        if o.floor and os.path.exists(fpath):
+            raw = np.fromfile(fpath, np.uint8)
+            flag, fc = raw[:H * W].reshape(H, W), raw[H * W:].reshape(H, W).astype(int)
+            yy, xx = np.indices((H, W))
+            bay = BAYER4[yy & 3, xx & 3]
+            soft = (flag > 0) & ((A == AMB_FLOOR) | (A == LIT_FLOOR))
+            # Same rule as the baker (cov > b*255/15, hard ends kept), and the
+            # mirrored threshold in phase B.
+            litA = (fc >= 250) | ((fc > 5) & (fc > bay * 255 // 15))
+            litB = (fc >= 250) | ((fc > 5) & (fc > (15 - bay) * 255 // 15))
+            A[soft] = np.where(litA, LIT_FLOOR, AMB_FLOOR)[soft]
+            B[soft] = np.where(litB, LIT_FLOOR, AMB_FLOOR)[soft]
+            stats["floor_flicker_px"] = stats.get("floor_flicker_px", 0) + int(
+                (soft & (litA != litB)).sum())
+        stats["flicker_px"] += int((A != B).sum())
+        stats["statue_px"] += int(statue.sum())
+        A.astype(np.uint8).tofile(os.path.join(o.out, "tt-%03d.a.ids" % a))
+        B.astype(np.uint8).tofile(os.path.join(o.out, "tt-%03d.b.ids" % a))
+    stats["flicker_share_of_statue"] = stats["flicker_px"] / max(stats["statue_px"], 1)
+    print(json.dumps(stats, indent=1))
+
+
+if __name__ == "__main__":
+    main()

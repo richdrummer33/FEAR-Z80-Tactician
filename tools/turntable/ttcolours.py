@@ -43,3 +43,23 @@ def load_ids(path):
     data = open(path, "rb").read()
     assert len(data) == 160 * 144, (path, len(data))
     return data
+
+
+def family(b):
+    """Material family of a statue colour id, or -1 for a room colour."""
+    return ((b - 16) // 2) // 5 if b >= 16 else -1
+
+
+def swap_cost(rgb, v, k):
+    """Cost of drawing colour v with colour k when a cell cannot have both
+    v's palette and its other colours: squared 4-bit RGB distance, plus a
+    large penalty for changing material (or statue <-> room), since a wrong
+    hue on the silhouette reads far worse than a shade one stop off."""
+    if v == k:
+        return 0
+    # Any change costs a flat 60 on top of its distance: one changed colour
+    # breaks the shading at the cell's edge, which shows as an 8x8 block.
+    d = 60 + sum((x - y) ** 2 for x, y in zip(rgb[v], rgb[k]))
+    if family(v) != family(k):
+        d += 300
+    return d

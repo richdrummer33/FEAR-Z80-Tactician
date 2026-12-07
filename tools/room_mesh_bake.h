@@ -318,4 +318,13 @@ uint8_t rmb_ground_contact_openness(const RMBScene *s,
                                     double wx,double wy,double wz,
                                     double radius);
 
+typedef struct{
+    float incident,vis,open,crease,depth;
+    uint16_t cover;     /* 4x4 sub-sample mask, bit sy*4+sx */
+    uint8_t family,hit;
+}RMBCapturePixel;
+void rmb_capture_begin(void);
+void rmb_invalidate_static_lighting(void);
+int rmb_capture_write(const char *path);
+
 #endif

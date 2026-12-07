@@ -13,6 +13,13 @@
  *     only the name-table cells that change are rewritten, at the start of
  *     VBlank, so the switch is atomic and a half-drawn angle is never shown.
  *
+ * Temporal phases: every angle is two pictures, A and B, shown on alternate
+ * frames (tools/turntable/tt_shade.py). A half shade is one stop in A and
+ * the next in B, and a half-covered silhouette pixel is statue in A and room
+ * in B, so the eye sees the blend with no spatial dither. Each frame starts
+ * by rewriting only the cells that differ between the phases; the swap to
+ * the next angle replaces the flip on a B -> A frame, so it lands in phase A.
+ *
  * Tile streaming is paced by the V counter rather than a fixed tile count:
  * it stops a few lines before VBlank (TT_UPLOAD_LIMIT) and resumes, mid-run
  * if need be, in the next frame.
@@ -24,8 +31,8 @@
  * Tiles stream at 28 T-states per byte (OUTI plus three NOPs), inside the
  * VDP's safe rate during active display. Name spans use OTIR, VBlank only.
  *
- * Controls: none needed. START pauses or resumes the turn; holding LEFT or
- * RIGHT while paused lets it run.
+ * Controls: none needed. START pauses or resumes the turn (the phases keep
+ * alternating); holding LEFT or RIGHT while paused lets it turn.
  */
 #include <stdint.h>
 #include <gbdk/platform.h>
@@ -43,6 +50,7 @@ uint8_t g_count;
 
 volatile uint8_t g_tt_angle;     /* angle on screen, for an emulator to read */
 volatile uint16_t g_tt_frames;   /* frames since boot */
+volatile uint8_t g_tt_phase;     /* phase on screen: 0 = A, 1 = B */
 volatile uint8_t g_tt_vline;     /* V counter when this frame's work finished */
 volatile uint8_t g_tt_late;      /* angles that needed more than their frames */
 volatile uint8_t g_tt_swapline;  /* V counter after the last name swap */
@@ -302,10 +310,8 @@ static uint8_t upload_done(void){
     return (uint8_t)(g_up_runs==0u&&g_up_left==0u);
 }
 
-static void write_spans(uint8_t angle){
-    const uint8_t *p;
-    SWITCH_ROM(TT_BANK(angle));
-    p=tt_names[angle];
+/* Play a span stream: count byte, then spans. Its bank must be mapped. */
+static void play_stream(const uint8_t *p){
     if(*p){
         g_src=p+1;
         g_count=*p;
@@ -348,30 +354,40 @@ void main(void){
 
     wait_vblank();
     for(;;){
-        uint8_t keys;
+        uint8_t keys,run;
         wait_vblank();
-        /* Name swap first, while VBlank is still young. */
-        if(frame>=TT_FRAMES_PER_ANGLE){
-            if(upload_done()){
-                write_spans(next);
-                g_tt_swapline=VDP_VCOUNT;
-                shown=next;g_tt_angle=shown;
-                next=(uint8_t)(shown+1u==TT_ANGLES?0u:shown+1u);
-                start_upload(next);
-                frame=0u;
-            }else{
-                ++g_tt_late;
-            }
+        run=(uint8_t)(!paused||(joypad()&(J_LEFT|J_RIGHT)));
+        /* Name-table work first, while VBlank is still young: either the
+         * swap to the next angle (only from phase B, so it lands in A) or
+         * the flip between this angle's phases. */
+        SWITCH_ROM(TT_BANK(shown));
+        if(g_tt_phase&&run&&frame>=TT_FRAMES_PER_ANGLE&&upload_done()){
+            SWITCH_ROM(TT_BANK(next));
+            play_stream(tt_names[next]);
+            g_tt_swapline=VDP_VCOUNT;
+            shown=next;g_tt_angle=shown;
+            next=(uint8_t)(shown+1u==TT_ANGLES?0u:shown+1u);
+            start_upload(next);
+            frame=0u;
+            g_tt_phase=0u;
+        }else if(g_tt_phase){
+            if(frame>=TT_FRAMES_PER_ANGLE&&run)++g_tt_late;
+            play_stream(tt_flipa[shown]);
+            g_tt_phase=0u;
+        }else{
+            play_stream(tt_flipb[shown]);
+            g_tt_phase=1u;
         }
         keys=joypad();
         if((keys&J_START)&&!(prev_keys&J_START))paused^=1u;
         prev_keys=keys;
-        if(paused&&!(keys&(J_LEFT|J_RIGHT))){continue;}
-        if(!upload_done()){
-            SWITCH_ROM(TT_BANK(next));
-            tt_upload();
+        if(run){
+            if(!upload_done()){
+                SWITCH_ROM(TT_BANK(next));
+                tt_upload();
+            }
+            if(frame<TT_FRAMES_PER_ANGLE)++frame;
         }
         g_tt_vline=VDP_VCOUNT;
-        if(frame<TT_FRAMES_PER_ANGLE)++frame;
     }
 }

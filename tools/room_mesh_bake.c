@@ -515,6 +515,34 @@ static uint8_t face_shade(RMBVec3 n,RMBVec3 c,const RMBLight *light,int8_t bias)
 }
 
 
+/* Turntable capture: for each screen pixel, the shading ingredients of the
+ * nearest ramp-shaded surface (incident term, light visibility, openness,
+ * crease, family, depth) and a 4x4 sub-sample coverage mask of every
+ * ramp-shaded triangle. Lets shading and anti-aliasing be tuned offline
+ * without re-baking. Off unless rmb_capture_begin() is called. */
+static uint8_t g_cap_on;
+static RMBCapturePixel g_cap[144][160];
+
+void rmb_capture_begin(void){
+    int x,y;
+    g_cap_on=1u;
+    for(y=0;y<144;++y)for(x=0;x<160;++x){
+        memset(&g_cap[y][x],0,sizeof(RMBCapturePixel));
+        g_cap[y][x].depth=1e30f;
+    }
+}
+
+int rmb_capture_write(const char *path){
+    FILE *f=fopen(path,"wb");
+    size_t n;
+    if(!f)return 0;
+    n=fwrite(g_cap,sizeof(g_cap),1u,f);
+    fclose(f);
+    g_cap_on=0u;
+    return n==1u;
+}
+
+
 /* ------------------------------------------------------------------------
  * Static per-vertex lighting bake.
  *
@@ -674,6 +702,13 @@ static void compute_concavity(const RMBScene *s,uint8_t object_id,
     }
 
     for(vi=0u;vi<s->vertex_count;++vi)g_vcrease[vi]=(float)acc[vi];
+}
+
+/* The cache below is keyed on the scene's address and size, which a caller
+ * that rebuilds the same-sized scene in place (the turntable, with the statue
+ * turned) cannot change. Such a caller must invalidate it explicitly. */
+void rmb_invalidate_static_lighting(void){
+    g_vstatic_scene=NULL;
 }
 
 static void ensure_static_lighting(const RMBScene *s,const RMBLight *light){
@@ -1077,6 +1112,19 @@ static void raster_triangle(const RMBScene *s,const RMBTriangle *t,
         if(levels==1u)shade=1u;
         else if(levels==2u)shade=(uint8_t)(shade?2u:0u);
     }
+    if(g_cap_on&&s->objects[t->object_id].ramp_levels){
+        for(y=y0;y<=y1;++y)for(x=x0;x<=x1;++x){
+            int sx,sy;uint16_t m=0u;
+            for(sy=0;sy<4;++sy)for(sx=0;sx<4;++sx){
+                double px=(double)x+0.125+0.25*sx,py=(double)y+0.125+0.25*sy;
+                double w0=edge2(pb.x,pb.y,pc.x,pc.y,px,py)/area;
+                double w1=edge2(pc.x,pc.y,pa.x,pa.y,px,py)/area;
+                if(w0>=-1e-7&&w1>=-1e-7&&1.0-w0-w1>=-1e-7)
+                    m|=(uint16_t)(1u<<(sy*4+sx));
+            }
+            g_cap[y][x].cover|=m;
+        }
+    }
     for(y=y0;y<=y1;++y)for(x=x0;x<=x1;++x){
         double px=(double)x+0.5,py=(double)y+0.5;
         double w0=edge2(pb.x,pb.y,pc.x,pc.y,px,py)/area;
@@ -1134,6 +1182,20 @@ static void raster_triangle(const RMBScene *s,const RMBTriangle *t,
                 if(q0>=q1&&q0>=q2)family=s->vertex_family[t->v[0]];
                 else if(q1>=q2)family=s->vertex_family[t->v[1]];
                 else family=s->vertex_family[t->v[2]];
+            }
+            if(g_cap_on&&d<(double)g_cap[y][x].depth){
+                RMBCapturePixel *cp=&g_cap[y][x];
+                RMBVec3 l;
+                if(light&&light->enabled){
+                    RMBVec3 lp={light->x,light->y,light->z};
+                    l=vnorm(vsub(lp,pw));
+                }else{
+                    RMBVec3 dl={-0.45,-0.55,0.72};
+                    l=vnorm(dl);
+                }
+                cp->incident=(float)(0.5+0.5*vdot(vnorm(pn),l));
+                cp->vis=(float)vis;cp->open=(float)open;cp->crease=(float)cr;
+                cp->depth=(float)d;cp->family=family;cp->hit=1u;
             }
             level=ramp_quantize(surface_brightness(pn,pw,light,vis,open,cr,ob),
                                 t->shade_bias,ob->ramp_levels,ob,t->object_id,

@@ -27,15 +27,19 @@ def main():
     sym = dict(re.findall(r"DEF (\S+) 0x([0-9A-F]+)", open(noi).read()))
     base = int(sym["_g_tt_angle"], 16) - 0xC000
     assert int(sym["_g_tt_frames"], 16) - 0xC000 == base + 1
+    phased = "_g_tt_phase" in sym
+    if phased:
+        assert int(sym["_g_tt_phase"], 16) - 0xC000 == base + 3
     os.makedirs(out, exist_ok=True)
-    env = dict(os.environ, TT_SEQ=str(first), TT_RAM="%x,3" % base)
+    env = dict(os.environ, TT_SEQ=str(first), TT_RAM="%x,4" % base)
     run = subprocess.run([shot, core, rom, str(last), os.path.join(out, "emu")],
                          env=env, capture_output=True, text=True, check=True)
     ram = {}
     for line in run.stdout.splitlines():
         if line.startswith("RAM "):
-            f, a, lo, hi = line.split()[1:]
-            ram[int(f)] = (int(a, 16), int(lo, 16) | int(hi, 16) << 8)
+            f, a, lo, hi, ph = line.split()[1:6]
+            ram[int(f)] = (int(a, 16), int(lo, 16) | int(hi, 16) << 8,
+                           int(ph, 16) if phased else 0)
     pal = gg_colours(design)
     universe = sorted(set(pal.values()))
     cache = {}
@@ -45,21 +49,27 @@ def main():
             cache[rgb] = min(universe, key=lambda c: sum(
                 (a - b * 17) ** 2 for a, b in zip(rgb, c)))
         return cache[rgb]
-    files = sorted(glob.glob(os.path.join(fdir, "tt-*.ids")))[::step]
+    files = sorted(f for f in glob.glob(os.path.join(fdir, "tt-*.ids"))
+                   if re.search(r"tt-\d{3}\.ids$", f))[::step]
+
+    def phase_file(angle, ph):
+        f = files[angle][:-4] + (".b.ids" if ph else ".a.ids")
+        return f if os.path.exists(f) else files[angle]
     want = {}
     bad_frames, seen, drops = [], set(), 0
     prev = None
     for f in range(first, last + 1):
-        angle, count = ram[f]
+        angle, count, ph = ram[f]
         if prev is not None and count != (prev + 1) & 0xFFFF:
             drops += 1
         prev = count
-        if angle not in want:
-            want[angle] = [pal[v] for v in load_ids(files[angle])]
+        key = (angle, ph)
+        if key not in want:
+            want[key] = [pal[v] for v in load_ids(phase_file(angle, ph))]
         got = Image.open(os.path.join(out, "emu-%05d.ppm" % f)).convert("RGB").getdata()
         # Emulators expand 4-bit colour their own way (Gearsystem goes through
         # RGB565), so snap each output pixel back to the nearest GG colour.
-        diff = sum(1 for g, w in zip(got, want[angle]) if snap(g) != w)
+        diff = sum(1 for g, w in zip(got, want[key]) if snap(g) != w)
         seen.add(angle)
         if diff:
             bad_frames.append((f, angle, diff))

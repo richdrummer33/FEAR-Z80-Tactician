@@ -9,29 +9,35 @@ room, so the statue's own shading and the shadow it casts on the floor swing
 round as it turns, as on a real turntable.
 
 `roms/doomguy-turntable-256.gg` is the current build. It has been run in an
-emulator and checked **pixel for pixel** against the host bake over a full
-revolution: 1,081 consecutive frames, all 256 angles, no frame dropped, no
-pixel wrong. Over two revolutions every angle stayed on screen for exactly 4
-frames, and no angle was late.
+emulator and checked **pixel for pixel**, phase by phase, against the packed
+frames over a full revolution: 1,581 consecutive frames, all 256 angles, no
+frame dropped, no pixel wrong. Over two revolutions every angle stayed on
+screen for exactly 6 frames, and none was late.
+
+![before and after](turntable/before-after.png)
+
+*Left: the previous build. Right: this one, each angle's two phases averaged
+as the eye sees them.*
 
 | | |
 | --- | --- |
-| camera | `93.556,0.718,11` looking along yaw 88: the angle of the earlier hand-picked view (see "Matching a view" below), eye lowered from 16 to 11 |
-| statue scale | 2.6 (default 2.43), still anchored at its lowest point on the floor, so the same slice of the model meets the floor |
+| camera | `93.556,0.718,11` looking along yaw 88: the angle of the earlier hand-picked view (see "Matching a view" below), eye at 11 |
+| statue scale | 2.6 (default 2.43), anchored at its lowest point on the floor |
 | angles per revolution | 256 (1.4 degrees apart) |
-| frames per angle | 4, fixed, so the speed is constant |
-| speed | 15 angle steps/s, one revolution every 17.1 s (the 128-angle build took 6.4 s, so this is 62.5% slower) |
-| palette | the locked pair in `assets/gg-hero/doomguy-bg-palettes.json`: 3 materials x 3 stops, statue unlit. All 92,160 cells over the 256 angles fit one palette directly |
-| screen | the statue now covers most of the frame: only 59 of 360 cells never change, and an angle uses up to 252 distinct tiles |
-| VRAM | one shared pool, at most 436 of 448 pattern slots |
-| streamed per angle | 137 to 191 tiles, mean 165, in up to 104 runs |
-| name-table cells rewritten per angle | up to 247 (mean 201), in up to 25 spans |
-| ROM | 2 MB, ~1.5 MB of it the per-angle stream |
+| frames per angle | 6, fixed, so the speed is constant: 10 angle steps/s, one revolution every 25.6 s |
+| shading | lit by the room's fixed light at every angle (see "The lighting was frozen"), 5 stops per material, no spatial dither on the statue |
+| temporal phases | every angle is two pictures, A and B, shown on alternate frames; on up to 24 silhouette cells per angle, pixels alternate between the two colours whose average is nearest the true edge coverage |
+| palette | two palettes solved for this bake (`tools/turntable/tt_palettes.py`): one carries all 15 statue shades, the other the room plus 7 statue shades. 91.8% of cells fit one palette whole; the rest, along the silhouette, redraw about 8 pixels each with the nearest shade of the same material |
+| VRAM | one shared pool of 475 tile slots, every one used at the busiest angle |
+| streamed per angle | 173 to 223 tiles, mean 198, in up to 35 runs |
+| name-table cells rewritten | up to 255 per angle swap (mean 204), plus up to 37 per frame for the phase flip |
+| ROM | 4 MB, ~1.8 MB of it the per-angle stream |
 
-The 128-angle build (`roms/doomguy-turntable-128.gg`, camera `46,24,13.5`,
-default scale) is kept for comparison. It was made by commit `ba9237a`, whose
-packer and ROM used the A/B buffer scheme described there; the current tools
-no longer produce that format.
+Earlier builds, for comparison: `roms/doomguy-turntable-128.gg` (camera
+`46,24,13.5`, default scale, 3 frames per angle, made by commit `ba9237a`), and
+the first 256-angle build (4 frames per angle, frozen lighting, Bayer
+dither), which is in git history at `bcbcc99`. The current tools no longer
+produce either format.
 
 ## Why fixed camera
 
@@ -47,53 +53,140 @@ statue and its shadow.
 1. **Bake.** `ROOM_BUNDLE_TURNTABLE=<angles>` in `tools/room_bundle_poc_gen.c`
    re-makes the hero-chamber world once per angle with the statue rotated about
    its own vertical axis (`g_doomguy_yaw_deg`, fed into the statue's
-   `rmb_transform` rz), so AO, creases and the cast shadow are re-measured on
-   the turned geometry rather than rotated as a picture. Camera is
-   `ROOM_BUNDLE_TURNTABLE_CAM=x,y,z[,yaw]`; the shipped framing is
+   `rmb_transform` rz). The per-vertex light, AO and crease are re-measured
+   on the turned geometry at every angle (`rmb_invalidate_static_lighting`).
+   Camera is `ROOM_BUNDLE_TURNTABLE_CAM=x,y,z[,yaw]`; the shipped framing is
    `93.556,0.718,11,88`. `ROOM_BUNDLE_TURNTABLE_SHARD=k/n` bakes only angles
-   k, k+n, ..., so n processes share the bake (4 shards: ~10 minutes for 256). Each angle is written as
-   per-pixel abstract colour ids (`tsp_host_composite_write_colour_ids`, the
-   same alphabet the palette probe and the lock use) plus a PPM preview.
-2. **Pack.** `tools/turntable/pack_turntable.py` assigns each 8x8 cell to one
-   of the two locked palettes, encodes 4bpp tiles and lays every angle's tiles
-   out in **one shared VRAM pool**: a tile the next angle still uses keeps its
-   slot, and a new tile takes the lowest free slot that the angle on screen
-   does not use. Because the loop wraps, the slot assignment is iterated until
-   angle 0 after angle 255 lands where the boot image put it (3 iterations), so
-   there is no seam. Per angle it emits the upload runs and only the
-   name-table cells that change, merged into row spans across gaps of up to two
-   cells. It then **replays the ROM's exact VRAM and name-table sequence on
-   the host** twice round the loop, counting wrong cells and any upload that
-   would land on a slot on screen (`replay_mismatched_cells`, 0).
-3. **Build.** `tools/turntable/build_turntable_rom.sh PACK OUT.gg` with GBDK
+   k, k+n, ..., so n processes share the bake (4 shards: ~40 minutes for 256).
+   Each angle is written as:
+   - per-pixel abstract colour ids (`tt-NNN.ids`);
+   - the statue's shading ingredients per pixel (`tt-NNN.cap`): incident
+     term, light visibility, openness, crease, depth, material and a 4x4
+     sub-sample coverage mask, from `rmb_capture_begin`/`rmb_capture_write`;
+   - the floor's soft-shadow coverage (`tt-NNN.fcov`);
+   - a PPM preview.
+2. **Shade.** `tools/turntable/tt_shade.py` recomputes the statue's
+   brightness from the capture and writes the two phases
+   (`tt-NNN.a.ids`, `tt-NNN.b.ids`). See "Shading and anti-aliasing".
+3. **Palettes.** `tools/turntable/tt_palettes.py` solves the CRAM pair for
+   the shaded frames (below).
+4. **Pack.** `tools/turntable/pack_turntable.py` assigns each 8x8 cell to one
+   of the two palettes, encodes 4bpp tiles and lays every angle's tiles (both
+   phases) out in **one shared VRAM pool**, so a tile the next angle still
+   uses keeps its slot. Each stretch of angles a tile is on screen is an arc
+   on the circle, holding its slot from the frame it is uploaded to its last
+   angle. The arcs are coloured with slots (best fit, cutting the circle
+   where fewest arcs are live), which is periodic by construction: no seam,
+   and the boot image is angle 0's slots. Where a pair of angles would not
+   fit the pool, phase-B cells fall back to their phase-A tile (245 of 6,144
+   here). Per angle it emits the upload runs, the changed name-table cells
+   for the swap, and the two flip streams. It then **replays the ROM's exact
+   VRAM and name-table sequence on the host** twice round the loop, every
+   phase included, counting wrong cells and any upload that would land on a
+   slot on screen (`replay_mismatched_cells`, 0). It also writes the frames
+   exactly as they will be shown (`shown/`), for the emulator check.
+5. **Build.** `tools/turntable/build_turntable_rom.sh PACK OUT.gg` with GBDK
    4.5.0 (`$GBDK`, or `.toolchain/gbdk`).
-4. **Verify.** `tools/turntable/verify_emulator.py` runs the ROM headless
+6. **Verify.** `tools/turntable/verify_emulator.py` runs the ROM headless
    (`tools/turntable/tt_shot.c`, a libretro front end extended from
    `tools/emu/libretro_shot.c` to write every frame and read work RAM), reads
-   which angle the ROM says is on screen, and compares each frame against the
-   host render of that angle.
+   which angle and phase the ROM says is on screen, and compares each frame
+   against that picture.
+
+## The lighting was frozen
+
+The first 256-angle build was not actually re-lit as the statue turned. The
+baker caches the per-vertex light visibility, AO, crease, normals and
+stop thresholds, keyed on the scene's address and size. The turntable
+rebuilds a same-sized world at the same stack address for every angle, and
+the program renders the yaw-0 scene once before the turntable starts. So every
+angle used the vertex lighting of yaw 0, rotated with the statue like paint,
+instead of the light staying put in the room. The same bake also depended on
+how it was sharded: the same angle came out up to a stop different depending
+on what that process had baked first. `rmb_invalidate_static_lighting()` now
+clears the cache per angle. Angle 0 is byte-identical to before, which
+confirms the diagnosis; every other angle now has the room's light on it.
+
+## Shading and anti-aliasing
+
+`tt_shade.py`, from the captured ingredients:
+
+- **Self-shading.** Openness (AO) and creases weigh more (0.95 and 0.80, from
+  0.65 and 0.55), the incident term more (0.75 from 0.60), and a
+  screen-space occlusion term darkens a surface lying just behind a nearer
+  part of the statue (within 3 px, more than 1.5 units nearer). That last term
+  draws the edges between overlapping parts, such as a wing over the body.
+- **Peak kept, blanket removed.** Stops are set by share of the visible
+  statue over the whole revolution: the darkest 15% on stop 0, the brightest
+  15% on stop 4, and the middle split evenly over stops 1-3. Previously ~70%
+  of the statue sat on its brightest stop.
+- **Five stops, no pepper.** The free-walk palette lock had to serve every
+  camera position, so it carries 3 stops per material, and the baker filled
+  the gaps with a 4x4 Bayer dither. This scene has one camera and its own
+  CRAM, so `tt_palettes.py` solves a pair that carries all 5 design stops:
+  the dither, and its isolated dots, are gone from the statue. The solver
+  minimises a fallback cost rather than counting cells, with a large penalty
+  for changing material, so the cells that cannot fit lose a shade stop, not
+  a hue.
+- **Edge AA, spatial.** A silhouette pixel the statue only partly covers
+  (from the 4x4 coverage mask) takes whichever available colour, a stop of
+  its material or the room colour behind, is nearest the coverage-weighted
+  mix of the two.
+- **Edge AA, temporal.** In the silhouette cells where that helps most (up
+  to 24 per angle), the pixel alternates between the two colours whose
+  average is nearest the mix, in a checkerboard so an edge never blinks as a
+  block. On the Game Gear's slow LCD, and to the eye at 60 Hz, that reads as
+  the in-between shade.
+
+### Why not temporal dithering everywhere
+
+The obvious version shows phase A and phase B of the *whole* statue on
+alternate frames, replacing the spatial dither with a temporal one. It does
+not fit. Each phase of an angle needs about 215 distinct tiles, and the two
+phases together about 390. Two consecutive angles, which must both be
+resident when the swap happens, would need about 700 against a pool of 475.
+Streaming phase B in instead of holding it is bounded by the VDP: about 56
+tiles per frame in active display, so a ~175-tile phase change takes 3 to 4
+frames, which caps the flip at about 7.5 Hz. That is a visible shimmer, not
+a blend. So the shading uses real colours (5 stops) for the gradients, and
+the temporal phase is spent where palette colours cannot reach: partial
+coverage along the silhouette.
+
+The floor's soft cast-shadow edge has the same spatial dither. `tt_shade.py
+--floor` re-dithers it temporally (the complementary threshold in phase B),
+but at this framing it needs more VRAM than there is, so the shipped build
+keeps the floor as baked.
 
 ## How the ROM runs
 
 - **Shared pool, safe slots.** The next angle's new tiles only ever go to slots
-  the angle on screen is not using, so they stream in while the picture is
-  shown, untouched.
+  neither phase on screen is using, so they stream in while the picture is
+  shown, untouched. The pool is 475 slots: the 448 below the name table at
+  0x3800, plus the name-table rows the Game Gear never shows (rows 0-2 and
+  21-27; its 160x144 window is rows 3-20), plus 0x3F20-0x3FFF. No sprites
+  are used, so the only sprite-table byte the VDP reads is the 0xD0
+  terminator at 0x3F00.
+- **Phase flip.** Each frame starts by rewriting only the cells that differ
+  between the angle's phases (up to 37 words).
 - **Atomic swap.** Once an angle's tiles are in and the current angle has had
-  its 4 frames, the changed name-table spans are written at the start of
-  VBlank. Measured in the emulator, the swap always ends by line 242, inside
-  VBlank. A half-drawn angle is never shown.
+  its 6 frames, the changed name-table spans are written at the start of
+  VBlank, in place of a B -> A flip, so every angle starts in phase A.
+  Measured in the emulator, the swap always ends by line 244, inside VBlank.
+  A half-drawn angle is never shown.
 - **Streaming during active display, paced by the V counter.** Tiles go out at
   28 T-states per byte (`OUTI` + 3 `NOP`), inside the VDP's safe rate outside
   VBlank. Before each tile the stream checks the V counter and stops at line
   0xBA, resuming next frame (mid-run if need be: the cursor keeps the VRAM
-  address). The whole run loop is in assembly, because an angle now has up to
-  104 runs and per-run C overhead would cost a frame.
-- **Fixed cadence.** Every angle takes exactly 4 frames whatever its size. If
-  an angle's tiles were ever not in time, it would wait a frame and count it
-  in `g_tt_late`; over two revolutions in the emulator that count is 0.
+  address). The whole run loop is in assembly.
+- **Fixed cadence.** Every angle takes exactly 6 frames whatever its size.
+  (At 4, 31% of angles needed more time: this build uploads ~20% more per
+  angle than the previous one.) An angle whose tiles are not in time waits
+  and is counted in `g_tt_late`; over two revolutions in the emulator that
+  count is 0.
 - **Interrupts off, V counter polled.** See below.
 
-START pauses and resumes; holding LEFT or RIGHT while paused lets it turn.
+START pauses and resumes (the phases keep alternating); holding LEFT or RIGHT
+while paused lets it turn.
 
 ## Matching a view
 
@@ -135,16 +228,18 @@ explicitly at boot, and every frame matches.
 - **Real hardware.** Verified in Gearsystem 3.9.16 only. Gearsystem does not
   model VDP access timing, so the 28 T active-display rate is argued from the
   hardware documentation, not observed. It is the first thing to check on a
-  flash cart.
+  flash cart, together with tiles stored in the unshown name-table rows and
+  behind the sprite-table terminator.
 - **CI.** Nothing here runs in a workflow yet: it needs GBDK (untracked since
   `59f13e3`) and a built libretro core, the same gap `tools/emu/` already
   records.
-- **The bake is slow**: ~9 s per angle, because each angle re-runs the
-  statue's static-light pass on the turned mesh. Sharding spreads it over
-  cores.
-- **Temporal dithering** (`IDEAS.md`) fits naturally here: the room is static,
-  so alternating two tile variants per frame on the shadow edge would cost
-  name-table bandwidth only in the spans that already change.
+- **The bake is slow**: with capture on, ~35 s per angle per core, because
+  each angle re-runs the statue's static-light pass on the turned mesh.
+  Sharding spreads it over cores. Shading changes need no re-bake: they run
+  on the capture in under a minute.
+- **The flicker on real hardware.** The temporal phases rely on the LCD's
+  slow response to blend. An emulator, a capture or a fast modern screen
+  shows the alternation more plainly than a Game Gear would.
 
 ## Reproducing
 
@@ -162,30 +257,37 @@ cc -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror \
    -DROOM_BUNDLE_DOOMGUY_GROUNDING=1 -DROOM_BUNDLE_DOOMGUY_RAMP=3 \
    -DROOM_BUNDLE_DOOMGUY_UNLIT=1 -DROOM_BUNDLE_DOOMGUY_SCALE=2.6 -Isrc -Itools \
    tools/polar_baked_composite.c tools/room_mesh_bake.c tools/room_bundle_poc_gen.c \
-   -lm -o build/tt/bake-2.6
-mkdir -p build/tt/b256
+   -lm -o build/tt/bake
+mkdir -p build/tt/c256
 for k in 0 1 2 3; do
   ROOM_BUNDLE_TURNTABLE=256 ROOM_BUNDLE_TURNTABLE_CAM=93.556,0.718,11,88 \
-  ROOM_BUNDLE_TURNTABLE_SHARD=$k/4 ./build/tt/bake-2.6 build/tt/b256 \
-    > build/tt/b256/shard$k.log &
+  ROOM_BUNDLE_TURNTABLE_SHARD=$k/4 ./build/tt/bake build/tt/c256 \
+    > build/tt/c256/shard$k.log &
 done; wait
 
+python3 tools/turntable/tt_shade.py build/tt/c256 build/tt/s256 --stops 5 --aa-cells 24
+python3 tools/turntable/tt_palettes.py build/tt/s256 build/tt/s256_pal.json --iters 30000
 python3 tools/turntable/pack_turntable.py \
-  tools/generated/hero_colour_palette.json assets/gg-hero/doomguy-bg-palettes.json \
-  build/tt/b256 build/tt/pack256 --min-frames 4
-GBDK=/path/to/gbdk tools/turntable/build_turntable_rom.sh build/tt/pack256 build/tt/tt256.gg
+  tools/generated/hero_colour_palette.json build/tt/s256_pal.json \
+  build/tt/s256 build/tt/pk256 --min-frames 4
+GBDK=/path/to/gbdk tools/turntable/build_turntable_rom.sh build/tt/pk256 build/tt/tt256.gg
 
 cc -std=c99 -O2 -o build/tt/tt_shot tools/turntable/tt_shot.c -ldl
 python3 tools/turntable/verify_emulator.py build/tt/tt_shot \
   /path/to/gearsystem_libretro.so build/tt/tt256.gg build/tt/tt256.noi \
-  tools/generated/hero_colour_palette.json build/tt/b256 1 build/tt/verify256 20 1100
+  tools/generated/hero_colour_palette.json build/tt/pk256/shown 1 build/tt/verify256 20 1600
 ```
 
-`--min-frames` sets the frames per angle (the packer raises it if its tile
-budget needs more), so it sets the speed. For this bake the budget needs 4, the value shipped.
-`--step 2` packs every other angle. `tools/turntable/contact_sheet.py` renders
-any bake directory as a sheet.
+`tt_shade.py` options set the look: `--dark`/`--peak` (shares on the bottom
+and top stop), `--ao`, `--crease`, `--incident-weight`, `--ssao`,
+`--aa-cells` (0 for spatial AA only, no temporal phase), `--stops 3` for the
+locked palette's 3 stops with half stops shown temporally. On the packer,
+`--min-frames` sets the frames per angle (raised if its tile budget needs
+more) and `--hold` forces it; check `g_tt_late` in the emulator if you force
+it lower. `tools/turntable/contact_sheet.py` renders any bake directory as a
+sheet.
 
-Captured from the emulator, not the host: `turntable/emulator-sheet.png` (every
-16th angle) and `turntable/emulator-revolution.gif` (one revolution, sampled
-at the 15 angle steps per second the ROM shows).
+Captured from the emulator and the packed frames: `turntable/emulator-sheet.png`
+(every 16th angle, phases averaged), `turntable/emulator-revolution.gif` (one
+revolution, one frame per angle, phases averaged) and
+`turntable/before-after.png`.

@@ -981,6 +981,20 @@ static void smooth_background_lit(void){
     }
 }
 
+/* Soft floor-shadow coverage per screen pixel (flag, coverage), for an
+ * offline re-dither: tsp_host_composite_write_floor_cov(). */
+static uint8_t g_fcov_flag[144][160],g_fcov[144][160];
+
+int tsp_host_composite_write_floor_cov(const char *path){
+    FILE *f=fopen(path,"wb");
+    int ok;
+    if(!f)return 0;
+    ok=fwrite(g_fcov_flag,sizeof(g_fcov_flag),1u,f)==1u&&
+       fwrite(g_fcov,sizeof(g_fcov),1u,f)==1u;
+    fclose(f);
+    return ok;
+}
+
 static void apply_point_light(void){
     /* Ordered 4x4 Bayer. Partial light coverage becomes a stable dither
      * pattern, so the mottled interior of a canopy shadow reads as texture
@@ -992,6 +1006,7 @@ static void apply_point_light(void){
     if(!scene_light_count())return;
     memset(g_cell_no_quantize,0,sizeof(g_cell_no_quantize));
     if(!g_floor_cov_ready||g_floor_cov_key!=g_scene_override)bake_floor_shadow();
+    memset(g_fcov_flag,0,sizeof(g_fcov_flag));
     for(y=0;y<144;++y)for(x=0;x<160;++x){
         uint16_t cell=(uint16_t)((y>>3)*TSP_COLS+(x>>3));
         uint16_t pi=(uint16_t)(y&7)*8u+(uint16_t)(x&7);
@@ -1016,6 +1031,7 @@ static void apply_point_light(void){
             uint8_t cov,thr;
             if(!world_point_lit(wx,wy,wz,receiver,0))continue;
             cov=floor_cov_at(wx,wy);
+            g_fcov_flag[y][x]=1u;g_fcov[y][x]=cov;
             if(cov>=250u){g_lit[cell][pi]=1u;continue;}
             if(cov<=5u)continue;
             thr=(uint8_t)((k_bayer4[((uint8_t)y&3u)*4u+((uint8_t)x&3u)]*255u)/15u);
