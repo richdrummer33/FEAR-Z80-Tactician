@@ -31,6 +31,11 @@
  * Tiles stream at 28 T-states per byte (OUTI plus three NOPs), inside the
  * VDP's safe rate during active display. Name spans use OTIR, VBlank only.
  *
+ * Tile data lives once in a store of raw banks after the linked code, read
+ * through mapper frame 2; each direction's upload stream lists, per tile,
+ * its VRAM run and its address in the store, so the forward and backward
+ * streams share one copy of every tile.
+ *
  * Controls: hold RIGHT to turn the statue one way, LEFT the other. Speed
  * eases in over TT_RAMP_FRAMES when a direction is pressed and eases out when
  * it is released (a smoothstep on a ramp position that moves one step per
@@ -49,7 +54,9 @@
 
 /* Last V-counter line on which a tile may start: a tile takes ~4.2 lines, so
  * the stream is always idle again before line 192 (0xC0) starts VBlank. */
+#ifndef TT_UPLOAD_LIMIT
 #define TT_UPLOAD_LIMIT 0xBAu
+#endif
 
 /* Turning speed, in 1/4096 of an angle per frame. */
 #define TT_RAMP_FRAMES 48
@@ -70,14 +77,19 @@ volatile uint8_t g_tt_vline;     /* V counter when this frame's work finished */
 volatile uint8_t g_tt_late;      /* frames a due step waited on its tiles */
 volatile uint8_t g_tt_swapline;  /* V counter after the last name swap */
 
-/* Upload cursor: next byte of the run stream, runs not yet started, tiles
- * left in the current run, VRAM address (hi|0x40) of its next tile. */
+/* Upload cursor: next byte of the stream, parts and runs not yet started,
+ * tiles left in the current run, VRAM address (hi|0x40) of its next tile,
+ * the stream's ROM bank (frame 1) and the current part's store bank (frame
+ * 2). The stream holds a frame-2 address per tile, so a tile stored once in
+ * the store serves both directions. */
 const uint8_t *g_up_ptr;
+uint8_t g_up_parts;
 uint8_t g_up_runs;
 uint8_t g_up_left;
 uint16_t g_up_addr;
 uint8_t g_up_limit;
 uint8_t g_up_bank;
+uint8_t g_up_tbank;
 __sfr __at 0x7E VDP_VCOUNT;
 
 static void vram_addr(uint16_t a){
@@ -86,11 +98,10 @@ static void vram_addr(uint16_t a){
 }
 
 /* Stream the upload cursor's tiles until it is empty or the V counter
- * reaches g_up_limit (somewhere in 0x00..0xBF; 0xC0 never stops). */
+ * reaches g_up_limit (somewhere in 0x00..0xBF; 0xC0 never stops). The
+ * stream's bank must be in frame 1 and g_up_tbank in frame 2. */
 void tt_upload(void) __naked {
     __asm
-    ld hl,(_g_up_ptr)
-    ld de,(_g_up_addr)
     ld c,#0xBE
     ld a,(_g_up_left)
     or a
@@ -98,20 +109,58 @@ void tt_upload(void) __naked {
 00003$:
     ld a,(_g_up_runs)
     or a
+    jr nz,00006$
+    ld a,(_g_up_parts)
+    or a
     jp z,00009$
     dec a
+    ld (_g_up_parts),a
+    ld hl,(_g_up_ptr)
+    ld a,(_tt_store_base)
+    add a,(hl)
+    inc hl
+    ld (_g_up_tbank),a
+    ld (0xFFFF),a
+    ld a,(hl)
+    inc hl
+    ld (_g_up_ptr),hl
     ld (_g_up_runs),a
+    jr 00003$
+00006$:
+    dec a
+    ld (_g_up_runs),a
+    ld hl,(_g_up_ptr)
     ld e,(hl)
     inc hl
     ld d,(hl)
     inc hl
     ld a,(hl)
     inc hl
+    ld (_g_up_ptr),hl
     ld (_g_up_left),a
+    ld (_g_up_addr),de
 00004$:
-    ld a,e
+#ifdef TT_DEBUG_RING
+    push hl
+    ld hl,(0xD0F0)
+    ld a,(_g_up_addr)
+    ld (hl),a
+    inc l
+    ld a,(_g_up_addr+1)
+    ld (hl),a
+    inc l
+    in a,(0x7E)
+    ld (hl),a
+    inc l
+    ld a,(_g_up_left)
+    ld (hl),a
+    inc l
+    ld (0xD0F0),hl
+    pop hl
+#endif
+    ld a,(_g_up_addr)
     out (0xBF),a
-    ld a,d
+    ld a,(_g_up_addr+1)
     out (0xBF),a
 00001$:
     in a,(0x7E)
@@ -123,6 +172,13 @@ void tt_upload(void) __naked {
     jp c,00009$
     jp z,00009$
 00002$:
+    ld hl,(_g_up_ptr)
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    inc hl
+    ld (_g_up_ptr),hl
+    ex de,hl
     outi
     nop
     nop
@@ -251,20 +307,16 @@ void tt_upload(void) __naked {
     nop
     nop
     nop
-    ld a,e
-    add a,#32
-    ld e,a
-    jr nc,00005$
-    inc d
-00005$:
+    ld hl,(_g_up_addr)
+    ld de,#32
+    add hl,de
+    ld (_g_up_addr),hl
     ld a,(_g_up_left)
     dec a
     ld (_g_up_left),a
     jp nz,00001$
     jp 00003$
 00009$:
-    ld (_g_up_ptr),hl
-    ld (_g_up_addr),de
     ret
     __endasm;
 }
@@ -316,43 +368,42 @@ static void wait_vblank(void){
     ++g_tt_frames;
 }
 
-static const tt_part_t *g_up_more;   /* second part still to stream */
-
-static void load_part(const tt_part_t *p){
-    g_up_bank=(uint8_t)(uint16_t)p->bank;
-    g_up_ptr=p->runs;
-    g_up_runs=p->n;
+/* Point the upload cursor at a stream (part count, then parts). */
+static void load_stream(const tt_stream_t *st){
+    const uint8_t *p=st->data;
+    g_up_bank=(uint8_t)(uint16_t)st->bank;
+    SWITCH_ROM(g_up_bank);
+    g_up_parts=*p;
+    g_up_ptr=p+1;
+    g_up_runs=0u;
     g_up_left=0u;
 }
 
 /* Preload the neighbour of `shown` in direction dir (+1 / -1). */
 static void start_upload(uint8_t shown,int8_t dir){
-    if(dir>0){
-        uint8_t t=(uint8_t)(shown+1u==TT_ANGLES?0u:shown+1u);
-        load_part(&tt_fpart[0][t]);
-        g_up_more=&tt_fpart[1][t];
-    }else{
-        uint8_t t=(uint8_t)(shown?shown-1u:TT_ANGLES-1u);
-        load_part(&tt_bpart[0][t]);
-        g_up_more=&tt_bpart[1][t];
-    }
+    if(dir>0)load_stream(&tt_fstream[shown+1u==TT_ANGLES?0u:shown+1u]);
+    else load_stream(&tt_bstream[shown?shown-1u:TT_ANGLES-1u]);
 }
 
 static uint8_t upload_done(void){
-    return (uint8_t)(g_up_runs==0u&&g_up_left==0u&&!g_up_more);
+    return (uint8_t)(g_up_parts==0u&&g_up_runs==0u&&g_up_left==0u);
 }
 
-/* Stream until the deadline line, moving on to the second part if the
- * first runs out in time. */
+/* Stream until the deadline line. */
 static void upload_step(void){
+#ifdef TT_DEBUG_RING
+    uint8_t *r=*(uint8_t **)0xD0F2u;
+    r[0]=VDP_VCOUNT;r[2]=g_up_parts;r[3]=g_up_runs;r[4]=g_up_left;
+    r[5]=(uint8_t)g_up_ptr;r[6]=(uint8_t)((uint16_t)g_up_ptr>>8);
+#endif
     SWITCH_ROM(g_up_bank);
+    SWITCH_ROM2(g_up_tbank);
     tt_upload();
-    if(g_up_runs==0u&&g_up_left==0u&&g_up_more){
-        load_part(g_up_more);
-        g_up_more=0;
-        SWITCH_ROM(g_up_bank);
-        tt_upload();
-    }
+#ifdef TT_DEBUG_RING
+    r[1]=VDP_VCOUNT;r[7]=g_tt_angle;
+    r+=8;if(r==(uint8_t *)0xD900u)r=(uint8_t *)0xD100u;
+    *(uint8_t **)0xD0F2u=r;
+#endif
 }
 
 /* Play a span stream: count byte, then spans. Its bank must be mapped. */
@@ -438,11 +489,13 @@ void main(void){
     __critical {
         vram_addr(0x3F00u);VDP_DATA=0xD0u;   /* empty sprite table */
         SWITCH_ROM(BANK(tt_boot));
-        g_up_ptr=tt_boot_tiles;
-        g_up_runs=(uint8_t)TT_BOOT_RUNS;
+        g_up_parts=tt_boot_stream[0];
+        g_up_ptr=tt_boot_stream+1;
+        g_up_runs=0u;
         g_up_left=0u;
         g_up_limit=0xC0u;                    /* display is off: no deadline */
         tt_upload();
+        SWITCH_ROM(BANK(tt_boot));
         for(row=0u;row<18u;++row){
             vram_addr((uint16_t)(0x3800u+((uint16_t)(TT_NT_ROW0+row)*32u+TT_NT_COL0)*2u));
             g_src=(const uint8_t *)(tt_boot_names+(uint16_t)row*20u);
@@ -451,9 +504,17 @@ void main(void){
         }
     }
     disable_interrupts();
+#ifdef TT_DEBUG_RING
+    *(volatile uint16_t *)0xD0F0u=0xD000u;
+    *(volatile uint16_t *)0xD0F2u=0xD100u;
+#endif
     g_up_limit=TT_UPLOAD_LIMIT;
     start_upload(shown,dir);
     DISPLAY_ON;
+    /* __WRITE_VDP_REG (so DISPLAY_ON) ends with an unconditional EI: turn
+     * interrupts off again, or GBDK's VBlank handler runs every frame and,
+     * if a tile is in flight at VBlank, redirects it to the sprite table. */
+    disable_interrupts();
 
     wait_vblank();
     for(;;){
