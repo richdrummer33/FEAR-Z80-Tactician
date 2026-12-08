@@ -4,7 +4,7 @@ Bakes any textured glTF room into a Game Gear ROM you can look around in
 (LEFT/RIGHT, any speed, pixel-smooth) and walk through (UP/DOWN), including
 stepping down a level, with sunlight through a window, AO and logarithmic
 distance fog baked in. Verified pixel for pixel in Gearsystem under scripted
-input. Results and measurements: `docs/experiments/PANORAMA_LATTICE.md`.
+input. Results and measurements: `docs/PANORAMA_LATTICE.md`.
 
 ## Pipeline
 
@@ -17,7 +17,7 @@ python3 tools/panobake/lattice.py tools/panobake/scenes/sunroom.json build/pano/
 # 2. trace one 640x152 cylindrical panorama per node
 gcc -std=c99 -O2 -fopenmp -o build/pano/pano_trace tools/panobake/pano_trace.c -lm
 build/pano/pano_trace build/pano/scene.soup build/pano/sunroom/nodes.txt build/pano/sunroom/pano \
-  -sun -8,17,1.7 -suncol 1.0,0.82,0.58 -fog 160,1400 -fogcol 0.10,0.09,0.08 -ao 40,0.5,12
+  -sun -8,17,1.7 -suncol 1.0,0.82,0.58 -fog 160,1400 -fogcol 0.10,0.09,0.08 -ao 40,0.5,12 -exposure 1.3 -gamma 1.35
 # 3. palettes, scene-wide tile dedup (with flips), ROM data + C header
 python3 tools/panobake/pack_pano.py build/pano/sunroom build/pano/sunroom/pack
 # 4. ROM (GBDK 4.5.0)
