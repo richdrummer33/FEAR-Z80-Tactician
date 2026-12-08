@@ -10,8 +10,8 @@
  *     a free slot that the angle on screen does not use, so the next angle's
  *     tiles stream in during active display without disturbing the picture;
  *   - when they are all in and the angle has had TT_FRAMES_PER_ANGLE frames,
- *     only the name-table cells that change are rewritten, at the start of
- *     VBlank, so the switch is atomic and a half-drawn angle is never shown.
+ *     only the name-table cells that change are rewritten, below the LCD's
+ *     window, so the switch is atomic and a half-drawn angle is never shown.
  *
  * Temporal phases: every angle is two pictures, A and B, shown on alternate
  * frames (tools/turntable/tt_shade.py). A half shade is one stop in A and
@@ -20,11 +20,11 @@
  * by rewriting only the cells that differ between the phases; the swap to
  * the next angle replaces the flip on a B -> A frame, so it lands in phase A.
  *
- * Tile streaming is paced by the V counter rather than a fixed tile count:
- * it stops a few lines before VBlank (TT_UPLOAD_LIMIT) and resumes, mid-run
- * if need be, in the next frame.
+ * Tile streaming is paced by the V counter rather than a fixed tile count,
+ * unthrottled while the display is off below the window and throttled while
+ * it is on (see "Frame structure"), and resumes mid-run if need be.
  *
- * Interrupts stay off and VBlank is found by polling the V counter: the
+ * Interrupts stay off and lines are found by polling the V counter: the
  * GBDK frame ISR touches the VDP address register, which would silently
  * redirect a tile stream that it interrupted.
  *
@@ -33,8 +33,9 @@
  * its VRAM run and its address in the store, so the forward and backward
  * streams share one copy of every tile. Tiles are row-coded against a
  * 256-row table at the start of each store bank and decoded as they are
- * written, at 27-29 T per byte, inside the VDP's safe rate during active
- * display. Name spans use OTIR, VBlank only.
+ * written: at 27-29 T per byte while the display is on, inside the VDP's
+ * safe rate, and as fast as the decoder goes while it is off. Name spans
+ * use OTIR, display off only.
  *
  * Controls: hold RIGHT to turn the statue one way, LEFT the other. Speed
  * eases in over TT_RAMP_FRAMES when a direction is pressed and eases out when
@@ -52,12 +53,19 @@
 #include <gbdk/platform.h>
 #include "turntable_data.h"
 
-/* The stream stops once the V counter reaches this line: a tile takes ~5.6
- * lines, so the stream is always idle again before line 192 (0xC0) starts
- * VBlank. */
-#ifndef TT_UPLOAD_LIMIT
-#define TT_UPLOAD_LIMIT 0xB9u
-#endif
+/* Frame structure. The GG's LCD shows lines 24-167 of the VDP's 192. Each
+ * frame's work starts at TT_BLANK_LINE (168), the first line below the
+ * window: the display is turned off, the name table is rewritten and tiles
+ * stream unthrottled until TT_FAST_LIMIT, early in the next frame (~4.6
+ * lines a tile, so idle before TT_SHOW_LINE). At TT_SHOW_LINE (22), two
+ * lines above the window, the display goes back on and tiles stream at the
+ * active-display rate until TT_UPLOAD_LIMIT (168): the last tile (~5.6
+ * lines) may run on below the window, where it is harmless, and the frame's
+ * work then simply starts a few lines late. */
+#define TT_BLANK_LINE 0xA8u
+#define TT_SHOW_LINE 0x16u
+#define TT_FAST_LIMIT 0x0Fu
+#define TT_UPLOAD_LIMIT 0xA8u
 
 /* Turning speed, in 1/4096 of an angle per frame. */
 #define TT_RAMP_FRAMES 48
@@ -77,6 +85,7 @@ volatile uint8_t g_tt_phase;     /* phase on screen: 0 = A, 1 = B */
 volatile uint8_t g_tt_vline;     /* V counter when this frame's work finished */
 volatile uint8_t g_tt_late;      /* frames a due step waited on its tiles */
 volatile uint8_t g_tt_swapline;  /* V counter after the last name swap */
+volatile uint8_t g_tt_fastline;  /* V counter when the display-off stream ended */
 
 /* Upload cursor: next byte of the stream, parts and runs not yet started,
  * tiles left in the current run, VRAM address (hi|0x40) of its next tile,
@@ -99,7 +108,7 @@ static void vram_addr(uint16_t a){
 }
 
 /* Stream the upload cursor's tiles until it is empty or the V counter
- * reaches g_up_limit (somewhere in 0x00..0xBF; 0xC0 never stops). The
+ * reaches g_up_limit (lines 0xC0 and on never stop it). The
  * stream's bank must be in frame 1 and g_up_tbank in frame 2.
  *
  * The cursor lives in the alternate registers while streaming (interrupts
@@ -495,7 +504,304 @@ void tt_upload(void) __naked {
     __endasm;
 }
 
-/* g_count bytes (1..255) from g_src at OTIR speed. VBlank only. */
+/* The same, unthrottled, for while the display is off (lines 168-191,
+ * VBlank and lines 0-21, none of them on the GG's LCD): a table row costs
+ * 23 T per byte, a literal row 16 (OUTI). OUTI uses B, so the row mask is
+ * kept in the alternate accumulator here. Its deadline wraps: it streams
+ * on from TT_BLANK_LINE through the bottom of the frame and stops once the
+ * V counter reaches g_up_limit at the top of the next. */
+void tt_upload_fast(void) __naked {
+    __asm
+    ld c,#0xBE
+    exx
+    ld hl,(_g_up_ptr)
+    ld de,(_g_up_addr)
+    ld a,(_g_up_limit)
+    ld c,a
+    ld a,(_g_up_left)
+    ld b,a
+    or a
+    jr nz,00004$
+00003$:
+    ld a,(_g_up_runs)
+    or a
+    jr nz,00006$
+    ld a,(_g_up_parts)
+    or a
+    jp z,00009$
+    dec a
+    ld (_g_up_parts),a
+    ld a,(_tt_store_base)
+    add a,(hl)
+    inc hl
+    ld (_g_up_tbank),a
+    ld (0xFFFF),a
+    ld a,(hl)
+    inc hl
+    ld (_g_up_runs),a
+    jr 00003$
+00006$:
+    dec a
+    ld (_g_up_runs),a
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    inc hl
+    ld b,(hl)
+    inc hl
+00004$:
+    ld a,e
+    out (0xBF),a
+    ld a,d
+    out (0xBF),a
+00001$:
+    in a,(0x7E)
+    cp #0xA8             ; TT_BLANK_LINE
+    jr nc,00002$
+    cp c
+    jp nc,00009$
+00002$:
+    ld a,(hl)
+    inc hl
+    .db 0x08            ; EX AF,AF (alternate), as a byte: the C preprocessor balks at the quote
+    ld a,(hl)
+    inc hl
+    exx
+    ld h,a
+    .db 0x08            ; EX AF,AF (alternate), as a byte: the C preprocessor balks at the quote
+    ld l,a
+    ld a,(hl)
+    inc hl
+    .db 0x08            ; EX AF,AF: the row mask lives in the alternate A (OUTI uses B)
+    .db 0x08            ; EX AF,AF (alternate)
+    add a,a
+    jr c,020$
+    .db 0x08            ; EX AF,AF (alternate)
+    outi
+    outi
+    outi
+    outi
+    jr 021$
+020$:
+    .db 0x08            ; EX AF,AF (alternate)
+    ld e,(hl)
+    inc hl
+    ld d,#0x80
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+021$:
+    .db 0x08            ; EX AF,AF (alternate)
+    add a,a
+    jr c,022$
+    .db 0x08            ; EX AF,AF (alternate)
+    outi
+    outi
+    outi
+    outi
+    jr 023$
+022$:
+    .db 0x08            ; EX AF,AF (alternate)
+    ld e,(hl)
+    inc hl
+    ld d,#0x80
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+023$:
+    .db 0x08            ; EX AF,AF (alternate)
+    add a,a
+    jr c,024$
+    .db 0x08            ; EX AF,AF (alternate)
+    outi
+    outi
+    outi
+    outi
+    jr 025$
+024$:
+    .db 0x08            ; EX AF,AF (alternate)
+    ld e,(hl)
+    inc hl
+    ld d,#0x80
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+025$:
+    .db 0x08            ; EX AF,AF (alternate)
+    add a,a
+    jr c,026$
+    .db 0x08            ; EX AF,AF (alternate)
+    outi
+    outi
+    outi
+    outi
+    jr 027$
+026$:
+    .db 0x08            ; EX AF,AF (alternate)
+    ld e,(hl)
+    inc hl
+    ld d,#0x80
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+027$:
+    .db 0x08            ; EX AF,AF (alternate)
+    add a,a
+    jr c,028$
+    .db 0x08            ; EX AF,AF (alternate)
+    outi
+    outi
+    outi
+    outi
+    jr 029$
+028$:
+    .db 0x08            ; EX AF,AF (alternate)
+    ld e,(hl)
+    inc hl
+    ld d,#0x80
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+029$:
+    .db 0x08            ; EX AF,AF (alternate)
+    add a,a
+    jr c,030$
+    .db 0x08            ; EX AF,AF (alternate)
+    outi
+    outi
+    outi
+    outi
+    jr 031$
+030$:
+    .db 0x08            ; EX AF,AF (alternate)
+    ld e,(hl)
+    inc hl
+    ld d,#0x80
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+031$:
+    .db 0x08            ; EX AF,AF (alternate)
+    add a,a
+    jr c,032$
+    .db 0x08            ; EX AF,AF (alternate)
+    outi
+    outi
+    outi
+    outi
+    jr 033$
+032$:
+    .db 0x08            ; EX AF,AF (alternate)
+    ld e,(hl)
+    inc hl
+    ld d,#0x80
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+033$:
+    .db 0x08            ; EX AF,AF (alternate)
+    add a,a
+    jr c,034$
+    .db 0x08            ; EX AF,AF (alternate)
+    outi
+    outi
+    outi
+    outi
+    jr 035$
+034$:
+    .db 0x08            ; EX AF,AF (alternate)
+    ld e,(hl)
+    inc hl
+    ld d,#0x80
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+    inc d
+    ld a,(de)
+    out (c),a
+035$:
+    exx
+    ld a,e
+    add a,#32
+    ld e,a
+    jr nc,00005$
+    inc d
+00005$:
+    dec b
+    jp nz,00001$
+    jp 00003$
+00009$:
+    ld (_g_up_ptr),hl
+    ld (_g_up_addr),de
+    ld a,b
+    ld (_g_up_left),a
+    exx
+    ret
+    __endasm;
+}
+
+/* g_count bytes (1..255) from g_src at OTIR speed. Display off only. */
 void tt_out_fast(void) __naked {
     __asm
     ld hl,(_g_src)
@@ -508,7 +814,7 @@ void tt_out_fast(void) __naked {
 }
 
 /* g_count (>0) spans from g_src: VRAM address (lo, hi|0x40), byte count,
- * words. ~21 T per byte plus ~70 T per span: well inside VBlank. */
+ * words. ~21 T per byte plus ~70 T per span. Display off only. */
 void tt_play_spans(void) __naked {
     __asm
     ld hl,(_g_src)
@@ -531,15 +837,11 @@ void tt_play_spans(void) __naked {
     __endasm;
 }
 
-/* Wait for the start of the next VBlank: V counter == 192.
- *
- * The status flag is not used. Polling it races the VDP (a read that lands as
- * the flag is set can clear it unseen, losing a whole frame). The V counter
- * visits 0xC0 exactly once per frame on NTSC (0x00..0xDA, then 0xD5..0xFF),
- * and a line lasts 228 T, far longer than this loop, so it cannot be missed. */
-static void wait_vblank(void){
-    while(VDP_VCOUNT!=0xC0u){}
-    ++g_tt_frames;
+/* Whether line v is in the display-on part of the frame (TT_SHOW_LINE up
+ * to TT_BLANK_LINE). Takes one reading: testing two separate reads of the V
+ * counter can see 0xFF then 0x00 at the wrap and pass both tests. */
+static uint8_t on_window(uint8_t v){
+    return (uint8_t)(v>=TT_SHOW_LINE&&v<TT_BLANK_LINE);
 }
 
 /* Point the upload cursor at a stream (part count, then parts). */
@@ -563,21 +865,22 @@ static uint8_t upload_done(void){
     return (uint8_t)(g_up_parts==0u&&g_up_runs==0u&&g_up_left==0u);
 }
 
-/* Stream until the deadline line. */
-static void upload_step(void){
-#ifdef TT_DEBUG_RING
-    uint8_t *r=*(uint8_t **)0xD0F2u;
-    r[0]=VDP_VCOUNT;r[2]=g_up_parts;r[3]=g_up_runs;r[4]=g_up_left;
-    r[5]=(uint8_t)g_up_ptr;r[6]=(uint8_t)((uint16_t)g_up_ptr>>8);
-#endif
+/* Stream until the deadline line: unthrottled while the display is off,
+ * at the active-display rate while it is on. */
+static void upload_step(uint8_t fast){
     SWITCH_ROM(g_up_bank);
     SWITCH_ROM2(g_up_tbank);
-    tt_upload();
-#ifdef TT_DEBUG_RING
-    r[1]=VDP_VCOUNT;r[7]=g_tt_angle;
-    r+=8;if(r==(uint8_t *)0xD900u)r=(uint8_t *)0xD100u;
-    *(uint8_t **)0xD0F2u=r;
-#endif
+    if(fast){g_up_limit=TT_FAST_LIMIT;tt_upload_fast();}
+    else{g_up_limit=TT_UPLOAD_LIMIT;tt_upload();}
+}
+
+/* Display on/off without GBDK's DISPLAY_ON (whose register write ends with
+ * EI). The VDP's address register is clobbered by a register write; the
+ * upload cursor sets it again when it resumes. */
+static void display(uint8_t on){
+    if(on)shadow_VDP_R1|=R1_DISP_ON;else shadow_VDP_R1&=(uint8_t)~R1_DISP_ON;
+    VDP_CTRL=shadow_VDP_R1;
+    VDP_CTRL=VDP_R1;
 }
 
 /* Play a span stream: count byte, then spans. Its bank must be mapped. */
@@ -667,8 +970,8 @@ void main(void){
         g_up_ptr=tt_boot_stream+1;
         g_up_runs=0u;
         g_up_left=0u;
-        g_up_limit=0xC0u;                    /* display is off: no deadline */
-        tt_upload();
+        g_up_limit=0xFFu;                    /* display is off: no deadline */
+        tt_upload_fast();
         SWITCH_ROM(BANK(tt_boot));
         for(row=0u;row<18u;++row){
             vram_addr((uint16_t)(0x3800u+((uint16_t)(TT_NT_ROW0+row)*32u+TT_NT_COL0)*2u));
@@ -678,11 +981,9 @@ void main(void){
         }
     }
     disable_interrupts();
-#ifdef TT_DEBUG_RING
-    *(volatile uint16_t *)0xD0F0u=0xD000u;
+#ifdef TT_DEBUG_LINES
     *(volatile uint16_t *)0xD0F2u=0xD100u;
 #endif
-    g_up_limit=TT_UPLOAD_LIMIT;
     start_upload(shown,dir);
     DISPLAY_ON;
     /* __WRITE_VDP_REG (so DISPLAY_ON) ends with an unconditional EI: turn
@@ -690,11 +991,17 @@ void main(void){
      * if a tile is in flight at VBlank, redirects it to the sprite table. */
     disable_interrupts();
 
-    wait_vblank();
     for(;;){
         uint8_t keys;
         int8_t want=0,target;
-        wait_vblank();
+        /* Every line from TT_BLANK_LINE to TT_SHOW_LINE is off the LCD, so
+         * a stream that overran the line is simply late, not wrong. */
+        while(on_window(VDP_VCOUNT)){}
+        display(0u);
+#ifdef TT_DEBUG_LINES
+        {uint8_t *r=*(uint8_t **)0xD0F2u;r[0]=VDP_VCOUNT;}
+#endif
+        ++g_tt_frames;
         keys=joypad();
         target=(keys&J_RIGHT)?TT_RAMP_FRAMES:(keys&J_LEFT)?-TT_RAMP_FRAMES:0;
         if(ramp<target)++ramp;else if(ramp>target)--ramp;
@@ -706,23 +1013,28 @@ void main(void){
             int8_t d=ramp>0?1:ramp<0?-1:target>0?1:target<0?-1:dir;
             if(d!=dir){dir=d;start_upload(shown,dir);}
         }
-        /* Name-table work first, while VBlank is still young: either a step
-         * (only from phase B, so it lands in A) or the phase flip. */
+        /* Name-table work first, below the window: either a step (only
+         * from phase B, so it lands in A) or the phase flip. */
+        /* g_tt_angle and g_tt_phase name the picture the next frame shows,
+         * so they are set before the name writes, which can run on past an
+         * emulator's frame boundary. */
         if(want&&want==dir&&g_tt_phase&&upload_done()){
             if(dir>0){
                 shown=(uint8_t)(shown+1u==TT_ANGLES?0u:shown+1u);
+                g_tt_angle=shown;
+                g_tt_phase=0u;
                 SWITCH_ROM(TT_BANK(shown));
                 play_stream(tt_names[shown]);
                 pos-=TT_STEP;
             }else{
                 shown=(uint8_t)(shown?shown-1u:TT_ANGLES-1u);
+                g_tt_angle=shown;
+                g_tt_phase=0u;
                 SWITCH_ROM(TT_BBANK(shown));
                 play_stream(tt_bnames[shown]);
                 pos+=TT_STEP;
             }
             g_tt_swapline=VDP_VCOUNT;
-            g_tt_angle=shown;
-            g_tt_phase=0u;
             start_upload(shown,dir);
         }else{
             if(want){
@@ -732,10 +1044,17 @@ void main(void){
                 if(g_tt_phase&&want==dir)++g_tt_late;
             }
             SWITCH_ROM(TT_BANK(shown));
-            if(g_tt_phase){play_stream(tt_flipa[shown]);g_tt_phase=0u;}
-            else{play_stream(tt_flipb[shown]);g_tt_phase=1u;}
+            if(g_tt_phase){g_tt_phase=0u;play_stream(tt_flipa[shown]);}
+            else{g_tt_phase=1u;play_stream(tt_flipb[shown]);}
         }
-        if(!upload_done())upload_step();
+        if(!upload_done())upload_step(1u);
+        g_tt_fastline=VDP_VCOUNT;
+        while(!on_window(VDP_VCOUNT)){}
+        display(1u);
+#ifdef TT_DEBUG_LINES
+        {uint8_t *r=*(uint8_t **)0xD0F2u;r[1]=VDP_VCOUNT;r+=2;if(r==(uint8_t *)0xD900u)r=(uint8_t *)0xD100u;*(uint8_t **)0xD0F2u=r;}
+#endif
+        if(!upload_done())upload_step(0u);
         g_tt_vline=VDP_VCOUNT;
     }
 }

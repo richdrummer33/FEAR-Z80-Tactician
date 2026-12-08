@@ -31,7 +31,8 @@ def main():
     if phased:
         assert int(sym["_g_tt_phase"], 16) - 0xC000 == base + 3
     os.makedirs(out, exist_ok=True)
-    env = dict(os.environ, TT_SEQ=str(first), TT_RAM="%x,4" % base)
+    env = dict(os.environ, TT_SEQ=str(first - int(os.environ.get("TT_STATE_LAG", "0"))),
+               TT_RAM="%x,4" % base)
     run = subprocess.run([shot, core, rom, str(last), os.path.join(out, "emu")],
                          env=env, capture_output=True, text=True, check=True)
     ram = {}
@@ -57,9 +58,14 @@ def main():
         return f if os.path.exists(f) else files[angle]
     want = {}
     bad_frames, seen, drops = [], set(), 0
+    # A ROM whose frame work starts above VBlank (at line 168, below the GG's
+    # window) has already moved on to the next frame's state when the
+    # emulator ends a frame: the picture of frame f is then the state read
+    # after frame f - 1. TT_STATE_LAG=1 says so.
+    lag = int(os.environ.get("TT_STATE_LAG", "0"))
     prev = None
     for f in range(first, last + 1):
-        angle, count, ph = ram[f]
+        angle, count, ph = ram[f - lag]
         if prev is not None and count != (prev + 1) & 0xFFFF:
             drops += 1
         prev = count

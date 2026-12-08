@@ -8,17 +8,22 @@ room, seen from one fixed camera, on a Game Gear. The light stays put in the
 room, so the statue's own shading and the shadow it casts on the floor swing
 round as it turns, as on a real turntable.
 
-`roms/doomguy-turntable-256-dpad.gg` is the current build: **the player turns
-the statue with the d-pad**, RIGHT one way and LEFT the other, easing in when
-a direction is pressed and out when it is released (see "Turning it with the
-d-pad"). It has been run in an emulator under scripted input and checked
-**pixel for pixel**, phase by phase, against the packed frames: a full
-revolution each way (3,431 frames, every angle reached forwards and
-backwards), and a session of holds, taps and reversals (1,981 frames). No
-frame was dropped and no pixel was wrong.
+`roms/doomguy-turntable-256-dpad-v2.gg` is the current build: **the player
+turns the statue with the d-pad**, RIGHT one way and LEFT the other, easing in
+when a direction is pressed and out when it is released (see "Turning it with
+the d-pad"). It is a **2 MB** ROM: every tile is stored once for both
+directions and row-coded, and tiles stream unthrottled while the display is
+off below the LCD's window (see "ROM data and bandwidth"). It has been run in
+an emulator under scripted input and checked **pixel for pixel**, phase by
+phase, against the packed frames: a full revolution each way (3,431 frames,
+every angle reached forwards and backwards), a session of holds, taps and
+reversals (1,981 frames), and 381 frames at rest. No frame was dropped and no
+pixel was wrong.
 
-`roms/doomguy-turntable-256.gg` is the same picture turning by itself at a
-constant 6 frames per angle (source at commit `ae6f2d7`).
+`roms/doomguy-turntable-256-dpad.gg` is the first d-pad build, the same
+picture in 4 MB (source at commit `1e64ee1`), and
+`roms/doomguy-turntable-256.gg` turns by itself at a constant 6 frames per
+angle (source at commit `ae6f2d7`).
 
 ![before and after](turntable/before-after.png)
 
@@ -37,7 +42,8 @@ as the eye sees them.*
 | VRAM | one shared pool of 475 tile slots, every one used at the busiest angle |
 | streamed per angle | 173 to 223 tiles, mean 198, in up to 35 runs |
 | name-table cells rewritten | up to 255 per angle swap (mean 204), plus up to 37 per frame for the phase flip |
-| ROM | 4 MB (219 of 256 banks), ~3.6 MB of it the per-angle streams for both directions |
+| ROM | 2 MB (99 of 128 banks): 1.06 MB row-coded tile store, 0.24 MB upload streams (both directions), 0.29 MB name-table spans |
+| upload rate | 46 tiles per frame while streaming (unthrottled below the window, 27-29 T per byte on it) |
 
 Earlier builds, for comparison: `roms/doomguy-turntable-128.gg` (camera
 `46,24,13.5`, default scale, 3 frames per angle, made by commit `ba9237a`), and
@@ -175,22 +181,24 @@ keeps the floor as baked.
 - **Phase flip.** Each frame starts by rewriting only the cells that differ
   between the angle's phases (up to 37 words).
 - **Atomic swap.** Once an angle's tiles are in and the current angle has had
-  its 6 frames, the changed name-table spans are written at the start of
-  VBlank, in place of a B -> A flip, so every angle starts in phase A.
-  Measured in the emulator, the swap always ends by line 244, inside VBlank.
-  A half-drawn angle is never shown.
-- **Streaming during active display, paced by the V counter.** Tiles go out at
-  28 T-states per byte (`OUTI` + 3 `NOP`), inside the VDP's safe rate outside
-  VBlank. Before each tile the stream checks the V counter and stops at line
-  0xBA, resuming next frame (mid-run if need be: the cursor keeps the VRAM
-  address). The whole run loop is in assembly.
+  its 6 frames, the changed name-table spans are written below the LCD's
+  window (from line 168, with the display off), in place of a B -> A flip, so
+  every angle starts in phase A. A half-drawn angle is never shown.
+- **Two streaming speeds, paced by the V counter.** The GG's LCD shows lines
+  24-167 of the VDP's 192. Each frame's work starts at line 168: the display
+  is turned off, the name table is rewritten, and tiles stream unthrottled
+  through lines 168-191, VBlank and lines 0-14 of the next frame. At line 22
+  the display goes back on and tiles stream at 27-29 T per byte, inside the
+  VDP's safe rate during active display, until line 168. Before each tile the
+  stream checks the V counter; it resumes next time mid-run if need be (the
+  cursor keeps the VRAM address). The loops are in assembly.
 - **Fixed cadence.** Every angle takes at least 6 frames whatever its size
   (the d-pad build's top speed; the auto-spin build uses exactly 6).
   (At 4, 31% of angles needed more time: this build uploads ~20% more per
   angle than the previous one.) An angle whose tiles are not in time waits
   and is counted in `g_tt_late`; over two revolutions in the emulator that
   count is 0.
-- **Interrupts off, V counter polled.** See below.
+- **Interrupts off, V counter polled.** See "Hardware traps" below.
 
 LEFT and RIGHT turn it; see "Turning it with the d-pad".
 
@@ -201,10 +209,8 @@ LEFT and RIGHT turn it; see "Turning it with the d-pad".
 name-table spans from *i+1*'s phase B to *i*'s phase A. No new slot
 assignment is needed. Everything on screen at *i+1* was also live at *i*, so
 it overlapped those arcs and has other slots: the backward upload can never
-touch the picture. The packer emits both directions. Each upload stream is
-split into two parts at a run boundary, each in a file of its own, because
-whole ~7 KB streams packed only two to a 16 KB bank and the ROM ran out of
-banks. Besides the forward replay, the packer replays a seeded 3,000-step
+touch the picture. The packer emits both directions, pointing at one shared
+copy of each tile (see "ROM data and bandwidth"). Besides the forward replay, the packer replays a seeded 3,000-step
 random walk in which preloads are often abandoned part way when the player
 reverses (`walk_mismatched_cells`, 0).
 
@@ -228,6 +234,61 @@ in the scripted session, just after a reversal).
 Measured under scripted input: holding LEFT from rest, steps come 21, 10, 8
 and then 6 frames apart; on release, 6, 8, 8, 20 frames apart, then it stops.
 
+## ROM data and bandwidth
+
+Three changes, each checked pixel for pixel in the emulator under the same
+scripted input and recorded for comparison. Measured with
+`tools/turntable/upload_rate.py` (tiles uploaded per frame while streaming).
+
+| stage | ROM data | ROM | tiles per frame |
+| --- | --- | --- | --- |
+| 0: first d-pad build | 3.57 MB | 4 MB | ~50 (not measured with this tool) |
+| 1: one shared tile store | 2.15 MB | 4 MB | 49.7 |
+| 2: row codec | 1.60 MB | 2 MB | 43.0 |
+| 3: unthrottled below the window | 1.60 MB | 2 MB | 46.0 |
+
+At 6 frames per angle every stage has room to spare: the biggest angle (223
+tiles) needs under 5 frames of streaming at 46 tiles a frame, and no step
+was late.
+
+**1. One shared tile store.** Each tile used to sit in ROM twice: in the
+forward stream of the angle where it appears and in the backward stream of
+the angle where it disappears. Now the tile data lives once in a store of raw
+16 KB banks appended after the linked ones (`tools/turntable/place_store.py`
+patches its first bank number into the ROM) and read through mapper frame 2
+(0x8000). Each direction's stream lists, per tile, its VRAM run and its
+address in the store. Most tiles stay on screen for one or two angles, so
+both uses fall in nearby store banks; a stream is split into one part per
+store bank it touches.
+
+**2. Row codec.** Each store bank starts with its own table of the 256 most
+common 4-byte tile rows, stored as four 256-byte planes so a row byte is one
+`LD A,(DE) / INC D` away. A tile is a mask byte plus, per row, a table index
+(1 byte) or the row itself (4 bytes). The bank's rows recur: 44% of rows hit
+its table, and the store shrinks from 1.63 MB to 1.06 MB. The decoder writes
+as it decodes, 27 T per table byte and 29 T per literal byte, so it keeps
+the active-display safe rate without NOP padding to fill; it keeps its
+cursor in the alternate registers. The cost is per-row branching: a tile
+takes ~5.6 lines instead of ~4.9.
+
+**3. Unthrottled below the window.** Lines 168-191 and 0-23 are rendered by
+the VDP but not shown on the GG's LCD. With the display switched off there,
+nothing limits VRAM access from line 168 to line 22: 118 lines a frame,
+VBlank included. A second copy of the decoder runs there with no padding (16
+T per literal byte with `OUTI`, 23 per table byte); the throttled one runs
+from line 22 to 168. The gain is smaller than the window suggests: in the
+blank window the decoder's own per-row work, not the VDP, sets the pace
+(~4.6 lines a tile). A raw-tile stream (stage 1's format) would gain more
+there, about a quarter, at the cost of the ROM space stage 2 saves.
+
+The packer decodes every emitted stream on the host, as the ROM will, and
+checks it against the slot plan before writing anything.
+
+**Considered and dropped, by measurement** (`tools/turntable` corpus, 256
+angles): matching tiles across horizontal and vertical flips finds 1.2% more
+duplicates and saves 0.3% of uploads; reusing a tile slot within one frame
+would cost a re-upload every frame, which bandwidth cannot pay.
+
 ## Matching a view
 
 The camera was chosen to frame the room as one earlier screenshot did (a panel
@@ -242,9 +303,9 @@ from 2.43 to 2.6 to use the screen's spare height. At a few angles the wing
 tips graze the edge of the frame. The statue's cast shadows on the floor stay
 in view throughout.
 
-## Two hardware traps found on the way
+## Hardware traps found on the way
 
-Both produced a picture that was *almost* right, which is why the
+Each produced a picture that was *almost* right, which is why the
 pixel-exact emulator check is worth keeping.
 
 **Polling the VDP status flag for VBlank loses frames.** The first build waited
@@ -252,8 +313,28 @@ on bit 7 of the status port and ran at less than half speed with no error
 anywhere: a status read that lands as the flag is set clears it unseen, and
 the whole frame is missed. Measured in the emulator, a loop iteration was
 taking 2-3 frames even with almost no work in it. The ROM now waits for the V
-counter (port 0x7E) to read 0xC0. It visits that value once per frame and a
+counter (port 0x7E). It visits each line below 0xD5 once per frame and a
 line lasts 228 T, far longer than the poll loop, so it cannot be stepped over.
+
+**Two reads of the V counter in one test.** A wait written as `while (v < 22
+|| v >= 168)` with `v` read twice can see 0xFF on the first read and 0x00 on
+the second, pass both tests, and turn the display on at line 0: an extra loop
+iteration, every dozen frames or so. Each wait now reads the counter once.
+
+**GBDK's `DISPLAY_ON` re-enables interrupts.** `__WRITE_VDP_REG` ends with an
+unconditional `EI`, so every earlier build ran GBDK's VBlank handler each
+frame, despite disabling interrupts before it. It was harmless while the
+stream always finished before line 192. Once a tile could be in flight at
+VBlank, the handler (which writes the sprite table) redirected the rest of
+that tile and the run after it to 0x3F00, wrapping into slot 0. Interrupts
+are now disabled after `DISPLAY_ON`, and the display is toggled in the loop
+by writing register 1 directly.
+
+**The cartridge header overwrote data.** `makebin` writes the 16-byte
+"TMR SEGA" header at 0x7FF0, the end of bank 1, over whatever the linker put
+there. Once a stream landed at the end of bank 1 its last bytes were header.
+`bankpack -reserve=1:10` keeps those bytes free. (The released builds were
+not affected: their bank 1 stopped short of 0x7FF0.)
 
 **Default sprite registers drew stray sprites out of the tile buffers.** No
 sprites are used, and the 0xD0 terminator is written at 0x3F00, but with
@@ -266,10 +347,15 @@ explicitly at boot, and every frame matches.
 ## Not done yet
 
 - **Real hardware.** Verified in Gearsystem 3.9.16 only. Gearsystem does not
-  model VDP access timing, so the 28 T active-display rate is argued from the
-  hardware documentation, not observed. It is the first thing to check on a
-  flash cart, together with tiles stored in the unshown name-table rows and
-  behind the sprite-table terminator.
+  model VDP access timing, so the 27-29 T active-display rate is argued from
+  the hardware documentation (26 T is the commonly quoted minimum), not
+  observed. Nor is the display toggle: the ROM switches the display off at
+  line 168 and on at line 22, two lines before the window, and a
+  cycle-accurate emulator (MesenCE) or a flash cart should confirm both.
+  Gearsystem drew line 24 blank whenever the display came on during line 23,
+  which is why the unthrottled stream stops at line 15. Also unchecked: tiles
+  stored in the unshown name-table rows and behind the sprite-table
+  terminator.
 - **CI.** Nothing here runs in a workflow yet: it needs GBDK (untracked since
   `59f13e3`) and a built libretro core, the same gap `tools/emu/` already
   records.
@@ -309,14 +395,19 @@ python3 tools/turntable/tt_shade.py build/tt/c256 build/tt/s256 --stops 5 --aa-c
 python3 tools/turntable/tt_palettes.py build/tt/s256 build/tt/s256_pal.json --iters 30000
 python3 tools/turntable/pack_turntable.py \
   tools/generated/hero_colour_palette.json build/tt/s256_pal.json \
-  build/tt/s256 build/tt/pk256 --min-frames 4
+  build/tt/s256 build/tt/pk256 --min-frames 6
 GBDK=/path/to/gbdk tools/turntable/build_turntable_rom.sh build/tt/pk256 build/tt/tt256.gg
 
 cc -std=c99 -O2 -o build/tt/tt_shot tools/turntable/tt_shot.c -ldl
 # TT_INPUT holds buttons over frame ranges: here a full turn each way.
-TT_INPUT="30-1660:R,1700-3330:L" python3 tools/turntable/verify_emulator.py \
+# TT_STATE_LAG=1: this ROM's frame work starts at line 168, so at an emulator
+# frame boundary its state already names the next frame's picture.
+TT_STATE_LAG=1 TT_INPUT="30-1660:R,1700-3330:L" python3 tools/turntable/verify_emulator.py \
   build/tt/tt_shot /path/to/gearsystem_libretro.so build/tt/tt256.gg build/tt/tt256.noi \
   tools/generated/hero_colour_palette.json build/tt/pk256/shown 1 build/tt/verify256 20 3450
+# Tiles uploaded per frame while streaming:
+python3 tools/turntable/upload_rate.py build/tt/tt256.gg build/tt/tt256.noi \
+  build/tt/pk256 /path/to/gearsystem_libretro.so
 ```
 
 `tt_shade.py` options set the look: `--dark`/`--peak` (shares on the bottom
