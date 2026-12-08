@@ -28,13 +28,13 @@
  * GBDK frame ISR touches the VDP address register, which would silently
  * redirect a tile stream that it interrupted.
  *
- * Tiles stream at 28 T-states per byte (OUTI plus three NOPs), inside the
- * VDP's safe rate during active display. Name spans use OTIR, VBlank only.
- *
  * Tile data lives once in a store of raw banks after the linked code, read
  * through mapper frame 2; each direction's upload stream lists, per tile,
  * its VRAM run and its address in the store, so the forward and backward
- * streams share one copy of every tile.
+ * streams share one copy of every tile. Tiles are row-coded against a
+ * 256-row table at the start of each store bank and decoded as they are
+ * written, at 27-29 T per byte, inside the VDP's safe rate during active
+ * display. Name spans use OTIR, VBlank only.
  *
  * Controls: hold RIGHT to turn the statue one way, LEFT the other. Speed
  * eases in over TT_RAMP_FRAMES when a direction is pressed and eases out when
@@ -52,10 +52,11 @@
 #include <gbdk/platform.h>
 #include "turntable_data.h"
 
-/* Last V-counter line on which a tile may start: a tile takes ~4.2 lines, so
- * the stream is always idle again before line 192 (0xC0) starts VBlank. */
+/* The stream stops once the V counter reaches this line: a tile takes ~5.6
+ * lines, so the stream is always idle again before line 192 (0xC0) starts
+ * VBlank. */
 #ifndef TT_UPLOAD_LIMIT
-#define TT_UPLOAD_LIMIT 0xBAu
+#define TT_UPLOAD_LIMIT 0xB9u
 #endif
 
 /* Turning speed, in 1/4096 of an angle per frame. */
@@ -99,11 +100,25 @@ static void vram_addr(uint16_t a){
 
 /* Stream the upload cursor's tiles until it is empty or the V counter
  * reaches g_up_limit (somewhere in 0x00..0xBF; 0xC0 never stops). The
- * stream's bank must be in frame 1 and g_up_tbank in frame 2. */
+ * stream's bank must be in frame 1 and g_up_tbank in frame 2.
+ *
+ * The cursor lives in the alternate registers while streaming (interrupts
+ * are off, and SDCC does not use them): HL' stream, DE' VRAM address, B'
+ * tiles left in the run, C' the deadline line. The main set decodes a tile:
+ * HL its row-coded data, B the row mask, DE a row-table address, C the data
+ * port. A table row costs 27 T per byte (LD A,(DE) / OUT (C),A / INC D /
+ * NOP) and a literal row 29 T (LD A,(HL) / OUT (C),A / INC HL / NOP): both
+ * keep VRAM writes at least 26 T apart, the safe rate in active display. */
 void tt_upload(void) __naked {
     __asm
     ld c,#0xBE
+    exx
+    ld hl,(_g_up_ptr)
+    ld de,(_g_up_addr)
+    ld a,(_g_up_limit)
+    ld c,a
     ld a,(_g_up_left)
+    ld b,a
     or a
     jr nz,00004$
 00003$:
@@ -115,7 +130,6 @@ void tt_upload(void) __naked {
     jp z,00009$
     dec a
     ld (_g_up_parts),a
-    ld hl,(_g_up_ptr)
     ld a,(_tt_store_base)
     add a,(hl)
     inc hl
@@ -123,200 +137,360 @@ void tt_upload(void) __naked {
     ld (0xFFFF),a
     ld a,(hl)
     inc hl
-    ld (_g_up_ptr),hl
     ld (_g_up_runs),a
     jr 00003$
 00006$:
     dec a
     ld (_g_up_runs),a
-    ld hl,(_g_up_ptr)
     ld e,(hl)
     inc hl
     ld d,(hl)
     inc hl
-    ld a,(hl)
+    ld b,(hl)
     inc hl
-    ld (_g_up_ptr),hl
-    ld (_g_up_left),a
-    ld (_g_up_addr),de
 00004$:
-#ifdef TT_DEBUG_RING
-    push hl
-    ld hl,(0xD0F0)
-    ld a,(_g_up_addr)
-    ld (hl),a
-    inc l
-    ld a,(_g_up_addr+1)
-    ld (hl),a
-    inc l
-    in a,(0x7E)
-    ld (hl),a
-    inc l
-    ld a,(_g_up_left)
-    ld (hl),a
-    inc l
-    ld (0xD0F0),hl
-    pop hl
-#endif
-    ld a,(_g_up_addr)
+    ld a,e
     out (0xBF),a
-    ld a,(_g_up_addr+1)
+    ld a,d
     out (0xBF),a
 00001$:
     in a,(0x7E)
     cp #0xC0
     jr nc,00002$
-    ld b,a
-    ld a,(_g_up_limit)
-    cp b
-    jp c,00009$
-    jp z,00009$
+    cp c
+    jp nc,00009$
 00002$:
-    ld hl,(_g_up_ptr)
+    ld a,(hl)
+    inc hl
+    .db 0x08            ; EX AF,AF (alternate), as a byte: the C preprocessor balks at the quote
+    ld a,(hl)
+    inc hl
+    exx
+    ld h,a
+    .db 0x08            ; EX AF,AF (alternate), as a byte: the C preprocessor balks at the quote
+    ld l,a
+    ld b,(hl)
+    inc hl
+    sla b
+    jr c,020$
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    jr 021$
+020$:
     ld e,(hl)
     inc hl
-    ld d,(hl)
+    ld d,#0x80
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+021$:
+    sla b
+    jr c,022$
+    ld a,(hl)
+    out (c),a
     inc hl
-    ld (_g_up_ptr),hl
-    ex de,hl
-    outi
     nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    outi
-    nop
-    nop
-    nop
-    ld hl,(_g_up_addr)
-    ld de,#32
-    add hl,de
-    ld (_g_up_addr),hl
-    ld a,(_g_up_left)
-    dec a
-    ld (_g_up_left),a
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    jr 023$
+022$:
+    ld e,(hl)
+    inc hl
+    ld d,#0x80
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+023$:
+    sla b
+    jr c,024$
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    jr 025$
+024$:
+    ld e,(hl)
+    inc hl
+    ld d,#0x80
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+025$:
+    sla b
+    jr c,026$
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    jr 027$
+026$:
+    ld e,(hl)
+    inc hl
+    ld d,#0x80
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+027$:
+    sla b
+    jr c,028$
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    jr 029$
+028$:
+    ld e,(hl)
+    inc hl
+    ld d,#0x80
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+029$:
+    sla b
+    jr c,030$
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    jr 031$
+030$:
+    ld e,(hl)
+    inc hl
+    ld d,#0x80
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+031$:
+    sla b
+    jr c,032$
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    jr 033$
+032$:
+    ld e,(hl)
+    inc hl
+    ld d,#0x80
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+033$:
+    sla b
+    jr c,034$
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    ld a,(hl)
+    out (c),a
+    inc hl
+    nop
+    jr 035$
+034$:
+    ld e,(hl)
+    inc hl
+    ld d,#0x80
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+    inc d
+    nop
+    ld a,(de)
+    out (c),a
+035$:
+    exx
+    ld a,e
+    add a,#32
+    ld e,a
+    jr nc,00005$
+    inc d
+00005$:
+    dec b
     jp nz,00001$
     jp 00003$
 00009$:
+    ld (_g_up_ptr),hl
+    ld (_g_up_addr),de
+    ld a,b
+    ld (_g_up_left),a
+    exx
     ret
     __endasm;
 }

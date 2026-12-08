@@ -614,8 +614,9 @@ def name_stream(spans, words):
     return bytes(out)
 
 
-STORE_BANK_TILES = 512          # 16 KB of 32-byte tiles per ROM bank
 STORE_ADDR = 0x8000             # the store is read through mapper frame 2
+BANK_BYTES = 16384
+TABLE_BYTES = 1024              # 256 four-byte rows, stored as 4 planes
 
 
 def arc_start(states, e, slot, t, n):
@@ -626,61 +627,130 @@ def arc_start(states, e, slot, t, n):
     return i
 
 
-def build_store(boot_ups, uploads, back, states):
-    """Lay every uploaded tile out once, 512 to a bank, in upload order: the
-    boot image, then the arcs starting at each angle in turn. The forward
-    stream of angle s and the backward stream of the arc's last angle both
-    point at the same copy. A tile identical to one already in the same bank
-    is not stored again. Returns (store tiles, boot refs, forward refs,
-    backward refs), refs being [(slot, store index)]."""
-    n = len(uploads)
-    store, seen = [], {}
+def tile_rows(t):
+    return [t[r * 4:r * 4 + 4] for r in range(8)]
 
-    def put(t):
-        b = len(store) // STORE_BANK_TILES
-        k = seen.get((b, t))
+
+def encode_tile_rows(t, index):
+    """Row codec: a mask byte (bit 7 = row 0) marking rows found in the
+    bank's row table, then per row its table index (1 byte) or the row
+    itself (4 bytes, planes 0-3)."""
+    mask, body = 0, bytearray()
+    for r, row in enumerate(tile_rows(t)):
+        k = index.get(row)
         if k is None:
-            k = len(store)
-            store.append(t)
-            seen[(b, t)] = k
-        return k
-    boot_refs = [(slot, put(t)) for slot, t in boot_ups]
-    where = {}
-    fwd = [[] for _ in range(n)]
+            body += row
+        else:
+            mask |= 0x80 >> r
+            body.append(k)
+    return bytes([mask]) + bytes(body)
+
+
+def bank_layout(tiles):
+    """Row table and encoded tiles for one store bank holding `tiles`
+    (distinct). The table is the bank's 256 most common rows."""
+    from collections import Counter
+    cnt = Counter(row for t in tiles for row in tile_rows(t))
+    table = [row for row, _ in cnt.most_common(256)]
+    index = {row: k for k, row in enumerate(table)}
+    return table, [encode_tile_rows(t, index) for t in tiles]
+
+
+def build_store(boot_ups, uploads, back, states):
+    """Lay every uploaded tile out once, in upload order (the boot image,
+    then the arcs starting at each angle in turn), in 16 KB banks read
+    through frame 2. Each bank starts with its own row table (plane p of
+    entry k at 0x8000 + 256p + k) and holds as many consecutive tiles as
+    fit, row-coded; a tile identical to one already in the bank is stored
+    once. The forward stream of angle s and the backward stream of the
+    arc's last angle point at the same copy. Returns (bank images, boot
+    refs, forward refs, backward refs), refs being [(slot, (bank, addr))]."""
+    n = len(uploads)
+    seq = [t for _, t in boot_ups]
+    fkey = []
     for s0 in range(n):
         for slot, t in uploads[s0]:
-            k = put(t)
-            where[(s0, slot)] = k
-            fwd[s0].append((slot, k))
-    bwd = [[(slot, where[(arc_start(states, e, slot, t, n), slot)])
+            fkey.append((s0, slot))
+            seq.append(t)
+
+    def fits(lo, hi):
+        tiles = list(dict.fromkeys(seq[lo:hi]))
+        _, enc = bank_layout(tiles)
+        return TABLE_BYTES + sum(map(len, enc)) <= BANK_BYTES
+    banks, where, lo = [], [None] * len(seq), 0
+    while lo < len(seq):
+        good, bad = lo + 1, min(len(seq), lo + 2048) + 1
+        if fits(lo, bad - 1):
+            good = bad - 1
+        else:
+            while bad - good > 1:          # largest count that fits
+                mid = (good + bad) // 2
+                if fits(lo, mid):
+                    good = mid
+                else:
+                    bad = mid
+        tiles = list(dict.fromkeys(seq[lo:good]))
+        table, enc = bank_layout(tiles)
+        img = bytearray(b"\xff" * BANK_BYTES)
+        for k, row in enumerate(table):
+            for pl in range(4):
+                img[pl * 256 + k] = row[pl]
+        addr, at = TABLE_BYTES, {}
+        for t, e in zip(tiles, enc):
+            at[t] = STORE_ADDR + addr
+            img[addr:addr + len(e)] = e
+            addr += len(e)
+        for i in range(lo, good):
+            where[i] = (len(banks), at[seq[i]])
+        banks.append(bytes(img))
+        lo = good
+    nb = len(boot_ups)
+    boot_refs = [(slot, where[i]) for i, (slot, _) in enumerate(boot_ups)]
+    fpos = {key: where[nb + i] for i, key in enumerate(fkey)}
+    fwd = [[(slot, fpos[(s0, slot)]) for slot, _ in uploads[s0]] for s0 in range(n)]
+    bwd = [[(slot, fpos[(arc_start(states, e, slot, t, n), slot)])
             for slot, t in back[e]] for e in range(n)]
-    return store, boot_refs, fwd, bwd
+    return banks, boot_refs, fwd, bwd
 
 
 def ref_stream(refs):
-    """[(slot, store index)] -> upload stream: part count, then per part (one
+    """[(slot, (bank, addr))] -> upload stream: part count, then per part (one
     per store bank touched) its store bank relative to the store's first
     bank, its run count, and runs: VRAM lo, hi|0x40, tile count, and per tile
-    the tile's address in frame 2 (lo, hi)."""
+    its row-coded data's address in frame 2 (lo, hi)."""
     parts = {}
-    for slot, k in refs:
-        parts.setdefault(k // STORE_BANK_TILES, []).append((slot, k))
+    for slot, (bank, addr) in refs:
+        parts.setdefault(bank, []).append((slot, addr))
     out = bytearray([len(parts)])
     for bank in sorted(parts):
         runs = runs_of(sorted(parts[bank]))
         if len(runs) > 255:
             raise SystemExit("more than 255 runs in one part")
         out += bytes([bank, len(runs)])
-        for slot, ks in runs:
-            addr = slot * 32
-            out += bytes([addr & 0xFF, (addr >> 8) | 0x40, len(ks)])
-            for k in ks:
-                a = STORE_ADDR + 32 * (k % STORE_BANK_TILES)
+        for slot, addrs in runs:
+            va = slot * 32
+            out += bytes([va & 0xFF, (va >> 8) | 0x40, len(addrs)])
+            for a in addrs:
                 out += bytes([a & 0xFF, a >> 8])
     return bytes(out)
 
 
-def decode_stream(data, store):
+def decode_tile(img, addr):
+    """Host model of the ROM's row decoder."""
+    p = addr - STORE_ADDR
+    mask, p, out = img[p], p + 1, bytearray()
+    for r in range(8):
+        if mask & (0x80 >> r):
+            k = img[p]
+            p += 1
+            out += bytes(img[pl * 256 + k] for pl in range(4))
+        else:
+            out += img[p:p + 4]
+            p += 4
+    return bytes(out)
+
+
+def decode_stream(data, banks):
     """Host model of tt_upload: the (slot, tile bytes) a stream writes."""
     out, p = [], 1
     for _ in range(data[0]):
@@ -693,8 +763,7 @@ def decode_stream(data, store):
             for j in range(cnt):
                 a = data[p] | data[p + 1] << 8
                 p += 2
-                out.append((addr // 32 + j,
-                            store[bank * STORE_BANK_TILES + (a - STORE_ADDR) // 32]))
+                out.append((addr // 32 + j, decode_tile(banks[bank], a)))
     assert p == len(data)
     return out
 
@@ -721,9 +790,10 @@ def emit(out, cram, boot, boot_words, spans, flips, wordsA, wordsB, uploads,
            "extern const void * const tt_bank_ref[TT_ANGLES];",
            "extern const uint8_t tt_boot_stream[];",
            "#define TT_BANK(i) ((uint8_t)(uint16_t)tt_bank_ref[i])",
-           "/* Tile store: every uploaded tile once, 512 to a 16 KB bank, read",
-           " * through mapper frame 2 (0x8000). Its first bank is patched in",
-           " * after linking (build_turntable_rom.sh). */",
+           "/* Tile store: every uploaded tile once, row-coded, in 16 KB banks",
+           " * read through mapper frame 2 (0x8000); each bank starts with its",
+           " * 256-row table (plane p of row k at 0x8000 + 256p + k). Its first",
+           " * bank is patched in after linking (build_turntable_rom.sh). */",
            "#ifndef TT_STORE_BASE",
            "#define TT_STORE_BASE 0xFFu",
            "#endif",
@@ -777,21 +847,20 @@ def emit(out, cram, boot, boot_words, spans, flips, wordsA, wordsB, uploads,
             ph, ",\n".join("    tt_flip%s_%03d" % (ph, i) for i in range(n))))
     fixed.append("const void * const tt_bbank_ref[TT_ANGLES] = {\n%s\n};" % ",\n".join(
         "    &__bank_tt_back_%03d" % i for i in range(n)))
-    store, boot_refs, fwd, bwd = build_store(boot_ups, uploads, back, states)
+    banks, boot_refs, fwd, bwd = build_store(boot_ups, uploads, back, states)
     streams = {"f": [ref_stream(r) for r in fwd], "b": [ref_stream(r) for r in bwd]}
     boot_stream = ref_stream(boot_refs)
     # The emitted bytes, decoded as the ROM will, must write exactly the
     # tiles the slot plan uploads.
-    ok = sorted(decode_stream(boot_stream, store)) == sorted((sl, t) for sl, t in boot_ups)
+    ok = sorted(decode_stream(boot_stream, banks)) == sorted((sl, t) for sl, t in boot_ups)
     for d, plan in (("f", uploads), ("b", back)):
         for i in range(n):
-            ok = ok and sorted(decode_stream(streams[d][i], store)) == sorted(plan[i])
+            ok = ok and sorted(decode_stream(streams[d][i], banks)) == sorted(plan[i])
     if not ok:
         raise SystemExit("store streams do not decode to the slot plan")
-    store_banks = -(-len(store) // STORE_BANK_TILES)
+    store_banks = len(banks)
     with open(os.path.join(out, "tt_store.bin"), "wb") as f:
-        f.write(b"".join(store))
-        f.write(b"\xff" * (store_banks * 16384 - 32 * len(store)))
+        f.write(b"".join(banks))
     for d in "fb":
         fixed.append("const tt_stream_t tt_%sstream[TT_ANGLES] = {\n%s\n};" % (d, ",\n".join(
             "    {&__bank_tt_up%s_%03d, tt_up%s_%03d}" % (d, i, d, i) for i in range(n))))
@@ -841,12 +910,14 @@ def emit(out, cram, boot, boot_words, spans, flips, wordsA, wordsB, uploads,
                 2 * len(name_stream(flips[i], wordsA[i])) +
                 len(name_stream(bspans[i], wordsA[i])) for i in range(n))
     ups = sum(len(streams[d][i]) for d in "fb" for i in range(n))
-    report["store_tiles"] = len(store)
-    report["store_tiles_deduplicated"] = len(boot_ups) + sum(map(len, uploads)) - len(store)
+    used = sum(len(b.rstrip(b"\xff")) for b in banks)
+    tiles_in = len(boot_ups) + sum(map(len, uploads))
     report["store_banks"] = store_banks
-    report["rom_bytes"] = {"tile_store": 32 * len(store), "upload_streams": ups,
+    report["store_tile_bytes_raw"] = 32 * tiles_in
+    report["store_bytes_used"] = used
+    report["rom_bytes"] = {"tile_store": BANK_BYTES * store_banks, "upload_streams": ups,
                            "name_streams": names,
-                           "total": 32 * len(store) + ups + names + len(boot_stream)}
+                           "total": BANK_BYTES * store_banks + ups + names + len(boot_stream)}
     report["rom_stream_bytes"] = report["rom_bytes"]["total"]
 
 
