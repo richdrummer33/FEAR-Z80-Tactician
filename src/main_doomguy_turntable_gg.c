@@ -41,7 +41,9 @@
  * eases in over TT_RAMP_FRAMES when a direction is pressed and eases out when
  * it is released (a smoothstep on a ramp position that moves one step per
  * frame toward +RAMP, -RAMP or 0), so reversing passes smoothly through
- * standstill. Top speed is one angle per TT_FRAMES_PER_ANGLE frames.
+ * standstill. Top speed is one angle per TT_FRAMES_PER_ANGLE frames. Built
+ * with a second ring of views (TT_TWO_RINGS), UP and DOWN switch to the
+ * high or the eye-level ring through a fade to black (see enter_ring).
  *
  * The packer emits the tiles and name-table swap for both directions. The
  * ROM always preloads the neighbour in the direction of travel, and swaps
@@ -52,6 +54,9 @@
 #include <stdint.h>
 #include <gbdk/platform.h>
 #include "turntable_data.h"
+#ifdef TT_TWO_RINGS
+#include "tth_data.h"
+#endif
 
 /* Frame structure. The GG's LCD shows lines 24-167 of the VDP's 192. Each
  * frame's work starts at TT_BLANK_LINE (168), the first line below the
@@ -86,6 +91,14 @@ volatile uint8_t g_tt_vline;     /* V counter when this frame's work finished */
 volatile uint8_t g_tt_late;      /* frames a due step waited on its tiles */
 volatile uint8_t g_tt_swapline;  /* V counter after the last name swap */
 volatile uint8_t g_tt_fastline;  /* V counter when the display-off stream ended */
+volatile uint8_t g_tt_angle_hi;  /* high byte of the angle on screen (> 256 angles) */
+
+/* Angle index: 8 bits up to 256 angles, 16 beyond. */
+#if TT_ANGLES > 256u
+typedef uint16_t tt_idx_t;
+#else
+typedef uint8_t tt_idx_t;
+#endif
 
 /* Upload cursor: next byte of the stream, parts and runs not yet started,
  * tiles left in the current run, VRAM address (hi|0x40) of its next tile,
@@ -100,6 +113,7 @@ uint16_t g_up_addr;
 uint8_t g_up_limit;
 uint8_t g_up_bank;
 uint8_t g_up_tbank;
+uint8_t g_store_base;            /* first bank of the current ring's store */
 __sfr __at 0x7E VDP_VCOUNT;
 
 static void vram_addr(uint16_t a){
@@ -139,7 +153,7 @@ void tt_upload(void) __naked {
     jp z,00009$
     dec a
     ld (_g_up_parts),a
-    ld a,(_tt_store_base)
+    ld a,(_g_store_base)
     add a,(hl)
     inc hl
     ld (_g_up_tbank),a
@@ -531,7 +545,7 @@ void tt_upload_fast(void) __naked {
     jp z,00009$
     dec a
     ld (_g_up_parts),a
-    ld a,(_tt_store_base)
+    ld a,(_g_store_base)
     add a,(hl)
     inc hl
     ld (_g_up_tbank),a
@@ -844,6 +858,46 @@ static uint8_t on_window(uint8_t v){
     return (uint8_t)(v>=TT_SHOW_LINE&&v<TT_BLANK_LINE);
 }
 
+/* Tables of the ring of views on screen. One ring: the pack's tables. Two
+ * rings (TT_TWO_RINGS: a second pack, prefix tth, at another camera height,
+ * with entry points): through a descriptor, switched by UP/DOWN. */
+#ifdef TT_TWO_RINGS
+#if TTH_ANGLES != TT_ANGLES || TTH_ENTRY_STEP != TT_ENTRY_STEP
+#error "the two rings need the same angle count and entry step"
+#endif
+typedef struct {
+    const void * const *bank_ref, * const *bbank_ref;
+    const uint8_t * const *names, * const *flipa, * const *flipb, * const *bnames;
+    const tt_stream_t *fstream, *bstream, *entry;
+    const uint16_t * const *entry_names;
+    const uint8_t *store_base;
+} tt_ring_t;
+static const tt_ring_t g_rings[2]={
+    {tt_bank_ref,tt_bbank_ref,tt_names,tt_flipa,tt_flipb,tt_bnames,
+     tt_fstream,tt_bstream,tt_entry,tt_entry_names,&tt_store_base},
+    {tth_bank_ref,tth_bbank_ref,tth_names,tth_flipa,tth_flipb,tth_bnames,
+     tth_fstream,tth_bstream,tth_entry,tth_entry_names,&tth_store_base}};
+static const tt_ring_t *g_ring=&g_rings[0];
+volatile uint8_t g_tt_ring;      /* ring on screen: 0 = eye level, 1 = high */
+#define R_BANK(i) ((uint8_t)(uint16_t)g_ring->bank_ref[i])
+#define R_BBANK(i) ((uint8_t)(uint16_t)g_ring->bbank_ref[i])
+#define R_NAMES(i) (g_ring->names[i])
+#define R_FLIPA(i) (g_ring->flipa[i])
+#define R_FLIPB(i) (g_ring->flipb[i])
+#define R_BNAMES(i) (g_ring->bnames[i])
+#define R_FSTREAM(i) (&g_ring->fstream[i])
+#define R_BSTREAM(i) (&g_ring->bstream[i])
+#else
+#define R_BANK(i) TT_BANK(i)
+#define R_BBANK(i) TT_BBANK(i)
+#define R_NAMES(i) (tt_names[i])
+#define R_FLIPA(i) (tt_flipa[i])
+#define R_FLIPB(i) (tt_flipb[i])
+#define R_BNAMES(i) (tt_bnames[i])
+#define R_FSTREAM(i) (&tt_fstream[i])
+#define R_BSTREAM(i) (&tt_bstream[i])
+#endif
+
 /* Point the upload cursor at a stream (part count, then parts). */
 static void load_stream(const tt_stream_t *st){
     const uint8_t *p=st->data;
@@ -856,9 +910,9 @@ static void load_stream(const tt_stream_t *st){
 }
 
 /* Preload the neighbour of `shown` in direction dir (+1 / -1). */
-static void start_upload(uint8_t shown,int8_t dir){
-    if(dir>0)load_stream(&tt_fstream[shown+1u==TT_ANGLES?0u:shown+1u]);
-    else load_stream(&tt_bstream[shown?shown-1u:TT_ANGLES-1u]);
+static void start_upload(tt_idx_t shown,int8_t dir){
+    if(dir>0)load_stream(R_FSTREAM(shown+1u==TT_ANGLES?0u:shown+1u));
+    else load_stream(R_BSTREAM(shown?shown-1u:TT_ANGLES-1u));
 }
 
 static uint8_t upload_done(void){
@@ -891,6 +945,54 @@ static void play_stream(const uint8_t *p){
         tt_play_spans();
     }
 }
+
+#ifdef TT_TWO_RINGS
+/* Switching rings: the picture fades to black through TT_FADE palette
+ * levels (one a frame, written below the window), cuts to the other ring at
+ * the nearest entry point -- all of that angle's tiles and its full name
+ * table, loaded with the display off -- and fades back in. */
+#define TT_FADE 8u
+static uint16_t g_fade[TT_FADE+1u][32];
+
+static void make_fades(void){
+    uint8_t k,i;
+    for(k=0u;k<=TT_FADE;++k)for(i=0u;i<32u;++i){
+        uint16_t w=tt_cram[i];
+        g_fade[k][i]=(uint16_t)(((w&15u)*k/TT_FADE)|((((w>>4)&15u)*k/TT_FADE)<<4)|
+                                ((((w>>8)&15u)*k/TT_FADE)<<8));
+    }
+}
+
+/* Display off only. */
+static void write_cram(uint8_t level){
+    VDP_CTRL=0x00u;
+    VDP_CTRL=0xC0u;
+    g_src=(const uint8_t *)g_fade[level];
+    g_count=64u;
+    tt_out_fast();
+}
+
+/* Show ring r at entry point k (its angle k * TT_ENTRY_STEP), in phase A.
+ * Display off; takes a few frames. */
+static void enter_ring(uint8_t r,uint8_t k){
+    const tt_stream_t *e;
+    uint8_t row;
+    g_ring=&g_rings[r];
+    g_tt_ring=r;
+    g_store_base=*g_ring->store_base;
+    e=&g_ring->entry[k];
+    load_stream(e);
+    g_up_limit=0xFFu;                        /* display is off: no deadline */
+    tt_upload_fast();
+    SWITCH_ROM(g_up_bank);
+    for(row=0u;row<18u;++row){
+        vram_addr((uint16_t)(0x3800u+((uint16_t)(TT_NT_ROW0+row)*32u+TT_NT_COL0)*2u));
+        g_src=(const uint8_t *)(g_ring->entry_names[k]+(uint16_t)row*20u);
+        g_count=40u;
+        tt_out_fast();
+    }
+}
+#endif
 
 /* Speed by ramp position k: smoothstep, VMAX * x^2 (3 - 2x) with
  * x = k / TT_RAMP_FRAMES. The arguments are x^2 (3 - 2x) in 1/65536,
@@ -949,9 +1051,15 @@ static const uint16_t g_vtab[TT_RAMP_FRAMES+1]={
 };
 
 void main(void){
-    uint8_t row,shown=0u;
+    uint8_t row;
+    tt_idx_t shown=0u;
     int8_t ramp=0,dir=1;
     int16_t pos=0,vel;
+#ifdef TT_TWO_RINGS
+    uint8_t fade=TT_FADE,want_ring=0u;
+    int8_t fading=0;
+    make_fades();
+#endif
 
     DISPLAY_OFF;
     __WRITE_VDP_REG(VDP_R2,R2_MAP_0x3800);
@@ -963,6 +1071,7 @@ void main(void){
     HIDE_SPRITES;
     SET_BORDER_COLOR(0u);
     set_bkg_palette(0u,2u,(const palette_color_t *)tt_cram);
+    g_store_base=tt_store_base;
     __critical {
         vram_addr(0x3F00u);VDP_DATA=0xD0u;   /* empty sprite table */
         SWITCH_ROM(BANK(tt_boot));
@@ -1008,6 +1117,29 @@ void main(void){
         vel=ramp>=0?(int16_t)g_vtab[ramp]:-(int16_t)g_vtab[-ramp];
         pos+=vel;
         if(pos>=TT_HALF)want=1;else if(pos<=-TT_HALF)want=-1;
+#ifdef TT_TWO_RINGS
+        if(keys&J_UP)want_ring=1u;else if(keys&J_DOWN)want_ring=0u;
+        if(!fading&&want_ring!=g_tt_ring)fading=-1;
+        if(fading){
+            fade=(uint8_t)(fade+fading);
+            write_cram(fade);
+            if(!fade){
+                /* Black: cut to the nearest entry point of the other ring. */
+                uint16_t k=((uint16_t)shown+TT_ENTRY_STEP/2u)/TT_ENTRY_STEP;
+                if(k==TT_ENTRIES)k=0u;
+                shown=(tt_idx_t)(k*TT_ENTRY_STEP);
+                g_tt_angle=(uint8_t)shown;
+                g_tt_angle_hi=(uint8_t)((uint16_t)shown>>8);
+                g_tt_phase=0u;
+                pos=0;
+                enter_ring(want_ring,(uint8_t)k);
+                start_upload(shown,dir);
+                fading=1;
+                goto frame_end;
+            }
+            if(fade==TT_FADE)fading=0;
+        }
+#endif
         {   /* Preload toward travel: the way it is moving, else the way it
              * is being pushed, else wherever it last went. */
             int8_t d=ramp>0?1:ramp<0?-1:target>0?1:target<0?-1:dir;
@@ -1020,18 +1152,20 @@ void main(void){
          * emulator's frame boundary. */
         if(want&&want==dir&&g_tt_phase&&upload_done()){
             if(dir>0){
-                shown=(uint8_t)(shown+1u==TT_ANGLES?0u:shown+1u);
-                g_tt_angle=shown;
+                shown=(tt_idx_t)(shown+1u==TT_ANGLES?0u:shown+1u);
+                g_tt_angle=(uint8_t)shown;
+                g_tt_angle_hi=(uint8_t)((uint16_t)shown>>8);
                 g_tt_phase=0u;
-                SWITCH_ROM(TT_BANK(shown));
-                play_stream(tt_names[shown]);
+                SWITCH_ROM(R_BANK(shown));
+                play_stream(R_NAMES(shown));
                 pos-=TT_STEP;
             }else{
-                shown=(uint8_t)(shown?shown-1u:TT_ANGLES-1u);
-                g_tt_angle=shown;
+                shown=(tt_idx_t)(shown?shown-1u:TT_ANGLES-1u);
+                g_tt_angle=(uint8_t)shown;
+                g_tt_angle_hi=(uint8_t)((uint16_t)shown>>8);
                 g_tt_phase=0u;
-                SWITCH_ROM(TT_BBANK(shown));
-                play_stream(tt_bnames[shown]);
+                SWITCH_ROM(R_BBANK(shown));
+                play_stream(R_BNAMES(shown));
                 pos+=TT_STEP;
             }
             g_tt_swapline=VDP_VCOUNT;
@@ -1043,11 +1177,14 @@ void main(void){
                 pos=want>0?TT_HALF:-TT_HALF;
                 if(g_tt_phase&&want==dir)++g_tt_late;
             }
-            SWITCH_ROM(TT_BANK(shown));
-            if(g_tt_phase){g_tt_phase=0u;play_stream(tt_flipa[shown]);}
-            else{g_tt_phase=1u;play_stream(tt_flipb[shown]);}
+            SWITCH_ROM(R_BANK(shown));
+            if(g_tt_phase){g_tt_phase=0u;play_stream(R_FLIPA(shown));}
+            else{g_tt_phase=1u;play_stream(R_FLIPB(shown));}
         }
         if(!upload_done())upload_step(1u);
+#ifdef TT_TWO_RINGS
+    frame_end:
+#endif
         g_tt_fastline=VDP_VCOUNT;
         while(!on_window(VDP_VCOUNT)){}
         display(1u);

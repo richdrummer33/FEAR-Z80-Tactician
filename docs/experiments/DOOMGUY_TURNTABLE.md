@@ -8,8 +8,19 @@ room, seen from one fixed camera, on a Game Gear. The light stays put in the
 room, so the statue's own shading and the shadow it casts on the floor swing
 round as it turns, as on a real turntable.
 
-`roms/doomguy-turntable-256-dpad-v2.gg` is the current build: **the player
-turns the statue with the d-pad**, RIGHT one way and LEFT the other, easing in
+**Variants** (see "Finer, higher, orbiting" below), all with the statue's
+peak lightness 12.5% lower than before (see "A dimmer peak"), each checked
+pixel for pixel in the emulator:
+
+| ROM | what it adds | size |
+| --- | --- | --- |
+| `roms/doomguy-turntable-256-dpad-v3.gg` | the build below with the dimmer peak | 2 MB |
+| `roms/doomguy-turntable-512.gg` | 512 angles (0.7 degrees apart), half the top speed | 4 MB |
+| `roms/doomguy-turntable-2heights.gg` | a second ring of 256 views from eye height 18; UP/DOWN switch rings through a fade | 4 MB |
+| `roms/doomguy-orbit-camera-128.gg` | the statue stands still and LEFT/RIGHT orbit the camera round it, 128 positions | 1 MB |
+
+`roms/doomguy-turntable-256-dpad-v2.gg` is the build this document mostly
+describes: **the player turns the statue with the d-pad**, RIGHT one way and LEFT the other, easing in
 when a direction is pressed and out when it is released (see "Turning it with
 the d-pad"). It is a **2 MB** ROM: every tile is stored once for both
 directions and row-coded, and tiles stream unthrottled while the display is
@@ -289,6 +300,108 @@ angles): matching tiles across horizontal and vertical flips finds 1.2% more
 duplicates and saves 0.3% of uploads; reusing a tile slot within one frame
 would cost a re-upload every frame, which bandwidth cannot pay.
 
+## A dimmer peak
+
+The statue's five stops per material span Oklab lightness 0.29 to 0.79. At
+the top of that band the Game Gear's 4-bit channels clip: the main
+material's two brightest stops were `[14,6,5]` and `[15,9,8]`, red pinned at
+the ceiling, so the lit side of the statue, seen head on, lost the steps
+that carry its shape and went pastel. `gg_palette_design.mjs` now takes
+`--hero-l-ceil`; the turntable's palette (`tools/generated/turntable_hero_palette.json`)
+uses 0.69125, 12.5% under the default, and spreads the same five stops over
+the shorter band. No channel reaches 15 now (top stops `[14,7,5]`,
+`[11,9,7]`, `[8,10,6]`), every adjacent pair still differs by at least
+0.056 in lightness, the room is unchanged, and the palette fit and ROM size
+are the same as before. The shared `hero_colour_palette` is unchanged.
+
+![before and after](turntable/peak-before-after.png)
+
+*Top: before. Bottom: peak 12.5% lower. Phases averaged.*
+
+## Finer, higher, orbiting
+
+**512 angles.** The odd angles were baked into the even ones' directory
+(the even ones are the 256-angle bake: same yaws). The surprise is the
+cost: halving the step hardly shrinks a step's upload, 189 tiles on average
+against 198, because a tile is replaced whenever any of its 64 pixels
+changes, and a 0.7 degree turn still moves the outline through most cells.
+So the data nearly doubles (3.05 MB, 188 of 256 banks) and, at the same
+bandwidth, the top speed halves: 6 frames per angle is clean (full turn each
+way, 6,281 frames, no late step); at 4 frames per angle 182 steps ran late,
+which shows as stutter. Smoother, slower.
+
+**Two heights.** A second ring of 256 views from eye height 18 (the renderer
+has no pitch, so a higher eye sees the statue lower in the frame, more floor
+and a look down onto it). Both rings share one palette solved over both
+(`tt_palettes.py` on a directory linking both rings' frames), so the CRAM
+never changes. The second ring is packed with `--prefix tth` and linked into
+the same ROM (`build_turntable_rom.sh PACK OUT.gg PACK2`, which compiles
+with `TT_TWO_RINGS`): the ROM reads the ring on screen through a table of
+its pointers. Each ring's store has its own base byte.
+
+A switch cannot stream like a step: none of the other ring's tiles are in
+VRAM, and the new picture needs most of the 475 slots the old one is using.
+So it cuts. The packer emits an **entry point** every 2 angles
+(`--entries 2`): every tile on screen at that angle (pointers into the
+store, so no tile is stored twice) and its full name table, 1.4 KB each. On
+UP or DOWN the palette fades to black over 8 frames (precomputed levels,
+written below the window), the ROM snaps to the nearest entry angle,
+streams its ~260 tiles with the display off (about 4 frames), writes the
+name table, and fades back in: about 20 frames, a third of a second. The
+statue keeps turning through the fades. ROM: 3.39 MB of data, 209 of 256
+banks. Checked over 3,761 frames with seven switches (turning either way,
+and at rest): every frame outside the switch windows matches its ring's
+picture; 4 steps ran late, each the first step after a cut made mid-turn.
+
+**Orbiting camera.** `tools/turntable/orbit_bake.py` bakes the statue
+standing still and the camera on a circle round it (radius 28, eye 11,
+always facing the statue's pivot): 128 positions. It is just another ring
+of views, so the packer and ROM take it unchanged, and LEFT/RIGHT now walk
+the camera round. The whole background moves, yet it costs the same as the
+turntable: 212 tiles a step (turntable 198), 853 KB, 6 frames per view with
+no late step, pixel-exact over a full orbit each way. The orbit is centred
+on the pivot, not on the diorama's bulk, so on one side it frames tight.
+
+## Free roam: what it would cost
+
+The question was how finely a camera could roam round a still statue,
+keeping it the subject. Measured on the bakes above
+(`tools/turntable/tile_metric.py` on raw ids; the packer for ROM bytes):
+
+| ring | views | new tiles per step | ROM per view |
+| --- | --- | --- | --- |
+| turntable | 256 | 198 | 6.2 KB |
+| turntable | 512 | 189 | 6.0 KB |
+| high ring (with entries) | 256 | 174 | 6.3 KB |
+| orbit camera | 128 | 212 | 6.7 KB |
+| orbit camera, raw ids, every 2nd / 4th view | 64 / 32 | 186 / 188 | |
+
+Two numbers govern everything, and neither depends on how far apart the
+views are:
+
+- **ROM: about 6.5 KB a view.** 4 MB (the mapper's 256 banks, less ~0.4 MB
+  of code and tables) holds about 550 views. Finer spacing does not make a
+  view cheaper.
+- **Time: about 5-6 frames a step** at 46 tiles a frame, again whatever
+  the step size. The camera moves about 10 views a second; a finer lattice
+  moves slower through the world.
+
+So the budget is a lattice of ~550 views in (orbit angle, distance,
+height), e.g. 128 angles x 4 rings (two distances x two heights), or 64 x
+8. Within a ring the camera glides as in these ROMs; between rings it cuts,
+as the two-height ROM does, unless:
+
+- **Seamless steps between rings** need the slot plan solved on the grid,
+  not round a loop: every view's tiles in slots that are free in each of its
+  neighbours. That costs one more upload stream per extra neighbour (~1 KB
+  a view), not more tiles, since the store is shared. It is the next thing
+  to try. Whether the colouring still fits 475 slots on a grid is the open
+  question.
+- **Keeping the statue the subject** is a choice of lattice: aim every view
+  at the statue, keep the distances where it fills most of the frame (it
+  is what makes a step expensive anyway, so the background costs little
+  extra), and centre the orbit on its bulk.
+
 ## Matching a view
 
 The camera was chosen to frame the room as one earlier screenshot did (a panel
@@ -359,9 +472,9 @@ explicitly at boot, and every frame matches.
 - **CI.** Nothing here runs in a workflow yet: it needs GBDK (untracked since
   `59f13e3`) and a built libretro core, the same gap `tools/emu/` already
   records.
-- **The bake is slow**: with capture on, ~35 s per angle per core, because
+- **The bake is slow**: with capture on, ~14 s per angle per core, because
   each angle re-runs the statue's static-light pass on the turned mesh.
-  Sharding spreads it over cores. Shading changes need no re-bake: they run
+  Sharding spreads it over cores (256 angles in ~15 minutes on 4). Shading changes need no re-bake: they run
   on the capture in under a minute.
 - **The flicker on real hardware.** The temporal phases rely on the LCD's
   slow response to blend. An emulator, a capture or a fast modern screen
@@ -408,6 +521,34 @@ TT_STATE_LAG=1 TT_INPUT="30-1660:R,1700-3330:L" python3 tools/turntable/verify_e
 # Tiles uploaded per frame while streaming:
 python3 tools/turntable/upload_rate.py build/tt/tt256.gg build/tt/tt256.noi \
   build/tt/pk256 /path/to/gearsystem_libretro.so
+```
+
+The variants (the verifier takes the second ring's frames from
+`TT_RING1_FRAMES`, and prints the ranges of mismatched frames, which for the
+two-height ROM are its fades):
+
+```sh
+D=tools/generated/turntable_hero_palette.json
+node tools/glb_rmb/gg_palette_design.mjs tools/generated/doomguy_mesh_palette.json \
+  tools/generated/turntable_hero_palette --hero-l-ceil 0.69125
+# shade, palettes and pack as above, with --design $D on tt_shade.py and
+# tt_palettes.py and $D as the packer's first argument.
+
+# 512 angles: link c256's angle k as c512's angle 2k, then bake the odd ones.
+for k in 1 3 5 7; do
+  ROOM_BUNDLE_TURNTABLE=512 ROOM_BUNDLE_TURNTABLE_CAM=93.556,0.718,11,88 \
+  ROOM_BUNDLE_TURNTABLE_SHARD=$k/8 ./build/tt/bake build/tt/c512 &
+done; wait
+
+# Two heights: bake c256h at eye 18 (CAM=93.556,0.718,18,88), shade both
+# rings, solve one palette over a directory linking both (ring 2 as angles
+# 256-511), then
+python3 tools/turntable/pack_turntable.py $D both_pal.json s256 pkL --min-frames 6 --entries 2
+python3 tools/turntable/pack_turntable.py $D both_pal.json s256h pkH --min-frames 6 --entries 2 --prefix tth
+tools/turntable/build_turntable_rom.sh pkL ttLH.gg pkH
+
+# Orbiting camera:
+python3 tools/turntable/orbit_bake.py build/tt/bake build/tt/o128 128 28 11
 ```
 
 `tt_shade.py` options set the look: `--dark`/`--peak` (shares on the bottom

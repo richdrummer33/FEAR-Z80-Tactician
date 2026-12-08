@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Append the turntable's tile store to a linked ROM.
+"""Append the turntable's tile stores to a linked ROM.
 
-The store starts at the first bank after the highest bank the linker used.
-Its bank number is written into the ROM's tt_store_base byte (in the fixed
-bank, so its ROM offset is its address), and the ROM is padded to a power
-of two banks. Usage: place_store.py ROM.gg ROM.noi tt_store.bin"""
+The first store starts at the first bank after the highest bank the linker
+used, and each further one right after the one before. A store's first bank
+number is written into its base byte (in the fixed bank, so its ROM offset
+is its address; _tt_store_base unless STORE is given as file:symbol), and
+the ROM is padded to a power of two banks.
+Usage: place_store.py ROM.gg ROM.noi STORE[:SYMBOL] ..."""
 import re
 import sys
 
@@ -12,9 +14,9 @@ BANK = 16384
 
 
 def main():
-    rom_p, noi_p, store_p = sys.argv[1:4]
+    rom_p, noi_p = sys.argv[1:3]
     rom = bytearray(open(rom_p, "rb").read())
-    store = open(store_p, "rb").read()
+    stores = [(a.rsplit(":", 1) + ["_tt_store_base"])[:2] for a in sys.argv[3:]]
     sym = {}
     for line in open(noi_p):
         m = re.match(r"DEF (\S+) 0x([0-9A-Fa-f]+)", line)
@@ -23,15 +25,19 @@ def main():
     last = max(int(k[len("l__CODE_"):]) for k, v in sym.items()
                if k.startswith("l__CODE_") and k[len("l__CODE_"):].isdigit() and v)
     base = last + 1
-    nbanks = len(store) // BANK
-    addr = sym["_tt_store_base"]
-    assert addr < BANK and rom[addr] == 0xFF, "tt_store_base not found as placeholder"
-    if base + nbanks > 256:
-        raise SystemExit("ROM would need %d banks (mapper limit 256)" % (base + nbanks))
-    rom[addr] = base
     del rom[base * BANK:]
     rom += b"\xff" * (base * BANK - len(rom))
-    rom += store
+    at = base
+    for path, name in stores:
+        store = open(path, "rb").read()
+        addr = sym[name]
+        assert addr < BANK and rom[addr] == 0xFF, name + " not found as placeholder"
+        rom[addr] = at
+        rom += store
+        at += len(store) // BANK
+    nbanks = at - base
+    if base + nbanks > 256:
+        raise SystemExit("ROM would need %d banks (mapper limit 256)" % (base + nbanks))
     total = 1
     while total < base + nbanks:
         total *= 2

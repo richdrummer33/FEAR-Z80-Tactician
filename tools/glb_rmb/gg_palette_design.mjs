@@ -95,7 +95,7 @@ const ROOM_L_BAND = [0.388, 0.790];
  * 0.355/0.320/0.290/0.250 and committed as doomguy-shading-range-sweep.png.
  */
 const HERO_L_FLOOR_DEFAULT = 0.290;
-const HERO_L_CEIL = 0.790;
+const HERO_L_CEIL_DEFAULT = 0.790;
 /*
  * A hero stop may not go below this no matter what a family offset asks for.
  * It is tied to CEILING_L on purpose: the ceiling is the darkest thing the
@@ -135,7 +135,7 @@ function aerialAdjust(ramp){
 const args=process.argv.slice(2);
 if(args.length<2) fail('usage: gg_palette_design.mjs IMPORT_PALETTE.json OUT_PREFIX '+
   '[--room-hue r,g,b] [--hero-chroma 0.68] [--room-chroma 1.0] '+
-  '[--hero-l-floor 0.290] [--hero-family-lightness 0,-0.14]');
+  '[--hero-l-floor 0.290] [--hero-l-ceil 0.790] [--hero-family-lightness 0,-0.14]');
 const report=JSON.parse(await fs.readFile(args[0],'utf8'));
 const outPrefix=args[1];
 const roomHue=String(argValue(args,'--room-hue',ROOM_HUE_SRGB.join(','))).split(',').map(Number);
@@ -161,6 +161,11 @@ const heroChroma=Number(argValue(args,'--hero-chroma','0.68'));
 const roomChroma=Number(argValue(args,'--room-chroma','1.0'));
 if(!(heroChroma>=0&&heroChroma<=2)||!(roomChroma>=0&&roomChroma<=2))
   fail('--hero-chroma/--room-chroma must be in 0..2');
+/* The top of the hero's band. Lowering it (the turntable uses 0.875 of the
+ * default) keeps the lit side's stops off the GG's 4-bit ceiling, where a
+ * channel clips at 15 and neighbouring stops stop differing in lightness. */
+const HERO_L_CEIL=Number(argValue(args,'--hero-l-ceil',String(HERO_L_CEIL_DEFAULT)));
+if(!(HERO_L_CEIL>0&&HERO_L_CEIL<=1)) fail('--hero-l-ceil must be in 0..1');
 const heroLFloor=Number(argValue(args,'--hero-l-floor',String(HERO_L_FLOOR_DEFAULT)));
 if(!(heroLFloor>=HERO_L_HARD_FLOOR&&heroLFloor<HERO_L_CEIL))
   fail(`--hero-l-floor must be in ${HERO_L_HARD_FLOOR}..${HERO_L_CEIL}`);

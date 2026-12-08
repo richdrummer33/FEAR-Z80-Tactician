@@ -2781,7 +2781,7 @@ static void bake_doomguy_turntable(const char *outdir){
     double cx=78.0-30.0,cy=24.0,cz=13.0;int cyaw=-1;
     unsigned a,shard_k=0u,shard_n=1u;
     uint16_t map[TSP_MAP_CELLS];
-    if(!angles||angles>256u)die("ROOM_BUNDLE_TURNTABLE must be 1..256");
+    if(!angles||angles>1000u)die("ROOM_BUNDLE_TURNTABLE must be 1..1000");
     if(ce&&sscanf(ce,"%lf,%lf,%lf,%d",&cx,&cy,&cz,&cyaw)<3)
         die("ROOM_BUNDLE_TURNTABLE_CAM wants x,y,z[,yaw]");
     if(cyaw<0)
