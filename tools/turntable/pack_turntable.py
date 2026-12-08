@@ -335,6 +335,7 @@ def assign_slots(tiles):
         slot_of.append((s0, e, t, free[c]))
     states = [dict() for _ in range(n)]
     uploads = [[] for _ in range(n)]
+    back = [[] for _ in range(n)]
     for s0, e, t, slot in slot_of:
         if s0 is None:
             for i in range(n):
@@ -348,9 +349,14 @@ def assign_slots(tiles):
             i = (i + 1) % n
         if (e - s0) % n + 1 < n:
             uploads[s0].append((slot, t))
-    for u in uploads:
+            # Turning backwards, the arc is needed again when the turn comes
+            # back to its last angle e from e+1. Its slot is free while e+1 is
+            # shown: everything on screen at e+1 was also live at e, so it
+            # overlapped this arc and got another slot.
+            back[e].append((slot, t))
+    for u in uploads + back:
         u.sort()
-    return states, uploads, len(slot_of)
+    return states, uploads, back, len(slot_of)
 
 
 def runs_of(ups):
@@ -395,7 +401,7 @@ def main():
         reverted += fit_phases(framesA, framesB, limit)
         tiles = [ordered_tiles(fa + fb) for fa, fb in zip(framesA, framesB)]
         try:
-            states, uploads, n_arcs = assign_slots(tiles)
+            states, uploads, back, n_arcs = assign_slots(tiles)
             break
         except SlotsExhausted:
             limit -= 2
@@ -434,6 +440,8 @@ def main():
     # the flips toggle this angle between its two phases.
     spans = [diff_spans(wordsB[i - 1], wordsA[i]) for i in range(n)]
     flips = [diff_spans(wordsA[i], wordsB[i]) for i in range(n)]
+    # Turning backwards: from angle i+1's phase B to angle i's phase A.
+    bspans = [diff_spans(wordsB[(i + 1) % n], wordsA[i]) for i in range(n)]
 
     up_n = [len(u) for u in uploads]
     need = [1 if u <= a.first_cap else
@@ -449,6 +457,10 @@ def main():
         "upload_per_angle": {"max": max(up_n), "min": min(up_n),
                              "mean": round(sum(up_n) / n, 1)},
         "upload_runs_max": max(len(runs_of(u)) for u in uploads),
+        "back_upload_per_angle": {"max": max(len(u) for u in back),
+                                  "mean": round(sum(len(u) for u in back) / n, 1)},
+        "back_upload_runs_max": max(len(runs_of(u)) for u in back),
+        "back_name_words_max": max(sum(w for _, _, w in sp) for sp in bspans),
         "name_words_per_angle": {"max": max(span_words),
                                  "mean": round(sum(span_words) / n, 1)},
         "name_spans_max": max(len(sp) for sp in spans),
@@ -467,13 +479,16 @@ def main():
         "palette_cells": pal.stats,
     }
     if (report["name_spans_max"] > 255 or report["flip_spans_max"] > 255
-            or max(len(runs_of(u)) for u in uploads) > 255):
+            or max(len(runs_of(u)) for u in uploads + back) > 255
+            or max(len(sp) for sp in bspans) > 255):
         raise SystemExit("span or run count exceeds the ROM's 8-bit counters")
     report["replay_mismatched_cells"] = replay(
         framesA, framesB, boot, wordsA, wordsB, spans, flips, uploads)
+    report["walk_mismatched_cells"] = walk(
+        framesA, framesB, boot, wordsA, wordsB, spans, bspans, flips, uploads, back)
     os.makedirs(a.out, exist_ok=True)
     emit(a.out, pal.cram(), boot, wordsA[0], spans, flips, wordsA, wordsB,
-         uploads, fpa, a.first_cap, a.upload_cap, report)
+         uploads, fpa, a.first_cap, a.upload_cap, report, back, bspans)
     json.dump(report, open(os.path.join(a.out, "turntable_pack.json"), "w"), indent=2)
     print(json.dumps(report, indent=2))
 
@@ -521,6 +536,61 @@ def replay(framesA, framesB, boot, wordsA, wordsB, spans, flips, uploads):
     return bad
 
 
+def walk(framesA, framesB, boot, wordsA, wordsB, spans, bspans, flips,
+         uploads, back, steps=3000, seed=7):
+    """Run the ROM's sequence for a player turning both ways: a seeded
+    random walk with direction changes, in which the preload for one
+    direction is often abandoned part way (a random prefix of its runs) when
+    the player reverses. Counts wrong cells after every swap and flip, and
+    any upload that lands on a slot either phase on screen is using."""
+    import random
+    rng = random.Random(seed)
+    n = len(framesA)
+    vram = [None] * SLOTS
+    for t, s in boot.items():
+        vram[s] = t
+    nt = list(wordsA[0])
+    bad = 0
+    cur = 0
+
+    def check(fr):
+        return sum(1 for c in range(COLS * ROWS)
+                   if (1 if nt[c] & 0x0800 else 0, vram[nt[c] & 0x1FF]) != fr[c])
+
+    def play(sp, words):
+        for cy, x0, w in sp:
+            for cx in range(x0, x0 + w):
+                nt[cy * COLS + cx] = words[cy * COLS + cx]
+
+    def upload(ups, frac=1.0):
+        nonlocal bad
+        on_screen = {w & 0x1FF for w in wordsA[cur] + wordsB[cur]}
+        for slot, t in ups[:int(len(ups) * frac)]:
+            if slot in on_screen:
+                bad += 1000000
+            vram[slot] = t
+    d = 1
+    for _ in range(steps):
+        if rng.random() < 0.15:
+            # Start a preload one way, then reverse before it finishes.
+            other = uploads[(cur + 1) % n] if d < 0 else back[(cur - 1) % n]
+            upload(other, rng.random())
+            d = -d
+        play(flips[cur], wordsB[cur])
+        bad += check(framesB[cur])
+        if d > 0:
+            nxt = (cur + 1) % n
+            upload(uploads[nxt])
+            play(spans[nxt], wordsA[nxt])
+        else:
+            nxt = (cur - 1) % n
+            upload(back[nxt])
+            play(bspans[nxt], wordsA[nxt])
+        cur = nxt
+        bad += check(framesA[cur])
+    return bad
+
+
 def carray(data, per=16):
     data = list(data)
     return ",\n".join("    " + ",".join("0x%02X" % b for b in data[i:i + per])
@@ -544,6 +614,29 @@ def name_stream(spans, words):
     return bytes(out)
 
 
+def split_runs(ups):
+    """Upload runs split into two parts of about equal size, at a run
+    boundary."""
+    runs = runs_of(ups)
+    total = sum(len(ts) for _, ts in runs)
+    acc, k = 0, 0
+    while k < len(runs) and acc + len(runs[k][1]) <= total // 2:
+        acc += len(runs[k][1])
+        k += 1
+    if k == 0 and runs:
+        k = 1
+    return runs[:k], runs[k:]
+
+
+def runs_stream(runs):
+    out = bytearray()
+    for slot, ts in runs:
+        addr = slot * 32
+        out += bytes([addr & 0xFF, (addr >> 8) | 0x40, len(ts)])
+        out += b"".join(ts)
+    return bytes(out)
+
+
 def upload_stream(ups):
     out = bytearray()
     for slot, ts in runs_of(ups):
@@ -554,7 +647,7 @@ def upload_stream(ups):
 
 
 def emit(out, cram, boot, boot_words, spans, flips, wordsA, wordsB, uploads,
-         fpa, first_cap, cap, report):
+         fpa, first_cap, cap, report, back, bspans):
     n = len(wordsA)
     boot_ups = sorted((s, t) for t, s in boot.items())
     hdr = ["/* GENERATED by tools/turntable/pack_turntable.py -- do not edit. */",
@@ -577,14 +670,26 @@ def emit(out, cram, boot, boot_words, spans, flips, wordsA, wordsB, uploads,
            " * hi|0x40, byte count, words). */",
            "extern const void * const tt_bank_ref[TT_ANGLES];",
            "#define TT_BANK(i) ((uint8_t)(uint16_t)tt_bank_ref[i])",
-           "extern const uint8_t * const tt_up[TT_ANGLES];",
-           "extern const uint8_t tt_up_runs[TT_ANGLES];",
+           "/* Upload streams are split in two parts at a run boundary, each in",
+           " * a file of its own, so banks pack full. Part k of angle i: bank,",
+           " * runs, count; forward (f) and backward (b). */",
+           "typedef struct { const void *bank; const uint8_t *runs; uint8_t n; } tt_part_t;",
+           "extern const tt_part_t tt_fpart[2][TT_ANGLES];",
+           "extern const tt_part_t tt_bpart[2][TT_ANGLES];",
+
            "extern const uint8_t * const tt_names[TT_ANGLES];",
            "/* Per angle: the cells that differ between its two temporal",
            " * phases, as spans in the same format, with phase A's and phase",
            " * B's words. The span count may be 0. */",
            "extern const uint8_t * const tt_flipa[TT_ANGLES];",
            "extern const uint8_t * const tt_flipb[TT_ANGLES];",
+           "/* Turning backwards, per angle i (in its own banks): the upload",
+           " * runs that bring i back from i+1, and the name spans from i+1's",
+           " * phase B to i's phase A. */",
+           "extern const void * const tt_bbank_ref[TT_ANGLES];",
+           "#define TT_BBANK(i) ((uint8_t)(uint16_t)tt_bbank_ref[i])",
+
+           "extern const uint8_t * const tt_bnames[TT_ANGLES];",
            "#endif", ""]
     open(os.path.join(out, "turntable_data.h"), "w").write("\n".join(hdr))
 
@@ -593,23 +698,35 @@ def emit(out, cram, boot, boot_words, spans, flips, wordsA, wordsB, uploads,
              "const uint16_t tt_cram[32] = {\n%s\n};" % warray(cram)]
     for i in range(n):
         fixed.append("BANKREF_EXTERN(tt_angle_%03d)" % i)
-        fixed.append("extern const uint8_t tt_up_%03d[];" % i)
         fixed.append("extern const uint8_t tt_names_%03d[];" % i)
         fixed.append("extern const uint8_t tt_flipa_%03d[];" % i)
         fixed.append("extern const uint8_t tt_flipb_%03d[];" % i)
+        fixed.append("BANKREF_EXTERN(tt_back_%03d)" % i)
+        for d in "fb":
+            for k in range(2):
+                fixed.append("BANKREF_EXTERN(tt_up%s%d_%03d)" % (d, k, i))
+                fixed.append("extern const uint8_t tt_up%s%d_%03d_runs[];" % (d, k, i))
+        fixed.append("extern const uint8_t tt_bnames_%03d[];" % i)
     # BANK() is not a constant expression, but the address of the bank symbol
     # is; its low byte is the bank number.
     fixed.append("const void * const tt_bank_ref[TT_ANGLES] = {\n%s\n};" % ",\n".join(
         "    &__bank_tt_angle_%03d" % i for i in range(n)))
-    fixed.append("const uint8_t * const tt_up[TT_ANGLES] = {\n%s\n};" % ",\n".join(
-        "    tt_up_%03d" % i for i in range(n)))
-    fixed.append("const uint8_t tt_up_runs[TT_ANGLES] = {%s};" % ",".join(
-        str(len(runs_of(u))) for u in uploads))
     fixed.append("const uint8_t * const tt_names[TT_ANGLES] = {\n%s\n};" % ",\n".join(
         "    tt_names_%03d" % i for i in range(n)))
     for ph in "ab":
         fixed.append("const uint8_t * const tt_flip%s[TT_ANGLES] = {\n%s\n};" % (
             ph, ",\n".join("    tt_flip%s_%03d" % (ph, i) for i in range(n))))
+    fixed.append("const void * const tt_bbank_ref[TT_ANGLES] = {\n%s\n};" % ",\n".join(
+        "    &__bank_tt_back_%03d" % i for i in range(n)))
+    parts = {"f": [split_runs(u) for u in uploads], "b": [split_runs(u) for u in back]}
+    for d in "fb":
+        fixed.append("const tt_part_t tt_%spart[2][TT_ANGLES] = {\n%s\n};" % (d, ",\n".join(
+            "  {\n%s\n  }" % ",\n".join(
+                "    {&__bank_tt_up%s%d_%03d, tt_up%s%d_%03d_runs, %d}" % (
+                    d, k, i, d, k, i, len(parts[d][i][k])) for i in range(n))
+            for k in range(2))))
+    fixed.append("const uint8_t * const tt_bnames[TT_ANGLES] = {\n%s\n};" % ",\n".join(
+        "    tt_bnames_%03d" % i for i in range(n)))
     open(os.path.join(out, "turntable_fixed.c"), "w").write("\n".join(fixed) + "\n")
 
     boot_src = ["/* GENERATED turntable boot image. */",
@@ -628,8 +745,6 @@ def emit(out, cram, boot, boot_words, spans, flips, wordsA, wordsB, uploads,
              "#pragma bank 255",
              '#include "turntable_data.h"',
              "BANKREF(tt_angle_%03d)" % i,
-             "const uint8_t tt_up_%03d[] = {\n%s\n};" % (
-                 i, carray(upload_stream(uploads[i])) or "    0"),
              "const uint8_t tt_names_%03d[] = {\n%s\n};" % (
                  i, carray(name_stream(spans[i], wordsA[i]))),
              "const uint8_t tt_flipa_%03d[] = {\n%s\n};" % (
@@ -637,9 +752,28 @@ def emit(out, cram, boot, boot_words, spans, flips, wordsA, wordsB, uploads,
              "const uint8_t tt_flipb_%03d[] = {\n%s\n};" % (
                  i, carray(name_stream(flips[i], wordsB[i])))]
         open(os.path.join(out, "tt_angle_%03d.c" % i), "w").write("\n".join(s) + "\n")
+        b = ["/* GENERATED turntable angle %d of %d, turning backwards. */" % (i, n),
+             "#pragma bank 255",
+             '#include "turntable_data.h"',
+             "BANKREF(tt_back_%03d)" % i,
+             "const uint8_t tt_bnames_%03d[] = {\n%s\n};" % (
+                 i, carray(name_stream(bspans[i], wordsA[i])))]
+        open(os.path.join(out, "tt_back_%03d.c" % i), "w").write("\n".join(b) + "\n")
+        for d in "fb":
+            for k in range(2):
+                ups = parts[d][i][k]
+                u = ["/* GENERATED turntable angle %d of %d: upload runs, part %d. */" % (i, n, k),
+                     "#pragma bank 255",
+                     '#include "turntable_data.h"',
+                     "BANKREF(tt_up%s%d_%03d)" % (d, k, i),
+                     "const uint8_t tt_up%s%d_%03d_runs[] = {\n%s\n};" % (
+                         d, k, i, carray(runs_stream(ups)) or "    0")]
+                open(os.path.join(out, "tt_up%s%d_%03d.c" % (d, k, i)), "w").write("\n".join(u) + "\n")
     report["rom_stream_bytes"] = sum(
         len(upload_stream(uploads[i])) + len(name_stream(spans[i], wordsA[i])) +
-        2 * len(name_stream(flips[i], wordsA[i])) for i in range(n))
+        2 * len(name_stream(flips[i], wordsA[i])) +
+        len(upload_stream(back[i])) + len(name_stream(bspans[i], wordsA[i]))
+        for i in range(n))
 
 
 if __name__ == "__main__":

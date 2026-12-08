@@ -82,9 +82,29 @@ static void video_cb(const void *data, unsigned w, unsigned h, size_t pitch){
 
 static void audio_cb(int16_t l, int16_t r){ (void)l; (void)r; }
 static size_t audio_batch_cb(const int16_t *d, size_t f){ (void)d; return f; }
+/* TT_INPUT="first-last:BUTTONS,..." holds buttons over frame ranges (1-based,
+ * inclusive). BUTTONS: any of L R U D A B S (start), e.g. "100-400:R,500-560:L". */
+static unsigned g_frame;
 static void input_poll_cb(void){}
-static int16_t input_state_cb(unsigned a, unsigned b, unsigned c, unsigned d){
-    (void)a; (void)b; (void)c; (void)d; return 0;
+static int16_t input_state_cb(unsigned port, unsigned dev, unsigned idx, unsigned id){
+    const char *in = getenv("TT_INPUT");
+    (void)idx;
+    if(port || dev != 1u || !in) return 0;      /* RETRO_DEVICE_JOYPAD */
+    while(*in){
+        unsigned a = 0u, b = 0u; char btn[16] = {0}; int n = 0;
+        if(sscanf(in, "%u-%u:%15[LRUDABS]%n", &a, &b, btn, &n) < 3) break;
+        if(g_frame >= a && g_frame <= b){
+            const char *c;
+            for(c = btn; *c; ++c){
+                unsigned want = *c=='B'?0u:*c=='S'?3u:*c=='U'?4u:*c=='D'?5u:
+                                *c=='L'?6u:*c=='R'?7u:*c=='A'?8u:99u;
+                if(want == id) return 1;
+            }
+        }
+        in += n;
+        if(*in == ',') ++in;
+    }
+    return 0;
 }
 
 #define SYM(var, name, type) \
@@ -163,6 +183,7 @@ static size_t (*p_get_mem_size)(unsigned);
         unsigned ro = 0u, rn = 0u;
         if(ram) sscanf(ram, "%x,%u", &ro, &rn);
         for(i = 0u; i < frames; ++i){
+            g_frame = i + 1u;
             p_run();
             if(i + 1u >= first && g_rgb){
                 char q[1024]; FILE *o;

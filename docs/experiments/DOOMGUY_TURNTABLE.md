@@ -8,11 +8,17 @@ room, seen from one fixed camera, on a Game Gear. The light stays put in the
 room, so the statue's own shading and the shadow it casts on the floor swing
 round as it turns, as on a real turntable.
 
-`roms/doomguy-turntable-256.gg` is the current build. It has been run in an
-emulator and checked **pixel for pixel**, phase by phase, against the packed
-frames over a full revolution: 1,581 consecutive frames, all 256 angles, no
-frame dropped, no pixel wrong. Over two revolutions every angle stayed on
-screen for exactly 6 frames, and none was late.
+`roms/doomguy-turntable-256-dpad.gg` is the current build: **the player turns
+the statue with the d-pad**, RIGHT one way and LEFT the other, easing in when
+a direction is pressed and out when it is released (see "Turning it with the
+d-pad"). It has been run in an emulator under scripted input and checked
+**pixel for pixel**, phase by phase, against the packed frames: a full
+revolution each way (3,431 frames, every angle reached forwards and
+backwards), and a session of holds, taps and reversals (1,981 frames). No
+frame was dropped and no pixel was wrong.
+
+`roms/doomguy-turntable-256.gg` is the same picture turning by itself at a
+constant 6 frames per angle (source at commit `ae6f2d7`).
 
 ![before and after](turntable/before-after.png)
 
@@ -24,14 +30,14 @@ as the eye sees them.*
 | camera | `93.556,0.718,11` looking along yaw 88: the angle of the earlier hand-picked view (see "Matching a view" below), eye at 11 |
 | statue scale | 2.6 (default 2.43), anchored at its lowest point on the floor |
 | angles per revolution | 256 (1.4 degrees apart) |
-| frames per angle | 6, fixed, so the speed is constant: 10 angle steps/s, one revolution every 25.6 s |
+| speed | player-controlled; top speed one angle per 6 frames (10 steps/s, a revolution in 25.6 s), reached through a 48-frame smoothstep ease |
 | shading | lit by the room's fixed light at every angle (see "The lighting was frozen"), 5 stops per material, no spatial dither on the statue |
 | temporal phases | every angle is two pictures, A and B, shown on alternate frames; on up to 24 silhouette cells per angle, pixels alternate between the two colours whose average is nearest the true edge coverage |
 | palette | two palettes solved for this bake (`tools/turntable/tt_palettes.py`): one carries all 15 statue shades, the other the room plus 7 statue shades. 91.8% of cells fit one palette whole; the rest, along the silhouette, redraw about 8 pixels each with the nearest shade of the same material |
 | VRAM | one shared pool of 475 tile slots, every one used at the busiest angle |
 | streamed per angle | 173 to 223 tiles, mean 198, in up to 35 runs |
 | name-table cells rewritten | up to 255 per angle swap (mean 204), plus up to 37 per frame for the phase flip |
-| ROM | 4 MB, ~1.8 MB of it the per-angle stream |
+| ROM | 4 MB (219 of 256 banks), ~3.6 MB of it the per-angle streams for both directions |
 
 Earlier builds, for comparison: `roms/doomguy-turntable-128.gg` (camera
 `46,24,13.5`, default scale, 3 frames per angle, made by commit `ba9237a`), and
@@ -178,15 +184,49 @@ keeps the floor as baked.
   VBlank. Before each tile the stream checks the V counter and stops at line
   0xBA, resuming next frame (mid-run if need be: the cursor keeps the VRAM
   address). The whole run loop is in assembly.
-- **Fixed cadence.** Every angle takes exactly 6 frames whatever its size.
+- **Fixed cadence.** Every angle takes at least 6 frames whatever its size
+  (the d-pad build's top speed; the auto-spin build uses exactly 6).
   (At 4, 31% of angles needed more time: this build uploads ~20% more per
   angle than the previous one.) An angle whose tiles are not in time waits
   and is counted in `g_tt_late`; over two revolutions in the emulator that
   count is 0.
 - **Interrupts off, V counter polled.** See below.
 
-START pauses and resumes (the phases keep alternating); holding LEFT or RIGHT
-while paused lets it turn.
+LEFT and RIGHT turn it; see "Turning it with the d-pad".
+
+## Turning it with the d-pad
+
+**Data.** Turning backwards needs its own stream per angle *i*: the tiles of
+*i* that *i+1* does not have (the arcs whose last angle is *i*), and the
+name-table spans from *i+1*'s phase B to *i*'s phase A. No new slot
+assignment is needed. Everything on screen at *i+1* was also live at *i*, so
+it overlapped those arcs and has other slots: the backward upload can never
+touch the picture. The packer emits both directions. Each upload stream is
+split into two parts at a run boundary, each in a file of its own, because
+whole ~7 KB streams packed only two to a 16 KB bank and the ROM ran out of
+banks. Besides the forward replay, the packer replays a seeded 3,000-step
+random walk in which preloads are often abandoned part way when the player
+reverses (`walk_mismatched_cells`, 0).
+
+**Motion.** A ramp position moves one step per frame toward +48 (RIGHT held),
+-48 (LEFT) or 0 (neither). The speed is a smoothstep of it, so pressing
+eases in over 0.8 s, releasing eases out, and reversing decelerates through
+standstill. The speed accumulates into a sub-angle position that is
+**rounded**, not truncated: a step is due half way to the next angle. So the
+first step comes about 0.35 s after a press, a quick tap nudges exactly one
+angle, and a release settles on the nearest angle.
+
+**Streaming.** The ROM always preloads the neighbour in the direction of
+travel (the way it is moving, else the way it is pushed, else the way it last
+went). On a reversal it restarts the preload the other way: the abandoned
+part only touched slots that are not on screen. A step is taken only from
+phase B, and only once the preload is complete. A step that is due but not
+ready holds the position at the threshold rather than banking the debt, so a
+late step is never followed by a lurch (`g_tt_late` counts those frames; one
+in the scripted session, just after a reversal).
+
+Measured under scripted input: holding LEFT from rest, steps come 21, 10, 8
+and then 6 frames apart; on release, 6, 8, 8, 20 frames apart, then it stops.
 
 ## Matching a view
 
@@ -273,9 +313,10 @@ python3 tools/turntable/pack_turntable.py \
 GBDK=/path/to/gbdk tools/turntable/build_turntable_rom.sh build/tt/pk256 build/tt/tt256.gg
 
 cc -std=c99 -O2 -o build/tt/tt_shot tools/turntable/tt_shot.c -ldl
-python3 tools/turntable/verify_emulator.py build/tt/tt_shot \
-  /path/to/gearsystem_libretro.so build/tt/tt256.gg build/tt/tt256.noi \
-  tools/generated/hero_colour_palette.json build/tt/pk256/shown 1 build/tt/verify256 20 1600
+# TT_INPUT holds buttons over frame ranges: here a full turn each way.
+TT_INPUT="30-1660:R,1700-3330:L" python3 tools/turntable/verify_emulator.py \
+  build/tt/tt_shot /path/to/gearsystem_libretro.so build/tt/tt256.gg build/tt/tt256.noi \
+  tools/generated/hero_colour_palette.json build/tt/pk256/shown 1 build/tt/verify256 20 3450
 ```
 
 `tt_shade.py` options set the look: `--dark`/`--peak` (shares on the bottom

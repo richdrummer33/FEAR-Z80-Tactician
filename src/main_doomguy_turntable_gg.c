@@ -31,8 +31,17 @@
  * Tiles stream at 28 T-states per byte (OUTI plus three NOPs), inside the
  * VDP's safe rate during active display. Name spans use OTIR, VBlank only.
  *
- * Controls: none needed. START pauses or resumes the turn (the phases keep
- * alternating); holding LEFT or RIGHT while paused lets it turn.
+ * Controls: hold RIGHT to turn the statue one way, LEFT the other. Speed
+ * eases in over TT_RAMP_FRAMES when a direction is pressed and eases out when
+ * it is released (a smoothstep on a ramp position that moves one step per
+ * frame toward +RAMP, -RAMP or 0), so reversing passes smoothly through
+ * standstill. Top speed is one angle per TT_FRAMES_PER_ANGLE frames.
+ *
+ * The packer emits the tiles and name-table swap for both directions. The
+ * ROM always preloads the neighbour in the direction of travel, and swaps
+ * only once that preload is complete, from phase B; a preload abandoned
+ * because the player reversed is simply restarted the other way (its slots
+ * were never on screen).
  */
 #include <stdint.h>
 #include <gbdk/platform.h>
@@ -41,6 +50,12 @@
 /* Last V-counter line on which a tile may start: a tile takes ~4.2 lines, so
  * the stream is always idle again before line 192 (0xC0) starts VBlank. */
 #define TT_UPLOAD_LIMIT 0xBAu
+
+/* Turning speed, in 1/4096 of an angle per frame. */
+#define TT_RAMP_FRAMES 48
+#define TT_VMAX ((4096u+TT_FRAMES_PER_ANGLE-1u)/TT_FRAMES_PER_ANGLE)
+#define TT_STEP 4096
+#define TT_HALF 2048   /* position is rounded: a step is due half way there */
 
 /* VDP_CMD (0xBF) and VDP_DATA (0xBE) come from <sms/hardware.h>. */
 #define VDP_CTRL VDP_CMD
@@ -52,7 +67,7 @@ volatile uint8_t g_tt_angle;     /* angle on screen, for an emulator to read */
 volatile uint16_t g_tt_frames;   /* frames since boot */
 volatile uint8_t g_tt_phase;     /* phase on screen: 0 = A, 1 = B */
 volatile uint8_t g_tt_vline;     /* V counter when this frame's work finished */
-volatile uint8_t g_tt_late;      /* angles that needed more than their frames */
+volatile uint8_t g_tt_late;      /* frames a due step waited on its tiles */
 volatile uint8_t g_tt_swapline;  /* V counter after the last name swap */
 
 /* Upload cursor: next byte of the run stream, runs not yet started, tiles
@@ -62,6 +77,7 @@ uint8_t g_up_runs;
 uint8_t g_up_left;
 uint16_t g_up_addr;
 uint8_t g_up_limit;
+uint8_t g_up_bank;
 __sfr __at 0x7E VDP_VCOUNT;
 
 static void vram_addr(uint16_t a){
@@ -300,14 +316,43 @@ static void wait_vblank(void){
     ++g_tt_frames;
 }
 
-static void start_upload(uint8_t angle){
-    g_up_ptr=tt_up[angle];
-    g_up_runs=tt_up_runs[angle];
+static const tt_part_t *g_up_more;   /* second part still to stream */
+
+static void load_part(const tt_part_t *p){
+    g_up_bank=(uint8_t)(uint16_t)p->bank;
+    g_up_ptr=p->runs;
+    g_up_runs=p->n;
     g_up_left=0u;
 }
 
+/* Preload the neighbour of `shown` in direction dir (+1 / -1). */
+static void start_upload(uint8_t shown,int8_t dir){
+    if(dir>0){
+        uint8_t t=(uint8_t)(shown+1u==TT_ANGLES?0u:shown+1u);
+        load_part(&tt_fpart[0][t]);
+        g_up_more=&tt_fpart[1][t];
+    }else{
+        uint8_t t=(uint8_t)(shown?shown-1u:TT_ANGLES-1u);
+        load_part(&tt_bpart[0][t]);
+        g_up_more=&tt_bpart[1][t];
+    }
+}
+
 static uint8_t upload_done(void){
-    return (uint8_t)(g_up_runs==0u&&g_up_left==0u);
+    return (uint8_t)(g_up_runs==0u&&g_up_left==0u&&!g_up_more);
+}
+
+/* Stream until the deadline line, moving on to the second part if the
+ * first runs out in time. */
+static void upload_step(void){
+    SWITCH_ROM(g_up_bank);
+    tt_upload();
+    if(g_up_runs==0u&&g_up_left==0u&&g_up_more){
+        load_part(g_up_more);
+        g_up_more=0;
+        SWITCH_ROM(g_up_bank);
+        tt_upload();
+    }
 }
 
 /* Play a span stream: count byte, then spans. Its bank must be mapped. */
@@ -319,8 +364,66 @@ static void play_stream(const uint8_t *p){
     }
 }
 
+/* Speed by ramp position k: smoothstep, VMAX * x^2 (3 - 2x) with
+ * x = k / TT_RAMP_FRAMES. The arguments are x^2 (3 - 2x) in 1/65536,
+ * generated for TT_RAMP_FRAMES = 48; regenerate them if that changes. */
+#define TT_EASE(f) ((uint16_t)(((uint32_t)TT_VMAX*(f##u))>>16))
+static const uint16_t g_vtab[TT_RAMP_FRAMES+1]={
+    TT_EASE(0),
+    TT_EASE(84),
+    TT_EASE(332),
+    TT_EASE(736),
+    TT_EASE(1289),
+    TT_EASE(1985),
+    TT_EASE(2816),
+    TT_EASE(3775),
+    TT_EASE(4855),
+    TT_EASE(6048),
+    TT_EASE(7348),
+    TT_EASE(8748),
+    TT_EASE(10240),
+    TT_EASE(11817),
+    TT_EASE(13473),
+    TT_EASE(15200),
+    TT_EASE(16991),
+    TT_EASE(18839),
+    TT_EASE(20736),
+    TT_EASE(22676),
+    TT_EASE(24652),
+    TT_EASE(26656),
+    TT_EASE(28681),
+    TT_EASE(30721),
+    TT_EASE(32768),
+    TT_EASE(34815),
+    TT_EASE(36855),
+    TT_EASE(38880),
+    TT_EASE(40884),
+    TT_EASE(42860),
+    TT_EASE(44800),
+    TT_EASE(46697),
+    TT_EASE(48545),
+    TT_EASE(50336),
+    TT_EASE(52063),
+    TT_EASE(53719),
+    TT_EASE(55296),
+    TT_EASE(56788),
+    TT_EASE(58188),
+    TT_EASE(59488),
+    TT_EASE(60681),
+    TT_EASE(61761),
+    TT_EASE(62720),
+    TT_EASE(63551),
+    TT_EASE(64247),
+    TT_EASE(64800),
+    TT_EASE(65204),
+    TT_EASE(65452),
+    TT_EASE(65535)
+};
+
 void main(void){
-    uint8_t row,shown=0u,next=1u,frame=0u,paused=0u,prev_keys=0u;
+    uint8_t row,shown=0u;
+    int8_t ramp=0,dir=1;
+    int16_t pos=0,vel;
 
     DISPLAY_OFF;
     __WRITE_VDP_REG(VDP_R2,R2_MAP_0x3800);
@@ -349,45 +452,55 @@ void main(void){
     }
     disable_interrupts();
     g_up_limit=TT_UPLOAD_LIMIT;
-    start_upload(next);
+    start_upload(shown,dir);
     DISPLAY_ON;
 
     wait_vblank();
     for(;;){
-        uint8_t keys,run;
+        uint8_t keys;
+        int8_t want=0,target;
         wait_vblank();
-        run=(uint8_t)(!paused||(joypad()&(J_LEFT|J_RIGHT)));
-        /* Name-table work first, while VBlank is still young: either the
-         * swap to the next angle (only from phase B, so it lands in A) or
-         * the flip between this angle's phases. */
-        SWITCH_ROM(TT_BANK(shown));
-        if(g_tt_phase&&run&&frame>=TT_FRAMES_PER_ANGLE&&upload_done()){
-            SWITCH_ROM(TT_BANK(next));
-            play_stream(tt_names[next]);
-            g_tt_swapline=VDP_VCOUNT;
-            shown=next;g_tt_angle=shown;
-            next=(uint8_t)(shown+1u==TT_ANGLES?0u:shown+1u);
-            start_upload(next);
-            frame=0u;
-            g_tt_phase=0u;
-        }else if(g_tt_phase){
-            if(frame>=TT_FRAMES_PER_ANGLE&&run)++g_tt_late;
-            play_stream(tt_flipa[shown]);
-            g_tt_phase=0u;
-        }else{
-            play_stream(tt_flipb[shown]);
-            g_tt_phase=1u;
-        }
         keys=joypad();
-        if((keys&J_START)&&!(prev_keys&J_START))paused^=1u;
-        prev_keys=keys;
-        if(run){
-            if(!upload_done()){
-                SWITCH_ROM(TT_BANK(next));
-                tt_upload();
-            }
-            if(frame<TT_FRAMES_PER_ANGLE)++frame;
+        target=(keys&J_RIGHT)?TT_RAMP_FRAMES:(keys&J_LEFT)?-TT_RAMP_FRAMES:0;
+        if(ramp<target)++ramp;else if(ramp>target)--ramp;
+        vel=ramp>=0?(int16_t)g_vtab[ramp]:-(int16_t)g_vtab[-ramp];
+        pos+=vel;
+        if(pos>=TT_HALF)want=1;else if(pos<=-TT_HALF)want=-1;
+        {   /* Preload toward travel: the way it is moving, else the way it
+             * is being pushed, else wherever it last went. */
+            int8_t d=ramp>0?1:ramp<0?-1:target>0?1:target<0?-1:dir;
+            if(d!=dir){dir=d;start_upload(shown,dir);}
         }
+        /* Name-table work first, while VBlank is still young: either a step
+         * (only from phase B, so it lands in A) or the phase flip. */
+        if(want&&want==dir&&g_tt_phase&&upload_done()){
+            if(dir>0){
+                shown=(uint8_t)(shown+1u==TT_ANGLES?0u:shown+1u);
+                SWITCH_ROM(TT_BANK(shown));
+                play_stream(tt_names[shown]);
+                pos-=TT_STEP;
+            }else{
+                shown=(uint8_t)(shown?shown-1u:TT_ANGLES-1u);
+                SWITCH_ROM(TT_BBANK(shown));
+                play_stream(tt_bnames[shown]);
+                pos+=TT_STEP;
+            }
+            g_tt_swapline=VDP_VCOUNT;
+            g_tt_angle=shown;
+            g_tt_phase=0u;
+            start_upload(shown,dir);
+        }else{
+            if(want){
+                /* Due but not ready: hold at the step rather than bank the
+                 * debt, so a late step is never followed by a lurch. */
+                pos=want>0?TT_HALF:-TT_HALF;
+                if(g_tt_phase&&want==dir)++g_tt_late;
+            }
+            SWITCH_ROM(TT_BANK(shown));
+            if(g_tt_phase){play_stream(tt_flipa[shown]);g_tt_phase=0u;}
+            else{play_stream(tt_flipb[shown]);g_tt_phase=1u;}
+        }
+        if(!upload_done())upload_step();
         g_tt_vline=VDP_VCOUNT;
     }
 }
