@@ -126,7 +126,8 @@ static void display(uint8_t on) {
 }
 
 /* Stream tiles of the active job until the deadline: while the display is
- * off (g_fast) from line 168 through VBlank to line 15, with OTIR; while it
+ * off (g_fast) from line 168 through VBlank to line 15, 32 unrolled OUTI
+ * (16 T a byte); while it
  * is on, from line 22 to 168 at 30 T per byte (OUTI, NOP, JP NZ), inside the
  * VDP's active-display access rate. The address is set per tile, so the
  * register writes between frames never misdirect a tile. */
@@ -146,7 +147,7 @@ up_loop:
     jr nc, up_go
     cp #0x0F
     ret nc
-    jr up_go
+    jp up_go
 up_slowchk:
     ld a, c
     cp #0x14
@@ -179,7 +180,38 @@ up_go:
     ld a, (_g_fast)
     or a
     jr z, up_slow
-    otir
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
     jr up_next
 up_slow:
     outi
@@ -188,7 +220,7 @@ up_slow:
 up_next:
     ld hl, #_g_tleft
     dec (hl)
-    jr up_loop
+    jp up_loop
     __endasm;
 }
 
@@ -227,22 +259,42 @@ static uint8_t jobs_live(void) {
     return n;
 }
 
-/* Advance the upload pipeline until the deadline. */
+static void finish_jobs(void);
+static void dissolve_step(void);
+
+/* Advance the upload pipeline until the deadline. A finished column is
+ * switched in at once (name_column is safe with the display on), which
+ * frees a group for the next one in the same frame. */
+static uint8_t past_deadline(uint8_t fast) {
+    uint8_t v = VDP_VCOUNT;
+    if (fast) return (uint8_t)(v >= 0x0Bu && v < BLANK_LINE);   /* leave room for C */
+    return (uint8_t)(v >= 0xA0u && v < 0xF0u);
+}
+
 static void pump(uint8_t fast) {
     g_fast = fast;
     for (;;) {
         job_t *j = &jobs[job_head];
-        if (j->state == J_QUEUED) { if (fast) g_dbg[5] = VDP_VCOUNT; job_load(j); if (fast) { g_dbg[7] = VDP_VCOUNT; } }
-        if (j->state != J_ACTIVE) return;
+        if (past_deadline(fast)) return;
+        if (j->state != J_ACTIVE && j->state != J_QUEUED) {
+            uint8_t k;
+            for (k = 0; k < JOBS; ++k)
+                if (jobs[k].state == J_QUEUED) break;
+            if (k == JOBS) return;
+            job_head = k;
+            j = &jobs[k];
+        }
+        if (j->state == J_QUEUED) job_load(j);
         upload_tiles();
-        if (fast) g_dbg[6] = VDP_VCOUNT;
         if (g_tleft) return;               /* deadline */
         j->state = J_DONE;
-        {
-            uint8_t nx = (uint8_t)((job_head + 1u) & (JOBS - 1u));
-            if (jobs[nx].state != J_QUEUED) return;
-            job_head = nx;
+        {   /* the bookkeeping is ~35 lines of C: only where it cannot push
+             * the display switch or the blank late */
+            uint8_t v = VDP_VCOUNT;
+            if (fast ? (v < BLANK_LINE || v > 0xEAu) : (v >= 0x90u)) return;
         }
+        finish_jobs();
+        if (g_mode == 2u) dissolve_step();
     }
 }
 
@@ -271,12 +323,14 @@ static uint8_t hscroll(void) {
     return (uint8_t)(48u - (uint8_t)(g_pan + ((uint16_t)g_bias << 3)));
 }
 
-/* Point the name-table column of a finished job at its group. Display off. */
 uint16_t g_nt_addr, g_nt_slot;
 const uint8_t *g_nt_ent;
 
 /* 19 name words down one map column: address, then low byte of the slot and
- * the cell's high byte (flips, palette) OR the slot's bit 8. Display off. */
+ * the cell's high byte (flips, palette) OR the slot's bit 8. At least 26 T
+ * between data writes, so it is safe while the display is on: a dissolve
+ * column switched mid-frame shows old above the beam and new below for that
+ * one frame, which buys a group back at once instead of at the next blank. */
 void name_column_asm(void) __naked {
     __asm
     push ix
@@ -291,6 +345,9 @@ nc_loop:
     or #0x40
     out (0xBF), a
     ld a, e
+    nop
+    nop
+    nop
     out (0xBE), a
     ld a, 3 (ix)
     or d

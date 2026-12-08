@@ -23,7 +23,8 @@
  *   -w W -h H -ss N        panorama size (640 x 152), N x N supersamples
  *   -sun az,el,strength    degrees; az clockwise-from-+X like the columns
  *   -suncol r,g,b  -ambcol r,g,b  -fogcol r,g,b   (0..1)
- *   -fog d0,dmax  -ao radius,strength,count
+ *   -fog d0,dmax  -ao radius,strength,count  -exposure k (lit surfaces only)
+ *   -gamma g               tone curve on the output: > 1 deepens the darks
  */
 #define _GNU_SOURCE
 #include <math.h>
@@ -182,7 +183,7 @@ static void link_right(void) {
 static float g_sun_dir[3], g_sun_k = 1.2f;
 static float g_suncol[3] = {1.0f, 0.86f, 0.66f}, g_ambcol[3] = {0.92f, 0.95f, 1.0f};
 static float g_fogcol[3] = {0.07f, 0.065f, 0.06f};
-static float g_fog_d0 = 160, g_fog_max = 1400;
+static float g_fog_d0 = 160, g_fog_max = 1400, g_exposure = 1.0f, g_gamma = 1.0f;
 static float g_ao_r = 40, g_ao_k = 0.55f; static int g_ao_n = 12;
 static v3 g_ao_dir[64];
 
@@ -232,7 +233,7 @@ static void shade(v3 o, v3 d, float *c) {
     float f = logf(1 + h.t / g_fog_d0) / logf(1 + g_fog_max / g_fog_d0);
     if (f > 1) f = 1;
     for (int k = 0; k < 3; ++k) {
-        float x = px[k] / 255.0f * L[k];
+        float x = px[k] / 255.0f * L[k] * g_exposure;
         if (x > 1) x = 1;
         c[k] = x + (g_fogcol[k] - x) * f;
     }
@@ -253,6 +254,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(o, "-suncol")) parse3(v, g_suncol);
         else if (!strcmp(o, "-ambcol")) parse3(v, g_ambcol);
         else if (!strcmp(o, "-fogcol")) parse3(v, g_fogcol);
+        else if (!strcmp(o, "-exposure")) g_exposure = (float)atof(v);
+        else if (!strcmp(o, "-gamma")) g_gamma = (float)atof(v);
         else if (!strcmp(o, "-fog")) { if (sscanf(v, "%f,%f", &g_fog_d0, &g_fog_max) != 2) die("-fog"); }
         else if (!strcmp(o, "-ao")) { if (sscanf(v, "%f,%f,%d", &g_ao_r, &g_ao_k, &g_ao_n) != 3) die("-ao"); }
         else die(o);
@@ -305,6 +308,7 @@ int main(int argc, char **argv) {
         fprintf(of, "P6\n%d %d\n255\n", W, H);
         for (int i = 0; i < W * H * 3; ++i) {
             float s = img[i] <= 0 ? 0 : img[i] >= 1 ? 1 : img[i];
+            s = powf(s, g_gamma);          /* > 1: deeper shadows, highs kept */
             fputc((int)(s * 255 + 0.5f), of);
         }
         fclose(of);

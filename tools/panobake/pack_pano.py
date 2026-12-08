@@ -51,9 +51,19 @@ GRID_LAB = to_lab(GRID.astype(np.float64))
 
 
 def snap(pal_lab):
-    """Nearest GG colour to each Oklab entry: (16,3) rgb15, (16,3) lab."""
+    """Nearest GG colour to each Oklab entry, each grid colour used at most
+    once (entries taken in order of how close their best match is, so a
+    duplicate goes to its next-nearest free colour rather than wasting a
+    slot): (k,3) rgb15, (k,3) lab."""
     d = ((pal_lab[:, None, :] - GRID_LAB[None]) ** 2).sum(-1)
-    k = d.argmin(1)
+    k = np.zeros(len(pal_lab), int)
+    taken = set()
+    for i in np.argsort(d.min(1)):
+        for g in np.argsort(d[i]):
+            if g not in taken:
+                taken.add(g)
+                k[i] = g
+                break
     return GRID[k].astype(np.float64), GRID_LAB[k]
 
 
@@ -122,7 +132,7 @@ def solve_palettes(cells, iters, rng):
     """32 colours by k-means over the scene, split 16/16 by a swap search
     that minimises the per-cell error (each cell drawn by its better half),
     then each half refitted by k-means over its own cells, on the GG grid."""
-    sample = cells[rng.choice(len(cells), min(len(cells), 12000), replace=False)].astype(np.float64)
+    sample = cells[rng.choice(len(cells), min(len(cells), 3000), replace=False)].astype(np.float64)
     px = cells[rng.choice(len(cells), min(len(cells), 6000), replace=False)].reshape(-1, 3).astype(np.float64)
     c32 = kmeans(px, 32, 15, rng, init=kmeanspp(px, 32, rng))
     c32 = snap(c32)[1]
@@ -154,6 +164,7 @@ def solve_palettes(cells, iters, rng):
         if not improved:
             break
     pals = [c32[~mask], c32[mask]]
+    keep = (assign(sample, pals)[1].mean(), [p.copy() for p in pals])
     for _ in range(3):
         lab, e = assign(sample, pals)
         for p in range(2):
@@ -161,8 +172,11 @@ def solve_palettes(cells, iters, rng):
             if len(ppx) > 60000:
                 ppx = ppx[rng.choice(len(ppx), 60000, replace=False)]
             pals[p] = snap(kmeans(ppx, 16, 6, rng, init=pals[p].copy()))[1]
-        print("  refit: mean cell error %.2f" % assign(sample, pals)[1].mean())
-    return pals
+        e = assign(sample, pals)[1].mean()
+        print("  refit: mean cell error %.2f" % e)
+        if e < keep[0]:
+            keep = (e, [p.copy() for p in pals])
+    return keep[1]
 
 
 def snap_rgb(pal_lab):
