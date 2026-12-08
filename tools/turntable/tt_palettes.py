@@ -27,13 +27,17 @@ from ttcolours import gg_colours, name, swap_cost  # noqa: E402
 
 def cell_sets(d):
     sets = collections.Counter()
-    files = [f for f in glob.glob(os.path.join(d, "tt-*.ids"))
-             if re.search(r"tt-\d{3}(\.[ab])?\.ids$", f)]
+    # Turntable frames (tt-NNN, 160 wide) or free-roam panoramas (pano-NNNNN,
+    # 512 wide): the width comes from the file size.
+    files = [f for f in glob.glob(os.path.join(d, "*.ids"))
+             if re.search(r"(tt-\d{3}|pano-\d+)(\.[ab])?\.ids$", f)]
     phased = any(f.endswith((".a.ids", ".b.ids")) for f in files)
     for f in sorted(files):
-        if phased and re.search(r"tt-\d{3}\.ids$", f):
+        if phased and re.search(r"(tt-\d{3}|pano-\d+)\.ids$", f):
             continue
-        a = np.fromfile(f, np.uint8).reshape(18, 8, 20, 8).transpose(0, 2, 1, 3).reshape(360, 64)
+        raw = np.fromfile(f, np.uint8)
+        cols = raw.size // (144 * 8)
+        a = raw.reshape(18, 8, cols, 8).transpose(0, 2, 1, 3).reshape(18 * cols, 64)
         for c in a:
             m = 0
             for v in set(c.tolist()):
