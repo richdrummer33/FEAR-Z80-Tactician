@@ -1,0 +1,466 @@
+/*
+ * Perspective free roam round the diorama statue, on a GG-X Game Gear cart.
+ *
+ * Every lattice node (tools/freeroam/persp_poses.py) has FR_HEADINGS baked
+ * planar views (90 degrees across, true perspective), drawn entirely from
+ * ONE fixed set of tiles (tools/freeroam/persp_tiles.py) that is loaded into
+ * VRAM at boot and never changes. A view is just its 18 x 20 name table, so
+ * changing view uploads no tiles: the ROM decodes the view's compact op
+ * stream (tools/freeroam/pack_persp.py) into RAM while the display is on and
+ * writes all of it in the next blank.
+ *
+ * Turning: the heading is continuous (512 steps a turn, one step is about
+ * one pixel at this focal length). The nearest baked heading is shown and
+ * the hardware scroll moves it by the remainder (up to 8 px), so turning is
+ * smooth between baked headings; the map column either side of the window
+ * repeats the view's edge column for the few pixels the scroll reveals.
+ *
+ * Moving: position is continuous and the view swaps to the nearest node
+ * whenever it changes, at most once a frame. UP/DOWN walk, LEFT/RIGHT turn,
+ * button 1/2 strafe, START held = sprint. Every speed eases in and out.
+ *
+ * GG-X: slot 2 takes a 16-bit bank (high byte staged by a write to 0x3FF8,
+ * committed by the write to 0xFFFF); the ROM checks a signature bank above
+ * 255 at boot and shows an error screen if the mapper is not GG-X.
+ *
+ * Frame: the display is off from line 0xA8 (below the LCD window) to line
+ * 0x14 (above it); that blank carries the name writes and the scroll.
+ */
+#include <stdint.h>
+#include <string.h>
+#include <gbdk/platform.h>
+#include "fr_data.h"
+
+#define VDP_CTRL VDP_CMD
+__sfr __at 0x7E VDP_VCOUNT;
+
+#define BLANK_LINE 0xA8u
+#define SHOW_LINE 0x14u
+#define NT_ROW0 3u
+#define NONE 0xFFFFu
+#define HEAD_MASK (FR_HEADINGS - 1u)
+
+/* --- GG-X slot 2 -------------------------------------------------------- */
+#define GGX_HI (*(volatile uint8_t *)0x3FF8u)
+static void map2(uint16_t bank){
+    GGX_HI=(uint8_t)(bank>>8);
+    MAP_FRAME2=(uint8_t)bank;
+}
+
+/* --- state an emulator reads (tools/freeroam/fr_persp_emu.py) ------------- */
+volatile uint16_t g_fr_node;     /* node on screen */
+volatile uint8_t g_fr_head;      /* baked heading on screen */
+volatile uint8_t g_fr_scroll;    /* scroll register on screen */
+volatile uint16_t g_fr_frames;   /* frames since boot */
+volatile uint16_t g_fr_swaps;    /* views shown */
+volatile uint8_t g_fr_vline;     /* V counter when the frame's work ended */
+volatile uint8_t g_fr_late;      /* frames whose work ran into the blank */
+volatile int32_t g_fr_px, g_fr_py;  /* position, 16.16 lattice units */
+volatile uint16_t g_fr_yaw;      /* heading, 1/128 of a 1/512 turn */
+volatile uint8_t g_fr_t[4];      /* V counter: work start, after move, after decode */
+
+/* --- view decode ---------------------------------------------------------- */
+/* Decoded view: 360 name words, row-major 18 x 20, at a fixed address. */
+#define LAY 0xD800u
+const uint16_t g_short[64]=FR_SHORT;
+const uint8_t g_backtab[4]={2u,40u,42u,38u};   /* copy distances, bytes */
+const uint8_t *g_dsrc;
+
+/* Op stream at g_dsrc (slot 2 mapped) -> 720 bytes at LAY. */
+void fr_decode(void) __naked {
+    __asm
+    ld hl,(_g_dsrc)
+    ld de,#0xD800
+00001$:
+    ld a,e
+    cp #0xD0
+    jr nz,00002$
+    ld a,d
+    cp #0xDA
+    ret z
+00002$:
+    ld a,(hl)
+    inc hl
+    bit 7,a
+    jr nz,00010$
+    ; copy: 0TTLLLLL
+    push hl
+    ld c,a
+    and #31
+    inc a
+    add a,a
+    ld b,a                  ; byte count
+    ld a,c
+    rlca
+    rlca
+    rlca
+    and #3
+    ld hl,#_g_backtab
+    add a,l
+    ld l,a
+    adc a,h
+    sub l
+    ld h,a
+    ld a,e
+    sub (hl)
+    ld l,a
+    ld a,d
+    sbc a,#0
+    ld h,a                  ; hl = de - distance
+    ld c,b
+    ld b,#0
+    ldir
+    pop hl
+    jr 00001$
+00010$:
+    bit 6,a
+    jr nz,00020$
+    ; long literal: 10HHHHHH LLLLLLLL
+    and #0x3F
+    ld c,a
+    ld a,(hl)
+    inc hl
+    ld (de),a
+    inc de
+    ld a,c
+    ld (de),a
+    inc de
+    jr 00001$
+00020$:
+    ; short literal: 11IIIIII
+    and #0x3F
+    push hl
+    add a,a
+    ld l,a
+    ld h,#0
+    ld bc,#_g_short
+    add hl,bc
+    ldi
+    ldi
+    pop hl
+    jr 00001$
+    __endasm;
+}
+
+/* The decoded view to the name table, display off: 18 rows of map columns
+ * 5..26, the edge columns repeated into 5 and 26 for the scroll. */
+void fr_write(void) __naked {
+    __asm
+    ld hl,#0xD800
+    ld de,#0x78CA            ; write | 0x3800 + 3 * 64 + 5 * 2
+    ld a,#18
+00001$:
+    push af
+    ld c,#0xBF
+    out (c),e
+    out (c),d
+    ld c,#0xBE
+    ld a,(hl)
+    out (c),a
+    inc hl
+    ld a,(hl)
+    out (c),a
+    dec hl
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    outi
+    dec hl
+    dec hl
+    ld a,(hl)
+    out (c),a
+    inc hl
+    ld a,(hl)
+    out (c),a
+    inc hl
+    ld a,e
+    add a,#64
+    ld e,a
+    jr nc,00002$
+    inc d
+00002$:
+    pop af
+    dec a
+    jr nz,00001$
+    ret
+    __endasm;
+}
+
+/* --- VDP helpers ---------------------------------------------------------- */
+static void vram_addr(uint16_t a){
+    VDP_CTRL=(uint8_t)a;
+    VDP_CTRL=(uint8_t)((a>>8)|0x40u);
+}
+static void display(uint8_t on){
+    if(on)shadow_VDP_R1|=R1_DISP_ON;else shadow_VDP_R1&=(uint8_t)~R1_DISP_ON;
+    VDP_CTRL=shadow_VDP_R1;
+    VDP_CTRL=VDP_R1;
+}
+static void set_scroll(uint8_t s){
+    VDP_CTRL=s;
+    VDP_CTRL=VDP_R8;
+}
+/* One reading of the V counter (two reads can straddle the wrap). */
+static uint8_t on_window(uint8_t v){
+    return (uint8_t)(v>=SHOW_LINE&&v<BLANK_LINE);
+}
+
+/* --- data ----------------------------------------------------------------- */
+static uint16_t node_at(uint8_t gx,uint8_t gy){
+    uint16_t i=(uint16_t)gy*FR_NX+gx;
+    map2(FR_TABLE_BANK+(i>>13));
+    return *(const uint16_t *)(0x8000u+((i&0x1FFFu)<<1));
+}
+
+/* Map the view's stream into slot 2 and point g_dsrc at it. */
+static void locate(uint16_t node,uint8_t head){
+    uint32_t v=(uint32_t)node*FR_HEADINGS+head;
+    const uint8_t *e;
+    map2((uint16_t)(FR_INDEX_BANK+(uint16_t)(v>>12)));
+    e=(const uint8_t *)(0x8000u+(((uint16_t)v&0x0FFFu)<<2));
+    g_dsrc=(const uint8_t *)((uint16_t)e[2]|((uint16_t)e[3]<<8));
+    map2((uint16_t)e[0]|((uint16_t)e[1]<<8));
+}
+
+/* --- movement --------------------------------------------------------------- */
+#include "fr_motion.h"
+
+static int32_t g_px,g_py;
+static uint16_t g_yaw;
+static int16_t g_vf,g_vs,g_vw;      /* forward, strafe, turn speeds */
+static uint8_t g_gx,g_gy;
+static uint16_t g_want;             /* node at the player's position */
+
+static int16_t ease(int16_t v,int8_t dir,int16_t vmax,int16_t acc){
+    int16_t t=dir>0?vmax:dir<0?-vmax:0;
+    if(v<t){v+=acc;if(v>t)v=t;}else if(v>t){v-=acc;if(v<t)v=t;}
+    return v;
+}
+static int16_t round_hi(int32_t v){
+    v+=0x8000;
+    return ((int16_t *)&v)[1];
+}
+static uint16_t walkable(int32_t x,int32_t y,uint8_t *gx,uint8_t *gy){
+    int16_t rx=round_hi(x),ry=round_hi(y);
+    if(rx<0||ry<0||rx>=(int16_t)FR_NX||ry>=(int16_t)FR_NY)return NONE;
+    *gx=(uint8_t)rx;*gy=(uint8_t)ry;
+    if(*gx==g_gx&&*gy==g_gy)return g_want;
+    return node_at(*gx,*gy);
+}
+
+static void move(uint8_t keys){
+    int16_t fmax=FR_FWD,smax=FR_STRAFE;
+    if(keys&J_START){
+        fmax=(int16_t)((FR_FWD*FR_SPRINT_X16)>>4);
+        smax=(int16_t)((FR_STRAFE*FR_SPRINT_X16)>>4);
+    }
+    if(!(keys&(J_UP|J_DOWN|J_LEFT|J_RIGHT|J_A|J_B))&&!g_vf&&!g_vs&&!g_vw)return;
+    {
+    int8_t c,s;
+    int32_t dx,dy,nx,ny;
+    uint8_t gx,gy;
+    uint16_t n,st;
+    g_vf=ease(g_vf,(keys&J_UP)?1:(keys&J_DOWN)?-1:0,fmax,FR_FWD_ACC);
+    g_vs=ease(g_vs,(keys&J_A)?1:(keys&J_B)?-1:0,smax,FR_STRAFE_ACC);
+    g_vw=ease(g_vw,(keys&J_RIGHT)?1:(keys&J_LEFT)?-1:0,FR_TURN,FR_TURN_ACC);
+    g_yaw+=(uint16_t)g_vw;
+    st=(uint16_t)(g_yaw>>7)&511u;
+    c=fr_sin[(st+128u)&511u];s=fr_sin[st];
+    /* forward (cos, sin); right = toward increasing yaw: (-sin, cos).
+     * Speeds are Q8 lattice units a frame, sin Q7: products are Q15. */
+    dx=(int32_t)(int16_t)(g_vf*c-g_vs*s)<<1;
+    dy=(int32_t)(int16_t)(g_vf*s+g_vs*c)<<1;
+    if(dx||dy){
+        nx=g_px+dx;ny=g_py+dy;
+        if((n=walkable(nx,ny,&gx,&gy))!=NONE){g_px=nx;g_py=ny;}
+        else if((n=walkable(nx,g_py,&gx,&gy))!=NONE){g_px=nx;}
+        else if((n=walkable(g_px,ny,&gx,&gy))!=NONE){g_py=ny;}
+        if(n!=NONE&&(gx!=g_gx||gy!=g_gy)){g_gx=gx;g_gy=gy;g_want=n;}
+    }
+    g_fr_px=g_px;g_fr_py=g_py;g_fr_yaw=g_yaw;
+    }
+}
+
+/* Baked heading nearest the player's, and the scroll that turns it the rest
+ * of the way: one 1/512 step is ~0.98 px; content moves left as yaw grows. */
+static uint8_t heading_now(void){
+    uint16_t st=(uint16_t)(g_yaw>>7)&511u;
+    return (uint8_t)(((st+(1u<<(FR_HEADING_SHIFT-1u)))>>FR_HEADING_SHIFT)&HEAD_MASK);
+}
+static uint8_t scroll_for(uint8_t head){
+    uint16_t st=(uint16_t)(g_yaw>>7)&511u;
+    int16_t d=(int16_t)((st-((uint16_t)head<<FR_HEADING_SHIFT))&511u);
+    if(d>=256)d-=512;
+    if(d>8)d=8;
+    if(d<-8)d=-8;
+    return (uint8_t)(-d);
+}
+
+/* --- boot check / error screen --------------------------------------------- */
+static const uint8_t g_sig[16]={'G','G','X','1','-','F','R','E','E','R','O','A','M','-','O','K'};
+static uint8_t ggx_ok(void){
+    map2(FR_SIG_BANK);
+    if(memcmp((const void *)0x8000u,g_sig,16u))return 0u;
+    if(*(const uint16_t *)0x8010u!=FR_SIG_BANK)return 0u;
+    map2(FR_SIG_BANK&0xFFu);
+    return (uint8_t)(memcmp((const void *)0x8000u,g_sig,16u)!=0);
+}
+static const uint8_t g_font[][5]={
+    {7,5,7,5,5},{6,5,6,5,6},{7,4,4,4,7},{6,5,5,5,6},{7,4,6,4,7},{7,4,6,4,4},
+    {7,4,5,5,7},{5,5,7,5,5},{7,2,2,2,7},{1,1,1,5,7},{5,5,6,5,5},{4,4,4,4,7},
+    {5,7,7,5,5},{6,5,5,5,5},{7,5,5,5,7},{7,5,7,4,4},{7,5,5,7,1},{7,5,6,5,5},
+    {7,4,7,1,7},{7,2,2,2,2},{5,5,5,5,7},{5,5,5,5,2},{5,5,7,7,5},{5,5,2,5,5},
+    {5,5,7,2,2},{7,1,2,4,7},{0,0,0,0,0},{0,0,7,0,0},{2,2,2,0,2},{7,1,3,0,2},
+    {2,6,2,2,7},{6,1,2,4,7},{6,1,2,1,6},{5,5,7,1,1},{7,4,6,1,6},{3,4,7,5,7},
+    {7,1,1,2,2},{7,5,7,5,7},{7,5,7,1,6},{7,5,5,5,7}};
+static uint8_t glyph(char ch){
+    if(ch>='A'&&ch<='Z')return (uint8_t)(ch-'A');
+    if(ch=='-')return 27u;if(ch=='!')return 28u;if(ch=='?')return 29u;
+    if(ch>='1'&&ch<='9')return (uint8_t)(30u+ch-'1');
+    if(ch=='0')return 39u;
+    return 26u;
+}
+static void error_screen(void){
+    static const char * const lines[]={
+        "GG-X CART","","THIS ROM","NEEDS THE GG-X","MAPPER  ENUM 3","",
+        "EMULATOR HAS NO","GG-X SUPPORT","","USE MESENCE GG-X"};
+    uint8_t i,k,y,t;
+    static const uint16_t pal[4]={0x0003u,0x0FFFu,0x0003u,0x0FFFu};
+    DISPLAY_OFF;
+    map2(0u);
+    set_bkg_palette(0u,1u,(const palette_color_t *)pal);
+    vram_addr(0u);
+    for(i=0u;i<40u;++i)for(y=0u;y<8u;++y){
+        uint8_t row=0u,bits=(y>=1u&&y<=5u)?g_font[i][y-1u]:0u;
+        for(k=0u;k<3u;++k)if(bits&(4u>>k))row|=(uint8_t)(0xC0u>>(1u+2u*k));
+        VDP_DATA=row;VDP_DATA=0u;VDP_DATA=0u;VDP_DATA=0u;
+    }
+    for(t=0u;t<28u;++t){
+        vram_addr((uint16_t)(0x3800u+(uint16_t)t*64u));
+        for(k=0u;k<32u;++k){VDP_DATA=26u;VDP_DATA=0u;}
+    }
+    for(i=0u;i<10u;++i){
+        const char *s=lines[i];
+        vram_addr((uint16_t)(0x3800u+(uint16_t)(NT_ROW0+3u+i)*64u+(6u+1u)*2u));
+        for(;*s;++s){VDP_DATA=glyph(*s);VDP_DATA=0u;}
+    }
+    set_scroll(0u);
+    DISPLAY_ON;
+    for(;;){}
+}
+
+/* --- main --------------------------------------------------------------------- */
+static const uint16_t g_cram[32]=FR_CRAM;
+
+void main(void){
+    uint16_t i,disp_node,pend_node;
+    uint8_t disp_head,pend_head,ready;
+    disable_interrupts();
+    /* No VDP interrupts: GBDK's register writes end with EI, and a VBlank
+     * handler in the middle of a name OTIR would move the VDP address. */
+    shadow_VDP_R0&=(uint8_t)~R0_IE1;
+    shadow_VDP_R1&=(uint8_t)~(R1_IE|R1_DISP_ON);
+    VDP_CTRL=shadow_VDP_R0;VDP_CTRL=VDP_R0;
+    VDP_CTRL=shadow_VDP_R1;VDP_CTRL=VDP_R1;
+    __WRITE_VDP_REG(VDP_R2,R2_MAP_0x3800);
+    __WRITE_VDP_REG(VDP_R5,R5_SAT_0x3F00);
+    __WRITE_VDP_REG(VDP_R6,R6_DATA_0x0000);
+    HIDE_SPRITES;
+    SET_BORDER_COLOR(0u);
+    disable_interrupts();
+    if(!ggx_ok())error_screen();
+    set_bkg_palette(0u,2u,(const palette_color_t *)g_cram);
+    vram_addr(0x3F00u);VDP_DATA=0xD0u;
+    /* the fixed tile set, once */
+    map2(FR_TILE_BANK);
+    vram_addr(0u);
+    for(i=0u;i<FR_TILES*32u;++i)VDP_DATA=((const uint8_t *)0x8000u)[i];
+    vram_addr(0x3800u);
+    for(i=0u;i<32u*28u;++i){VDP_DATA=0u;VDP_DATA=0u;}
+    /* start */
+    g_px=FR_START_X;g_py=FR_START_Y;g_yaw=FR_START_YAW;
+    g_gx=(uint8_t)((g_px+0x8000)>>16);g_gy=(uint8_t)((g_py+0x8000)>>16);
+    g_want=node_at(g_gx,g_gy);
+    g_fr_px=g_px;g_fr_py=g_py;g_fr_yaw=g_yaw;
+    disp_node=g_want;disp_head=heading_now();
+    locate(disp_node,disp_head);fr_decode();fr_write();
+    set_scroll(scroll_for(disp_head));
+    ready=0u;pend_node=disp_node;pend_head=disp_head;
+    while(on_window(VDP_VCOUNT)){}
+    while(!on_window(VDP_VCOUNT)){}
+    display(1u);
+    g_fr_node=disp_node;g_fr_head=disp_head;g_fr_scroll=scroll_for(disp_head);
+
+    for(;;){
+        uint8_t keys,s,want_head;
+        while(on_window(VDP_VCOUNT)){}
+        display(0u);
+        /* blank: the decoded view (if any) and the scroll */
+        /* Only with room for the whole write (~55 lines) before the LCD
+         * window: a frame whose work ran late keeps it for the next blank. */
+        s=VDP_VCOUNT;
+        if(ready&&s>=BLANK_LINE&&s<0xC8u){
+            fr_write();
+            disp_node=pend_node;disp_head=pend_head;ready=0u;
+            ++g_fr_swaps;
+        }
+        s=scroll_for(disp_head);
+        set_scroll(s);
+        ++g_fr_frames;
+        while(!on_window(VDP_VCOUNT)){}
+        display(1u);
+        g_fr_node=disp_node;g_fr_head=disp_head;g_fr_scroll=s;
+        /* display on: input, movement, and the next view's decode */
+        g_fr_t[0]=VDP_VCOUNT;
+        keys=joypad();
+        move(keys);
+        g_fr_t[1]=VDP_VCOUNT;
+        want_head=heading_now();
+        if(ready?(g_want!=pend_node||want_head!=pend_head)
+                :(g_want!=disp_node||want_head!=disp_head)){
+            pend_node=g_want;pend_head=want_head;
+            locate(pend_node,pend_head);
+            fr_decode();
+            ready=1u;
+        }
+        g_fr_t[2]=VDP_VCOUNT;
+        g_fr_vline=VDP_VCOUNT;
+        if(!on_window(g_fr_vline))++g_fr_late;
+    }
+}

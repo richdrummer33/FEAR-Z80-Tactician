@@ -253,7 +253,15 @@ def shade_one(a, pre=None):
         # is nearest the coverage-weighted mix of the two (spatial AA).
         # With --aa-cells, the cells where that is furthest from the mix
         # also get a phase B that rounds the other way (temporal AA).
-        part = (cov > 0) & (cov < 1) & okr
+        # The capture records the statue wherever it covers a pixel, even
+        # behind a wall: only blend next to statue pixels the bake actually
+        # showed, so an occluded statue cannot leak its outline.
+        near = statue.copy()
+        near[1:] |= statue[:-1]
+        near[:-1] |= statue[1:]
+        near[:, 1:] |= near[:, :-1].copy()
+        near[:, :-1] |= near[:, 1:].copy()
+        part = (cov > 0) & (cov < 1) & okr & near
         ys, xs = np.nonzero(part)
         errs = {}
         for y, x in zip(ys, xs):

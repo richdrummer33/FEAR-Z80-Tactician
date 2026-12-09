@@ -2923,11 +2923,11 @@ static void bake_doomguy_views(const char *outdir){
         rmb_capture_begin();
         render_pose(&w,&p,map);
         g_crop_x0=0;g_crop_w=160;g_crop_append=0;
-        snprintf(q,sizeof(q),"%s/view-%05u.cap",outdir,id);
+        snprintf(q,sizeof(q),"%s/view-%07u.cap",outdir,id);
         if(!rmb_capture_write(q))die("view capture dump failed");
-        snprintf(q,sizeof(q),"%s/view-%05u.fcov",outdir,id);
+        snprintf(q,sizeof(q),"%s/view-%07u.fcov",outdir,id);
         if(!tsp_host_composite_write_floor_cov(q))die("view floor dump failed");
-        snprintf(q,sizeof(q),"%s/view-%05u.ids",outdir,id);
+        snprintf(q,sizeof(q),"%s/view-%07u.ids",outdir,id);
         if(!tsp_host_composite_write_colour_ids(q,ROOM_BUNDLE_DOOMGUY_VISUAL_OWNER))
             die("view id dump failed");
         ++count;

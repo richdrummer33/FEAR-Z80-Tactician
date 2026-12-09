@@ -175,7 +175,7 @@ def main():
     P = np.zeros((n, 360), np.uint8)
     I = np.zeros((n, 360, 64), np.uint8)
     for v in range(n):
-        P[v], I[v] = view_tiles(os.path.join(o.views, "s", "view-%05d.a.ids" % v))
+        P[v], I[v] = view_tiles(os.path.join(o.views, "s", "view-%07d.a.ids" % v))
     key = np.concatenate([P[..., None], I], 2).reshape(n * 360, 65)
     uniq, inv, cnt = np.unique(key, axis=0, return_inverse=True, return_counts=True)
     inv = inv.reshape(n, 360)

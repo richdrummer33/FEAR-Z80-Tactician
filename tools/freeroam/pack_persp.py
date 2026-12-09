@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Pack the perspective free-roam into a GG-X data image.
+
+Input: the lattice (persp_poses.py: lattice.json, with "headings"), the fixed
+tile set and the snapped view layouts (persp_tiles.py: vocab.npy,
+layouts.npy), the designed palette and the palette lock.
+
+Output (OUT_DIR): fr_data.bin (banks from FR_DATA_BANK on), fr_data.h,
+fr_motion.h, fr_pack.json.
+
+Data, all read through slot 2 (0x8000) with 16-bit banks:
+
+  node table   nx * ny little-endian words (y-major): node number, 0xFFFF
+               where the camera may not stand. From FR_TABLE_BANK.
+  tiles        the fixed set, 32 bytes a tile in GG planar 4bpp, loaded to
+               VRAM tiles 0.. at boot. One bank, FR_TILE_BANK.
+  view index   4 bytes a view (view = node * HEADINGS + heading): bank low,
+               bank high, address low, address high. From FR_INDEX_BANK,
+               4096 views a bank.
+  view streams one per view, never across a bank boundary. 360 name words,
+               row-major 18 x 20, coded as ops:
+                 0TTLLLLL         copy L+1 words from back 1, 20, 21 or 19
+                                  words (T = 0..3) -- a run may overlap
+                 10HHHHHH LLLLLLLL  one literal word 0xHHLL
+                 11IIIIII         one word from the 64-word short table
+                                  (FR_SHORT, in the ROM's header)
+               From FR_VIEW_BANK.
+
+Usage: pack_persp.py DESIGN_JSON LOCK_JSON LATTICE_DIR TILES_DIR OUT_DIR
+           [--data-bank 16] [--start X Y DEG] [--walk 8] [--strafe 6]
+           [--turn 2] [--ramp 10] [--sprint 2]
+"""
+import argparse
+import json
+import math
+import os
+import sys
+from collections import Counter
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "turntable"))
+import pack_turntable as pt  # noqa: E402
+
+BANK = 16384
+BACK = (1, 20, 21, 19)
+
+
+def parse(e):
+    """Greedy ops for one view: [('c', type, len) | ('l', word)]."""
+    ops, i = [], 0
+    while i < 360:
+        best, bt = 0, 0
+        for t, b in enumerate(BACK):
+            if i - b < 0:
+                continue
+            n = 0
+            while i + n < 360 and n < 32 and e[i + n] == e[i + n - b]:
+                n += 1
+            if n > best:
+                best, bt = n, t
+        if best:
+            ops.append(("c", bt, best))
+            i += best
+        else:
+            ops.append(("l", int(e[i])))
+            i += 1
+    return ops
+
+
+def encode(ops, short):
+    out = bytearray()
+    for op in ops:
+        if op[0] == "c":
+            out.append((op[1] << 5) | (op[2] - 1))
+        elif op[1] in short:
+            out.append(0xC0 | short[op[1]])
+        else:
+            assert op[1] < 0x4000
+            out += bytes((0x80 | (op[1] >> 8), op[1] & 0xFF))
+    return bytes(out)
+
+
+def decode(data, table):
+    """Host model of the ROM's decoder."""
+    w, i = [], 0
+    while len(w) < 360:
+        b = data[i]
+        i += 1
+        if b < 0x80:
+            back, n = BACK[b >> 5], (b & 31) + 1
+            for _ in range(n):
+                w.append(w[-back])
+        elif b < 0xC0:
+            w.append(((b & 0x3F) << 8) | data[i])
+            i += 1
+        else:
+            w.append(table[b & 0x3F])
+    assert len(w) == 360
+    return w, i
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("design")
+    ap.add_argument("lock")
+    ap.add_argument("lattice")
+    ap.add_argument("tiles")
+    ap.add_argument("out")
+    ap.add_argument("--data-bank", type=int, default=16)
+    ap.add_argument("--start", type=float, nargs=3, default=(78.0, -14.0, 90.0),
+                    metavar=("X", "Y", "DEG"))
+    ap.add_argument("--walk", type=float, default=8.0, help="world units / s")
+    ap.add_argument("--strafe", type=float, default=6.0, help="world units / s")
+    ap.add_argument("--turn", type=float, default=2.0, help="1/512 turns / frame")
+    ap.add_argument("--ramp", type=int, default=10, help="frames to full speed")
+    ap.add_argument("--sprint", type=float, default=2.0, help="speed factor with Start held")
+    a = ap.parse_args()
+    lat = json.load(open(os.path.join(a.lattice, "lattice.json")))
+    H = lat["headings"]
+    nnodes = lat["nodes"]
+    vocab = np.load(os.path.join(a.tiles, "vocab.npy"))
+    lay = np.load(os.path.join(a.tiles, "layouts.npy"))
+    assert len(lay) == nnodes * H, (len(lay), nnodes * H)
+    pal = pt.Palettes(a.design, a.lock)
+
+    # Ops, then the 64 most common literals become the short table.
+    allops = [parse(e) for e in lay]
+    lit = Counter(op[1] for ops in allops for op in ops if op[0] == "l")
+    table = [w for w, _ in lit.most_common(64)]
+    table += [0] * (64 - len(table))
+    short = {w: k for k, w in enumerate(table)}
+    streams = [encode(ops, short) for ops in allops]
+    for v in range(0, len(lay), max(1, len(lay) // 3000)):     # host check
+        w, used = decode(streams[v], table)
+        assert w == lay[v].tolist() and used == len(streams[v]), v
+
+    # Banks
+    nx, ny = lat["nx"], lat["ny"]
+    grid = np.full(nx * ny, 0xFFFF, np.uint16)
+    for y, row in enumerate(lat["grid"]):
+        for x, v in enumerate(row):
+            if v >= 0:
+                grid[y * nx + x] = v
+    tbytes = grid.astype("<u2").tobytes()
+    tbanks = -(-len(tbytes) // BANK)
+    tiles = b"".join(pt.encode_tile(list(t[1:])) for t in vocab)
+    assert len(tiles) <= BANK
+    nviews = len(streams)
+    ibanks = -(-nviews * 4 // BANK)
+    table_bank = a.data_bank
+    tile_bank = table_bank + tbanks
+    index_bank = tile_bank + 1
+    view_bank = index_bank + ibanks
+    vbanks, cur, index = [], bytearray(), bytearray()
+    for s in streams:
+        if len(cur) + len(s) > BANK:
+            vbanks.append(bytes(cur) + b"\xff" * (BANK - len(cur)))
+            cur = bytearray()
+        b = view_bank + len(vbanks)
+        index += bytes((b & 255, b >> 8, (0x8000 + len(cur)) & 255, (0x8000 + len(cur)) >> 8))
+        cur += s
+    if cur:
+        vbanks.append(bytes(cur) + b"\xff" * (BANK - len(cur)))
+    sig_bank = max(view_bank + len(vbanks), 256)
+    end_bank = sig_bank + 1
+    assert end_bank <= 4096, "data exceeds 64 MiB: %d banks" % end_bank
+    os.makedirs(a.out, exist_ok=True)
+    with open(os.path.join(a.out, "fr_data.bin"), "wb") as f:
+        f.write(tbytes + b"\xff" * (tbanks * BANK - len(tbytes)))
+        f.write(tiles + b"\xff" * (BANK - len(tiles)))
+        f.write(bytes(index) + b"\xff" * (ibanks * BANK - len(index)))
+        for b in vbanks:
+            f.write(b)
+        f.write(b"\xff" * BANK * (sig_bank - view_bank - len(vbanks)))
+        sig = b"GGX1-FREEROAM-OK" + sig_bank.to_bytes(2, "little")
+        f.write(sig + b"\xff" * (BANK - len(sig)))
+
+    ox, oy = lat["origin"]
+    sp = lat["spacing"]
+    cram = pal.cram()
+    hdr = ["/* GENERATED by tools/freeroam/pack_persp.py -- do not edit. */",
+           "#ifndef FR_DATA_H", "#define FR_DATA_H",
+           "#define FR_NX %du" % nx, "#define FR_NY %du" % ny,
+           "#define FR_NODES %du" % nnodes,
+           "#define FR_HEADINGS %du" % H,
+           "#define FR_HEADING_SHIFT %du" % (9 - int(math.log2(H))),
+           "/* lattice: node (gx, gy) stands at world (%.3f + %.3f gx, %.3f + %.3f gy) */"
+           % (ox, sp, oy, sp),
+           "#define FR_DATA_BANK %du" % a.data_bank,
+           "#define FR_TABLE_BANK %du" % table_bank,
+           "#define FR_TILE_BANK %du" % tile_bank,
+           "#define FR_TILES %du" % len(vocab),
+           "#define FR_INDEX_BANK %du" % index_bank,
+           "#define FR_VIEW_BANK %du" % view_bank,
+           "#define FR_SIG_BANK %du" % sig_bank,
+           "#define FR_END_BANK %du" % end_bank,
+           "#define FR_CRAM {%s}" % ",".join("0x%04X" % w for w in cram),
+           "#define FR_SHORT {%s}" % ",".join("0x%04X" % w for w in table),
+           "#endif", ""]
+    open(os.path.join(a.out, "fr_data.h"), "w").write("\n".join(hdr))
+
+    sx, sy, deg = a.start
+    gx, gy = (sx - ox) / sp, (sy - oy) / sp
+    best = min(((x, y) for y, row in enumerate(lat["grid"]) for x, v in enumerate(row) if v >= 0),
+               key=lambda q: (q[0] - gx) ** 2 + (q[1] - gy) ** 2)
+    if (round(gx), round(gy)) != best:
+        gx, gy = best
+    fwd = round(a.walk / sp / 60 * 256)
+    stf = round(a.strafe / sp / 60 * 256)
+    trn = round(a.turn * 128)
+    assert fwd * a.sprint * 127 < 32768, "walk speed too fast for 16-bit motion"
+    mot = ["/* GENERATED by tools/freeroam/pack_persp.py -- do not edit. */",
+           "#ifndef FR_MOTION_H", "#define FR_MOTION_H",
+           "/* speeds: lattice units / frame in 1/256 (walk %.2f, strafe %.2f world"
+           " units / s at spacing %.3f, x%.2f with Start held); turn in 1/128 of a"
+           " 1/512 turn / frame */" % (a.walk, a.strafe, sp, a.sprint),
+           "#define FR_FWD %d" % fwd, "#define FR_FWD_ACC %d" % max(1, round(fwd / a.ramp)),
+           "#define FR_STRAFE %d" % stf, "#define FR_STRAFE_ACC %d" % max(1, round(stf / a.ramp)),
+           "#define FR_TURN %d" % trn, "#define FR_TURN_ACC %d" % max(1, round(trn / (a.ramp * 0.8))),
+           "#define FR_SPRINT_X16 %d" % round(a.sprint * 16),
+           "#define FR_START_X %dL" % round(gx * 65536), "#define FR_START_Y %dL" % round(gy * 65536),
+           "#define FR_START_YAW %du" % (round(deg / 360 * 512) % 512 * 128),
+           "/* sin, Q7, 512 steps a turn */",
+           "static const int8_t fr_sin[512]={%s};" % ",".join(
+               str(round(127 * math.sin(2 * math.pi * k / 512))) for k in range(512)),
+           "#endif", ""]
+    open(os.path.join(a.out, "fr_motion.h"), "w").write("\n".join(mot))
+    sizes = np.array([len(s) for s in streams])
+    rep = {"nodes": nnodes, "headings": H, "views": nviews, "tiles": int(len(vocab)),
+           "stream_bytes": {"mean": round(float(sizes.mean()), 1),
+                            "p95": int(np.percentile(sizes, 95)), "max": int(sizes.max())},
+           "banks": {"table": table_bank, "tiles": tile_bank, "index": index_bank,
+                     "views": view_bank, "view_banks": len(vbanks), "end": end_bank},
+           "image_used_mib": round(end_bank * BANK / 2 ** 20, 2)}
+    json.dump(rep, open(os.path.join(a.out, "fr_pack.json"), "w"), indent=2)
+    print(json.dumps(rep, indent=2))
+
+
+if __name__ == "__main__":
+    main()

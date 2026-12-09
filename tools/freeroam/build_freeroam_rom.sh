@@ -10,7 +10,7 @@ LCC=${GBDK:-$ROOT/.toolchain/gbdk}/bin/lcc
 GGX_BUILD=${GGX_BUILD:-$ROOT/tools/freeroam/ggx_build_rom.py}
 OBJ=$PACK/obj; rm -rf "$OBJ"; mkdir -p "$OBJ"
 "$LCC" -mz80:gg -Wl-j -Wm-yoA -Wm-yt0x00 -I"$PACK" -Isrc -Wf--opt-code-speed ${FR_CFLAGS:-} \
-  -c -o "$OBJ/main.o" "$ROOT/src/main_freeroam_gg.c"
+  -c -o "$OBJ/main.o" "$ROOT/src/${FR_MAIN:-main_freeroam_gg.c}"
 "$LCC" -mz80:gg -Wl-j -Wm-yoA -Wm-yt0x00 -o "$OBJ/base.gg" "$OBJ/main.o"
 BANK=$(sed -n 's/#define FR_DATA_BANK \([0-9]*\)u/\1/p' "$PACK/fr_data.h")
 python3 "$GGX_BUILD" "$OBJ/base.gg" "$OUT" --size-mib "$SIZE" --asset "$BANK" 0 "$PACK/fr_data.bin"
