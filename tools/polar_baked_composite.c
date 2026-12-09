@@ -332,7 +332,9 @@ static uint8_t ao_pixel(uint8_t color,uint8_t strength,uint8_t sx,uint8_t sy){
 
 #define TSP_CEILING_Z 32.0
 #define TSP_ROOM_B_FLOOR_Z 4.0
-#define TSP_FOCAL_PX 80.0
+extern double g_view_focal;
+extern int g_crop_x0,g_crop_w,g_crop_append;
+#define TSP_FOCAL_PX g_view_focal
 #define TSP_HORIZON_PX 72.0
 
 static int ray_segment_params(double ox,double oy,double dx,double dy,
@@ -986,11 +988,13 @@ static void smooth_background_lit(void){
 static uint8_t g_fcov_flag[144][160],g_fcov[144][160];
 
 int tsp_host_composite_write_floor_cov(const char *path){
-    FILE *f=fopen(path,"wb");
-    int ok;
+    FILE *f=fopen(path,g_crop_append?"ab":"wb");
+    int ok=1,y;
     if(!f)return 0;
-    ok=fwrite(g_fcov_flag,sizeof(g_fcov_flag),1u,f)==1u&&
-       fwrite(g_fcov,sizeof(g_fcov),1u,f)==1u;
+    for(y=0;y<144;++y)
+        ok&=fwrite(&g_fcov_flag[y][g_crop_x0],1u,(size_t)g_crop_w,f)==(size_t)g_crop_w;
+    for(y=0;y<144;++y)
+        ok&=fwrite(&g_fcov[y][g_crop_x0],1u,(size_t)g_crop_w,f)==(size_t)g_crop_w;
     fclose(f);
     return ok;
 }
@@ -2295,10 +2299,10 @@ int tsp_host_composite_write_owner_contrast_ppm(const char *path,uint8_t sid){
 int tsp_host_composite_write_colour_ids(const char *path,uint8_t hero_sid){
     /* Classification mirrors tsp_host_composite_palette_probe_frame exactly,
      * so a frame written here resolves against the same palette lock. */
-    FILE *f=fopen(path,"wb");
+    FILE *f=fopen(path,g_crop_append?"ab":"wb");
     uint16_t y,x;
     if(!f)return 0;
-    for(y=0u;y<144u;++y)for(x=0u;x<160u;++x){
+    for(y=0u;y<144u;++y)for(x=(uint16_t)g_crop_x0;x<(uint16_t)(g_crop_x0+g_crop_w);++x){
         uint16_t cell=(uint16_t)(y>>3)*TSP_COLS+(uint16_t)(x>>3);
         uint16_t i=(uint16_t)((y&7u)*8u+(x&7u));
         uint8_t raw=g_cells[cell][i],id;

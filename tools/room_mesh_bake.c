@@ -9,7 +9,15 @@
 #include "room_mesh_bake.h"
 
 #define RMB_PI 3.14159265358979323846
-#define RMB_FOCAL 80.0
+/* Focal length in pixels, shared by the walls (room_bundle_poc_gen.c), the
+ * compositor and this rasterizer. 80 everywhere unless a bake mode sets it
+ * (panoramas use 512 / 2 pi, one pixel per 1/512 turn). */
+double g_view_focal=80.0;
+#define RMB_FOCAL g_view_focal
+/* Writer crop: the frame writers write only columns g_crop_x0 ..
+ * g_crop_x0 + g_crop_w - 1 of each row, and append when g_crop_append is
+ * set (panorama slices). */
+int g_crop_x0=0,g_crop_w=160,g_crop_append=0;
 #define RMB_CX 80.0
 #define RMB_CY 72.0
 
@@ -533,13 +541,15 @@ void rmb_capture_begin(void){
 }
 
 int rmb_capture_write(const char *path){
-    FILE *f=fopen(path,"wb");
-    size_t n;
+    FILE *f=fopen(path,g_crop_append?"ab":"wb");
+    size_t n=0u;
+    int y;
     if(!f)return 0;
-    n=fwrite(g_cap,sizeof(g_cap),1u,f);
+    for(y=0;y<144;++y)
+        n+=fwrite(&g_cap[y][g_crop_x0],sizeof(RMBCapturePixel),(size_t)g_crop_w,f);
     fclose(f);
     g_cap_on=0u;
-    return n==1u;
+    return n==(size_t)(144*g_crop_w);
 }
 
 

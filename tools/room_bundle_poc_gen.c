@@ -1990,14 +1990,17 @@ static int point_in_hsurf(const HSurf *s,double x,double y){
     return inside;
 }
 
+extern double g_view_focal;
+extern int g_crop_x0,g_crop_w,g_crop_append;
+
 static void render_horizontal_column(const World *w,const Pose *p,int sx){
     double yaw=(double)p->yaw*(2.0*PI/256.0);
     double fx=cos(yaw),fy=sin(yaw),rx=-fy,ry=fx;
-    double lateral=((double)sx+0.5-80.0)/80.0;
+    double lateral=((double)sx+0.5-80.0)/g_view_focal;
     double dx=fx+rx*lateral,dy=fy+ry*lateral;
     int sy;
     for(sy=0;sy<144;++sy){
-        double vz=-(((double)sy+0.5)-72.0)/80.0;
+        double vz=-(((double)sy+0.5)-72.0)/g_view_focal;
         uint8_t hi;
         if(fabs(vz)<1e-12)continue;
         for(hi=0u;hi<w->hsurf_count;++hi){
@@ -2034,7 +2037,7 @@ static void render_pose(const World *w,const Pose *p,uint16_t out[TSP_MAP_CELLS]
     tsp_host_composite_begin_frame();
 
     for(sx=0;sx<160;++sx){
-        double rel=atan(((double)sx+0.5-80.0)/80.0);
+        double rel=atan(((double)sx+0.5-80.0)/g_view_focal);
         double ang=(double)p->yaw*(2.0*PI/256.0)+rel;
         double dx=cos(ang),dy=sin(ang);
         RenderHit hit[MAX_SEGMENTS];
@@ -2072,8 +2075,8 @@ static void render_pose(const World *w,const Pose *p,uint16_t out[TSP_MAP_CELLS]
             double top,bottom,inv;
             int it,ib;
             if(depth<0.01)depth=0.01;
-            top=72.0-(s->z1-p->z)*80.0/depth;
-            bottom=72.0-(s->z0-p->z)*80.0/depth;
+            top=72.0-(s->z1-p->z)*g_view_focal/depth;
+            bottom=72.0-(s->z0-p->z)*g_view_focal/depth;
             inv=2560.0/depth;if(inv>255.0)inv=255.0;
             it=iround(top);ib=iround(bottom);
             tsp_host_composite_surface_depth((uint8_t)(sx>>3),(uint8_t)sx,(uint8_t)sx,
@@ -2827,6 +2830,113 @@ static void bake_doomguy_turntable(const char *outdir){
     g_doomguy_yaw_deg=0.0;
 }
 
+/*
+ * Free-roam panoramas (ROOM_BUNDLE_PANORAMA=<positions file>): the statue
+ * stands still and, for each camera position on the floor, the bake writes a
+ * 360-degree cylindrical panorama 512 pixels round, so turning the camera on
+ * the Game Gear is a horizontal scroll of one pixel per 1/512 turn.
+ *
+ * Each panorama is stitched from 32 planar renders, yaw 8k (k = 0..31, 11.25
+ * degrees apart), keeping each render's central 16 columns (72..87), at a
+ * focal length of 512 / 2 pi (81.49 px, 1.9% over the usual 80) so that one
+ * column is one 1/512 turn. Within +-8 px of the centre a planar column is
+ * within 0.02 px of the cylinder. Files, per position NNNNN, each 32 slices
+ * of 144 rows x 16 columns in slice order (tools/freeroam/pano_stitch.py puts
+ * them in panorama order): pano-NNNNN.cap, .fcov, .ids.
+ *
+ *   positions file: one "id x y" per line; eye height
+ *   ROOM_BUNDLE_PANORAMA_Z (default 11).
+ */
+static void bake_doomguy_panoramas(const char *outdir){
+    const char *pf=getenv("ROOM_BUNDLE_PANORAMA");
+    const char *ze=getenv("ROOM_BUNDLE_PANORAMA_Z");
+    double z=ze?atof(ze):11.0;
+    FILE *in=fopen(pf,"r");
+    World w;
+    unsigned id,count=0u;
+    double x,y;
+    uint16_t map[TSP_MAP_CELLS];
+    if(!in)die("ROOM_BUNDLE_PANORAMA: cannot open positions file");
+    g_view_focal=512.0/(2.0*PI);
+    g_doomguy_yaw_deg=0.0;
+    rmb_invalidate_static_lighting();
+    make_world(11u,&w);
+    tsp_host_composite_codec_disable();
+    tsp_host_composite_set_scene(&w.scene);
+    while(fscanf(in,"%u %lf %lf",&id,&x,&y)==3){
+        unsigned k;
+        char q[512];
+        for(k=0u;k<32u;++k){
+            Pose p;
+            p.x=x;p.y=y;p.z=z;p.yaw=(uint8_t)(k*8u);
+            tsp_host_composite_reset_cache();
+            rmb_capture_begin();
+            render_pose(&w,&p,map);
+            g_crop_x0=72;g_crop_w=16;g_crop_append=k>0u;
+            snprintf(q,sizeof(q),"%s/pano-%05u.cap",outdir,id);
+            if(!rmb_capture_write(q))die("panorama capture dump failed");
+            snprintf(q,sizeof(q),"%s/pano-%05u.fcov",outdir,id);
+            if(!tsp_host_composite_write_floor_cov(q))die("panorama floor dump failed");
+            snprintf(q,sizeof(q),"%s/pano-%05u.ids",outdir,id);
+            if(!tsp_host_composite_write_colour_ids(q,ROOM_BUNDLE_DOOMGUY_VISUAL_OWNER))
+                die("panorama id dump failed");
+            g_crop_x0=0;g_crop_w=160;g_crop_append=0;
+        }
+        printf("PANORAMA id=%u pos=%.3f,%.3f,%.2f\n",id,x,y,z);
+        fflush(stdout);
+        ++count;
+    }
+    fclose(in);
+    printf("PANORAMA_DONE count=%u\n",count);
+    g_view_focal=80.0;
+}
+
+/*
+ * Free-roam perspective views (ROOM_BUNDLE_VIEWS=<poses file>): one ordinary
+ * planar 160 x 144 render per pose, focal ROOM_BUNDLE_VIEWS_FOCAL (default
+ * 80, i.e. 90 degrees across). Poses file: "id x y yaw" per line, yaw in
+ * 0..255 units; eye height ROOM_BUNDLE_PANORAMA_Z (default 11). Writes
+ * view-NNNNN.cap / .fcov / .ids, the turntable layouts at width 160.
+ */
+static void bake_doomguy_views(const char *outdir){
+    const char *pf=getenv("ROOM_BUNDLE_VIEWS");
+    const char *ze=getenv("ROOM_BUNDLE_PANORAMA_Z");
+    const char *fe=getenv("ROOM_BUNDLE_VIEWS_FOCAL");
+    double z=ze?atof(ze):11.0;
+    FILE *in=fopen(pf,"r");
+    World w;
+    unsigned id,yaw,count=0u;
+    double x,y;
+    uint16_t map[TSP_MAP_CELLS];
+    if(!in)die("ROOM_BUNDLE_VIEWS: cannot open poses file");
+    g_view_focal=fe?atof(fe):80.0;
+    g_doomguy_yaw_deg=0.0;
+    rmb_invalidate_static_lighting();
+    make_world(11u,&w);
+    tsp_host_composite_codec_disable();
+    tsp_host_composite_set_scene(&w.scene);
+    while(fscanf(in,"%u %lf %lf %u",&id,&x,&y,&yaw)==4){
+        Pose p;
+        char q[512];
+        p.x=x;p.y=y;p.z=z;p.yaw=(uint8_t)yaw;
+        tsp_host_composite_reset_cache();
+        rmb_capture_begin();
+        render_pose(&w,&p,map);
+        g_crop_x0=0;g_crop_w=160;g_crop_append=0;
+        snprintf(q,sizeof(q),"%s/view-%05u.cap",outdir,id);
+        if(!rmb_capture_write(q))die("view capture dump failed");
+        snprintf(q,sizeof(q),"%s/view-%05u.fcov",outdir,id);
+        if(!tsp_host_composite_write_floor_cov(q))die("view floor dump failed");
+        snprintf(q,sizeof(q),"%s/view-%05u.ids",outdir,id);
+        if(!tsp_host_composite_write_colour_ids(q,ROOM_BUNDLE_DOOMGUY_VISUAL_OWNER))
+            die("view id dump failed");
+        ++count;
+    }
+    fclose(in);
+    printf("VIEWS_DONE count=%u\n",count);
+    g_view_focal=80.0;
+}
+
 static void probe_doomguy_orbit(double radius,uint8_t angles,uint8_t families,
                                 const char *dump,double eye_z){
     World w;
@@ -3544,6 +3654,14 @@ int main(int argc,char **argv){
             return 0;
         }
         probe_doomguy_palette();
+        return 0;
+    }
+    if(getenv("ROOM_BUNDLE_VIEWS")){
+        bake_doomguy_views(outdir);
+        return 0;
+    }
+    if(getenv("ROOM_BUNDLE_PANORAMA")){
+        bake_doomguy_panoramas(outdir);
         return 0;
     }
     if(getenv("ROOM_BUNDLE_TURNTABLE")){
