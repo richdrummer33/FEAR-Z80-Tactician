@@ -36,7 +36,8 @@ The kit has `bake.bat` and `bake.ps1` at the top (they're also in
    pending, the running stage's sub-step ("step 2/5 · k-means over 200000
    tiles"), its counts and bar with time left, and a total bar with elapsed
    and time left. Full tool output goes to `bake_ui.log`.
-5. Copies the ROM and previews to `out\` next to `bake.bat` and opens it.
+5. Copies the ROM and previews to `out\` next to `bake.bat`, opens it and plays
+   a soft Windows 11 chime (`Windows Notify Calendar`).
 
 Ctrl-C stops it. Run it again and the bake resumes from its last checkpoint.
 
@@ -56,6 +57,8 @@ Options (`bake.bat -Help` lists them all):
 | `-Distro NAME` | default | which WSL distro |
 | `-Ascii` | off | plain symbols for old consoles |
 | `-NoOpen` | off | don't open the output folder |
+| `-Sound NAME` | soft Win 11 chime | the done sound: a `.wav` path or a file in `C:\Windows\Media` |
+| `-NoSound` | off | no sound when done |
 
 e.g. `bake.bat -Fresh -MaxB 48`
 

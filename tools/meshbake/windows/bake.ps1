@@ -17,6 +17,8 @@
 .EXAMPLE
   .\bake.ps1 -Tracer cpu          # render on the CPU (C tracer)
 .EXAMPLE
+  .\bake.ps1 -Sound 'Windows Notify Messaging.wav'   # pick the done chime
+.EXAMPLE
   .\bake.ps1 -Setup               # redo the Linux setup (e.g. after a driver update)
 #>
 [CmdletBinding()]
@@ -48,7 +50,12 @@ param(
   # Plain ASCII symbols (for old consoles).
   [switch]$Ascii,
   # Don't open the output folder when done.
-  [switch]$NoOpen
+  [switch]$NoOpen,
+  # Sound when the bake finishes: a .wav path or a file name in C:\Windows\Media.
+  # Default: a soft Windows 11 notification chime.
+  [string]$Sound = '',
+  # No sound when done.
+  [switch]$NoSound
 )
 
 $ErrorActionPreference = 'Stop'
@@ -73,6 +80,21 @@ function WslOut([string]$bash) {
   # run it and return its output as text (stderr dropped on the Linux side)
   $o = & wsl.exe @distroArgs --exec bash -lc "$bash 2>/dev/null"
   return (($o -join "`n") -replace "`0", '').Trim()
+}
+function Play-DoneSound {
+  if ($NoSound) { return }
+  # soft Windows 11 chimes, gentlest first; the first one on this PC plays
+  $media = Join-Path $env:WINDIR 'Media'
+  $names = @('Windows Notify Calendar.wav', 'Windows Notify Messaging.wav',
+             'Windows Notify Email.wav', 'chimes.wav')
+  if ($Sound) { $names = @($Sound) + $names }
+  foreach ($n in $names) {
+    $f = if (Test-Path $n) { $n } else { Join-Path $media $n }
+    if (Test-Path $f) {
+      try { (New-Object System.Media.SoundPlayer $f).PlaySync() } catch { }
+      return
+    }
+  }
 }
 function Q([string]$s) { "'" + ($s -replace "'", "'\''") + "'" }   # bash single-quote
 
@@ -148,6 +170,7 @@ if ($code -eq 0) {
   Write-Host ''
   Write-Host "   ROM:      $rom" -ForegroundColor Green
   Write-Host "   Previews: $(Join-Path $OutDir 'preview')" -ForegroundColor Green
+  Play-DoneSound
   if (-not $NoOpen) { Start-Process explorer.exe $OutDir }
   exit 0
 } elseif ($code -eq 130) {
