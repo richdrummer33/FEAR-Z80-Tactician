@@ -69,7 +69,27 @@ Error is mean squared GG-level error per pixel (luma + half-weight chroma).
 Muting the look (saturation, matte, brighter mid-tones) mattered more:
 0.27 -> 0.16 with dither.
 
-FULL_BAKE_RESULTS
+Full bake, E1M1 pool room (4 cores, this environment):
+
+| | |
+|---|---|
+| lattice | 1,523 nodes, 16 units, 64 headings = 97,472 views |
+| sample + palette + train | ~1 + ~2 + ~3 min |
+| streamed bake | 34.3 min (47 views/s; the Python pair-snap is the bottleneck, the tracer alone does ~88/s) |
+| error per pixel vs truth | single snap 0.188, A/B dither 0.125 |
+| pack | 628 bytes a view (A stream 441, 237 of 360 cells literal; B 62 patches); 60.2 MiB, 64 MiB GG-X cart |
+
+The textured views pack ~3.5x larger than the statue's (180 bytes): few
+cells repeat. B was first capped at 128 patches (79 MiB, over 64 MiB) and
+trimmed to 64 without re-tracing (`meshbake.py trim-b`: keep the cells
+with the largest |A - B|^2, about the error dropping B costs).
+
+Quality: walls, pillars, windows and the pool read; the hex floor's pattern
+does not survive 384 fixed tiles and breaks into dark blotches.
+
+Previews: `docs/meshbake/` (start node headings: truth | A | B | A+B;
+`walk_start_to_pool_sim.mp4`: the walk west from the start down both steps
+as the cart's schedule shows it, LCD two-frame average).
 
 ## Steps without extra bakes (FR_STEPS)
 

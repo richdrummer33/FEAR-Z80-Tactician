@@ -529,6 +529,47 @@ def preview(o):
     print(os.path.join(pdir, o.name))
 
 
+def trim_b(o):
+    """Cap the B patches a view at --max-b without re-tracing: keep the
+    cells where A and B differ most. A and B were chosen so (A + B) / 2 is
+    nearest the truth, so dropping B costs a cell about |A - B|^2 / 4."""
+    set_palettes(o.out)
+    vocab = np.load(os.path.join(o.out, "vocab.npy"))
+    K = len(vocab)
+    VF = vp.features(vocab[:, 0], vocab[:, 1:])
+    cand = np.concatenate([vp.flip(VF, f) for f in range(4)])
+
+    def feat(w):
+        w = w.astype(np.int64)
+        return cand[(w & 511) + K * (((w >> 9) & 1) | (((w >> 10) & 1) << 1))]
+    pa, pb = os.path.join(o.out, "layouts.npy"), os.path.join(o.out, "layouts_b.npy")
+    full = os.path.join(o.out, "layouts_b_full.npy")
+    if not os.path.exists(full):
+        os.replace(pb, full)
+    LA = np.load(pa, mmap_mode="r")
+    LBF = np.load(full, mmap_mode="r")
+    LB = np.lib.format.open_memmap(pb, mode="w+", dtype=np.uint16, shape=LA.shape)
+    kept = 0
+    for a in range(0, len(LA), 4096):
+        la, lb = np.asarray(LA[a:a + 4096]), np.asarray(LBF[a:a + 4096]).copy()
+        diff = la != lb
+        d = np.zeros(la.shape, np.float32)
+        r, c = np.nonzero(diff)
+        d[r, c] = ((feat(la[r, c]) - feat(lb[r, c])) ** 2).sum(1)
+        thr = -np.sort(-d, 1)[:, o.max_b - 1:o.max_b]          # n-th largest per view
+        drop = diff & ((d < thr) | ((d == thr) & (np.cumsum(d == thr, 1) > 1)))
+        n = diff.sum(1) - drop.sum(1)
+        over = np.nonzero(n > o.max_b)[0]
+        for k in over:                                          # ties: exact cut
+            idx = np.nonzero(diff[k] & ~drop[k])[0]
+            drop[k, idx[np.argsort(d[k, idx])[:len(idx) - o.max_b]]] = True
+        lb[drop] = la[drop]
+        LB[a:a + 4096] = lb
+        kept += int((lb != la).sum())
+    LB.flush()
+    print(json.dumps({"max_b": o.max_b, "b_cells_mean": kept / len(LA)}))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -548,11 +589,12 @@ def main():
     s.add_argument("--batch", type=int, default=64)
     s.add_argument("--limit", type=int, default=0, help="nodes this run (0 = all left)")
     s.add_argument("--keep-truth", type=int, nargs="*", help="view ids whose truth PNG to keep")
+    s = sub.add_parser("trim-b"); s.add_argument("out"); s.add_argument("--max-b", type=int, default=64)
     s = sub.add_parser("preview"); s.add_argument("out"); s.add_argument("views", type=int, nargs="+")
     s.add_argument("--name", default="sheet.png")
     o = ap.parse_args()
     {"lattice": lattice, "sample": sample, "palette": palette, "train": train,
-     "bake": bake, "preview": preview}[o.cmd](o)
+     "bake": bake, "preview": preview, "trim-b": trim_b}[o.cmd](o)
 
 
 if __name__ == "__main__":
