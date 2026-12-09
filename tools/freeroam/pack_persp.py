@@ -90,6 +90,26 @@ def encode(ops, short):
     return bytes(out)
 
 
+def shorten(data, short):
+    """A stream encoded with no short table -> the same with `short`: each
+    long literal whose word is in the table becomes its one-byte code."""
+    out, i, n = bytearray(), 0, len(data)
+    while i < n:
+        b = data[i]
+        if b < 0x80:
+            out.append(b)
+            i += 1
+        else:
+            w = ((b & 0x3F) << 8) | data[i + 1]
+            k = short.get(w)
+            if k is None:
+                out += data[i:i + 2]
+            else:
+                out.append(0xC0 | k)
+            i += 2
+    return bytes(out)
+
+
 def decode(data, table):
     """Host model of the ROM's decoder."""
     w, i = [], 0
@@ -187,20 +207,23 @@ def main():
     except ImportError:
         step = report = lambda *a, **k: None
     # Ops, then the 64 most common literals become the short table.
+    # Kept as bytes (long literals only) rather than op lists: a route's
+    # 700,000 views as Python tuples would take over 10 GB.
     step("parsing %d views into copy/literal ops" % len(lay))
-    allops = []
+    lit = Counter()
+    streams = []
     for i_, e in enumerate(lay):
-        allops.append(parse(e))
+        ops = parse(e)
+        lit.update(op[1] for op in ops if op[0] == "l")
+        streams.append(encode(ops, {}))
         report(i_ + 1, len(lay))
     step("short table + encoding streams")
-    lit = Counter(op[1] for ops in allops for op in ops if op[0] == "l")
     table = [w for w, _ in lit.most_common(64)]
     table += [0] * (64 - len(table))
     short = {w: k for k, w in enumerate(table)}
-    streams = []
-    for i_, ops in enumerate(allops):
-        streams.append(encode(ops, short))
-        report(i_ + 1, len(allops))
+    for i_ in range(len(streams)):
+        streams[i_] = shorten(streams[i_], short)
+        report(i_ + 1, len(streams))
     a_lens = np.array([len(s) for s in streams], np.int32)
     nbs = []
     if layb is not None:
