@@ -149,6 +149,11 @@ def main():
                          "instead of solving them: the same shading as that "
                          "bake, and frames are shaded one at a time")
     ap.add_argument("--jobs", type=int, default=1)
+    ap.add_argument("--truth", action="store_true",
+                    help="also write NAME-N.truth: the continuous-tone RGB "
+                         "(uint8 = 16 x the 0-15 GG level, H x W x 3) before stops and dither, with "
+                         "partial coverage and the floor shadow edge blended; "
+                         "the reference for dither experiments (5 stops)")
     o = ap.parse_args()
     global W, O, RGB, LO, HI, Q5
     W = o.width
@@ -308,11 +313,46 @@ def shade_one(a, pre=None):
         B[soft] = np.where(litB, LIT_FLOOR, AMB_FLOOR)[soft]
         stats["floor_flicker_px"] = stats.get("floor_flicker_px", 0) + int(
             (soft & (litA != litB)).sum())
+    if o.truth:
+        write_truth(o, a, rgb, ids, cap, statue, b, q5, fam, lit, famn, roomn, okr, cov, sid)
     stats["flicker_px"] += int((A != B).sum())
     stats["statue_px"] += int(statue.sum())
     A.astype(np.uint8).tofile(os.path.join(o.out, fname(a, ".a.ids")))
     B.astype(np.uint8).tofile(os.path.join(o.out, fname(a, ".b.ids")))
     return stats
+
+
+def write_truth(o, a, rgb, ids, cap, statue, b, q5, fam, lit, famn, roomn, okr, cov, sid):
+    """Continuous-tone reference: the statue's brightness placed between the
+    five stops (stop k is centred between thresholds k-1 and k), each stop's
+    colour interpolated; room pixels as baked; partial coverage mixed."""
+    pal = np.array([rgb.get(i, (0, 0, 0)) for i in range(256)], float)
+    q = np.asarray(q5, float)
+    xs = np.concatenate([[q[0] - (q[1] - q[0])], q, [q[3] + (q[3] - q[2])]])
+    p = np.clip(np.interp(b, xs, [0, .5, 1.5, 2.5, 3.5, 4]), 0, 4)
+    lo_ = np.floor(p).astype(int)
+    hi_ = np.minimum(lo_ + 1, 4)
+    fr = (p - lo_)[..., None]
+    f = np.where(statue, fam, famn)
+    lt = np.where(statue, lit, 0)
+    col = (1 - fr) * pal[sid(f, lo_) + lt] + fr * pal[sid(f, hi_) + lt]
+    T = pal[ids.astype(int)]
+    T[statue] = col[statue]
+    near = statue.copy()
+    near[1:] |= statue[:-1]
+    near[:-1] |= statue[1:]
+    near[:, 1:] |= near[:, :-1].copy()
+    near[:, :-1] |= near[:, 1:].copy()
+    part = (cov > 0) & (cov < 1) & okr & near
+    T[part] = cov[part, None] * col[part] + (1 - cov[part, None]) * pal[roomn[part]]
+    fpath = os.path.join(o.bake, fname(a, ".fcov"))
+    if os.path.exists(fpath):
+        raw = np.fromfile(fpath, np.uint8)
+        flag, fc = raw[:H * W].reshape(H, W), raw[H * W:].reshape(H, W) / 255.0
+        soft = (flag > 0) & ((ids == AMB_FLOOR) | (ids == LIT_FLOOR)) & ~statue
+        mix = fc[..., None] * pal[LIT_FLOOR] + (1 - fc[..., None]) * pal[AMB_FLOOR]
+        T[soft] = mix[soft]
+    np.clip(T * 16 + 0.5, 0, 255).astype(np.uint8).tofile(os.path.join(o.out, fname(a, ".truth")))
 
 
 if __name__ == "__main__":
