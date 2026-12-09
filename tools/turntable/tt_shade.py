@@ -124,6 +124,8 @@ def main():
     ap.add_argument("--stops", type=int, default=3, choices=(3, 5),
                     help="5: use all five design stops statically (needs a "
                          "palette that carries them); no temporal phases")
+    ap.add_argument("--half", action="store_true",
+                    help="with --stops 5: half stops as A/B temporal phases")
     ap.add_argument("--no-temporal", action="store_true",
                     help="whole stops only, phases identical (for comparison)")
     ap.add_argument("--no-aa", action="store_true")
@@ -225,7 +227,15 @@ def shade_one(a, pre=None):
                           0.5 + (b - lo) / max(hi - lo, 1e-6)))
     t = np.clip(t, 0, 2)
     h = np.clip(np.floor(t * 2 + 0.5), 0, 4).astype(int)   # half stops 0..4
-    if o.stops == 5:
+    if o.stops == 5 and o.half:
+        # Five stops and the half stops between them: a half stop shows the
+        # stop above in phase A and the one below in phase B.
+        q = np.asarray(q5, float)
+        xs = np.concatenate([[q[0] - (q[1] - q[0])], q, [q[3] + (q[3] - q[2])]])
+        p5 = np.clip(np.interp(b, xs, [0, .5, 1.5, 2.5, 3.5, 4]), 0, 4)
+        h5 = np.clip(np.floor(p5 * 2 + 0.5), 0, 8).astype(int)
+        sa, sb = np.minimum(h5 // 2 + h5 % 2, 4), h5 // 2
+    elif o.stops == 5:
         # Five real stops: `dark` of the statue on stop 0, `peak` on stop
         # 4, the middle split evenly between stops 1-3.
         sa = sb = np.searchsorted(q5, b)

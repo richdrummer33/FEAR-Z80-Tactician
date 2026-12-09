@@ -28,16 +28,23 @@ sys.path.insert(0, HERE)
 import vocab_probe as vp  # noqa: E402
 
 
-def view_path(d, v):
-    return os.path.join(d, "s", "view-%07d.a.ids" % v)
+def view_path(d, v, ph="a"):
+    return os.path.join(d, "s", "view-%07d.%s.ids" % (v, ph))
 
 
-def load_cells(d, views):
-    P = np.zeros((len(views), 360), np.uint8)
-    I = np.zeros((len(views), 360, 64), np.uint8)
-    for k, v in enumerate(views):
-        P[k], I[k] = vp.view_tiles(view_path(d, v))
+def load_cells(d, views, phases="a"):
+    n = len(views) * len(phases)
+    P = np.zeros((n, 360), np.uint8)
+    I = np.zeros((n, 360, 64), np.uint8)
+    for k, (v, ph) in enumerate((v, ph) for v in views for ph in phases):
+        P[k], I[k] = vp.view_tiles(view_path(d, v, ph))
     return np.concatenate([P[..., None], I], 2).reshape(-1, 65)
+
+
+def view_ids(d):
+    """Ids of the shaded views present (ids need not be contiguous)."""
+    return sorted(int(os.path.basename(p)[5:12])
+                  for p in glob.glob(os.path.join(d, "s", "view-*.a.ids")))
 
 
 def count_views(d):
@@ -45,9 +52,8 @@ def count_views(d):
 
 
 def train(o):
-    n = o.views or count_views(o.view_dir)
-    views = list(range(0, n, o.every))
-    key = load_cells(o.view_dir, views)
+    views = view_ids(o.view_dir)[::o.every]
+    key = load_cells(o.view_dir, views, o.phases)
     uniq, cnt = np.unique(key, axis=0, return_counts=True)
     flat = (uniq[:, 1:] == uniq[:, 1:2]).all(1)
     # one flat tile per distinct colour (palette 0 and 1 can both show it)
@@ -113,6 +119,8 @@ def main():
     ap.add_argument("--iters", type=int, default=12)
     ap.add_argument("--views", type=int, default=0)
     ap.add_argument("--chunk", type=int, default=2000)
+    ap.add_argument("--phases", default="a",
+                    help="train: shaded phases to learn from, 'a' or 'ab'")
     o = ap.parse_args()
     vp.init(o.design, o.lock)
     (train if o.cmd == "train" else snap)(o)
