@@ -1,0 +1,81 @@
+{
+ "comment": "Doom E1M1 (vrchris, CC-BY-4.0), the main route on a 12-unit grid (1.8x the spots of e1m1_route.json) for finer movement: same doors, nukage and look. The ROM blends neighbouring spots, moves with momentum and bobs (pack_persp.py --blend --momentum --bob); about 445 MiB, a 512 MiB cart.",
+ "gltf_soup_args": [
+  "--ambient",
+  "0.8",
+  "--fullbright",
+  "F_SKY1"
+ ],
+ "region": [
+  -3808,
+  2048,
+  768,
+  4864
+ ],
+ "spacing": 12,
+ "eye": 41,
+ "margin": 18,
+ "probe_z": 64,
+ "max_step": 24,
+ "headings": 64,
+ "focal": 80,
+ "start": [
+  -780,
+  3232,
+  180
+ ],
+ "trace": [
+  "-ss",
+  "2",
+  "-skymat",
+  "35",
+  "-skyv",
+  "0.62,70",
+  "-sunsize",
+  "1.8,0.6",
+  "-sun",
+  "190,18,1.7",
+  "-sunpow",
+  "1",
+  "-suncol",
+  "1.0,0.9,0.75",
+  "-ambcol",
+  "1.15,1.15,1.2",
+  "-ao",
+  "40,0.55,12",
+  "-exposure",
+  "1.0",
+  "-gamma",
+  "1.0",
+  "-sat",
+  "0.7",
+  "-linfog",
+  "200,2500,0.30",
+  "-linfogcol",
+  "0.62,0.50,0.38",
+  "-mip",
+  "0",
+  "-lcache",
+  "3",
+  "-lcfocus",
+  "-1500,3400,2400",
+  "-camlight",
+  "128,0.55,6",
+  "-tone",
+  "0.12,0.85",
+  "-matsun",
+  "23:2.3",
+  "-matsat",
+  "23:0.95"
+ ],
+ "sky_image": "sky_mountains.png",
+ "nowalk_materials": [
+  37
+ ],
+ "soup_edit": [
+  "open-doors",
+  "--at=-1544,2496",
+  "--at=-3008,4024",
+  "--at=-3008,4640"
+ ]
+}

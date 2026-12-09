@@ -16,6 +16,10 @@
 .EXAMPLE
   .\bake.ps1 -Scene route         # the main route, start room to exit (256 MiB cart)
 .EXAMPLE
+  .\bake.ps1 -Scene route12       # the route on a 12-unit grid, Doom-style motion (512 MiB cart)
+.EXAMPLE
+  .\bake.ps1 -Scene route -Motion doom   # Doom-style motion on the 16-unit route: repack only
+.EXAMPLE
   .\bake.ps1 -Fresh               # also refit palettes and tile set
 .EXAMPLE
   .\bake.ps1 -Tracer cpu          # render on the CPU (C tracer)
@@ -26,10 +30,16 @@
 #>
 [CmdletBinding()]
 param(
-  # What to bake: pool (the start room, 64 MiB) or route (start room to exit,
-  # main doors open, nukage and secrets off the walk; 256 MiB, ~3x the bake time).
-  [ValidateSet('pool','route')][string]$Scene = 'pool',
-  # Cart size in MiB; 0 = the scene's own (pool 64, route 256). Over 64 needs an
+  # What to bake: pool (the start room, 64 MiB), route (start room to exit,
+  # main doors open, nukage and secrets off the walk; 256 MiB, ~4x the bake
+  # time) or route12 (the route on a 12-unit grid, Doom-style motion; 512 MiB,
+  # ~7x the bake time).
+  [ValidateSet('pool','route','route12')][string]$Scene = 'pool',
+  # Movement: doom (blend between spots, momentum, view bob), classic (snap to
+  # the nearest spot), auto (route12 doom, the others classic). Changing it
+  # on a finished bake only redoes the pack and the ROM.
+  [ValidateSet('auto','classic','doom')][string]$Motion = 'auto',
+  # Cart size in MiB; 0 = the scene's own (pool 64, route 256, route12 512). Over 64 needs an
   # emulator build that takes big GG-X carts.
   [ValidateSet(0,64,128,256,512,1024)][int]$CartMiB = 0,
   # Re-fit the sample views, palettes and tile set (adds ~3-4 min).
@@ -109,7 +119,8 @@ function Play-DoneSound {
 function Q([string]$s) { "'" + ($s -replace "'", "'\''") + "'" }   # bash single-quote
 
 Write-Host ''
-Write-Host (' E1M1 ' + $(if ($Scene -eq 'route') { 'main route' } else { 'pool room' }) + ' - GPU bake launcher') -ForegroundColor White
+$sceneName = @{ pool = 'pool room'; route = 'main route'; route12 = 'main route, 12-unit grid' }[$Scene]
+Write-Host (' E1M1 ' + $sceneName + ' - GPU bake launcher') -ForegroundColor White
 Write-Host ''
 
 # 1. WSL
@@ -153,7 +164,7 @@ if (-not $installed -or $Reinstall) {
   }
   # shipped bake inputs that a newer kit adds (e.g. the route's opened-door
   # level and walkable grid): copied only where the WSL copy has none yet
-  foreach ($f in @('build/meshbake/e1m1_route.soup', 'build/meshbake/route16')) {
+  foreach ($f in @('build/meshbake/e1m1_route.soup', 'build/meshbake/route16', 'build/meshbake/route12')) {
     if ((Test-Path (Join-Path $Source $f)) -and (Wsl ("test -e " + (Q "$repo/$f"))) -ne 0) {
       Wsl ("mkdir -p " + (Q "$repo/build/meshbake") + " && cp -a " + (Q "$srcW/$f") + " " + (Q "$repo/$f")) | Out-Null
     }
@@ -175,7 +186,7 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path $OutDir).Path
 $outW = WslOut ("wslpath -a " + (Q ($OutDir -replace '\\', '/')))
 if (-not $outW) { Fail "Can't map $OutDir into WSL." }
-$a = @('--scene', $Scene, '--cart-mib', $CartMiB, '--tracer', $Tracer, '--tilefit', $TileFit, '--max-b', $MaxB, '--sample-spots', $SampleSpots, '--copy-to', (Q $outW))
+$a = @('--scene', $Scene, '--motion', $Motion, '--cart-mib', $CartMiB, '--tracer', $Tracer, '--tilefit', $TileFit, '--max-b', $MaxB, '--sample-spots', $SampleSpots, '--copy-to', (Q $outW))
 if ($Fresh) { $a += '--fresh' }
 if ($RestartBake) { $a += '--restart-bake' }
 if ($Ascii) { $a += '--ascii' }

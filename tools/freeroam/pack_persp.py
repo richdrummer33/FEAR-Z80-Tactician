@@ -152,6 +152,14 @@ def main():
     ap.add_argument("--turn", type=float, default=2.0, help="1/512 turns / frame")
     ap.add_argument("--ramp", type=int, default=10, help="frames to full speed")
     ap.add_argument("--sprint", type=float, default=2.0, help="speed factor while sprint is on (Start toggles it)")
+    ap.add_argument("--blend", action="store_true",
+                    help="between two spots show both, one a frame (a 50/50 mix): half-spot steps on screen")
+    ap.add_argument("--momentum", action="store_true",
+                    help="Doom-style movement: world-space momentum, thrust where you face, friction")
+    ap.add_argument("--fric-shift", type=int, default=4,
+                    help="momentum: friction keeps 1 - 1/2^N of the speed a frame (4: ~0.26 s to settle)")
+    ap.add_argument("--bob", type=float, default=0.0, help="view bob at full walk speed, pixels (0 = off)")
+    ap.add_argument("--bob-period", type=float, default=0.57, help="view bob cycle, seconds (Doom: 20 tics)")
     ap.add_argument("--step-px", type=float, default=0.5,
                     help="steps: screen px the content moves per world unit of eye height")
     ap.add_argument("--step-subf", type=int, default=3,
@@ -217,7 +225,7 @@ def main():
     step("laying out 16 KiB banks")
     # Banks
     nx, ny = lat["nx"], lat["ny"]
-    assert nx * ny < 65536 and nx < 32768 and ny < 32768, "grid over the runtime's 16-bit cell index"
+    assert nx * ny < 1 << 24 and nx < 32768 and ny < 32768, "grid over the runtime's cell index"
     grid = np.full(nx * ny, 0xFFFF, np.uint16)
     for y, row in enumerate(lat["grid"]):
         for x, v in enumerate(row):
@@ -273,6 +281,7 @@ def main():
            "#ifndef FR_DATA_H", "#define FR_DATA_H",
            "#define FR_NX %du" % nx, "#define FR_NY %du" % ny,
            "#define FR_NODES %du" % nnodes,
+           "#define FR_CELLS32 %d" % (nx * ny > 0xFFFF),
            "#define FR_HEADINGS %du" % H,
            "#define FR_HEADING_SHIFT %du" % (9 - int(math.log2(H))),
            "/* lattice: node (gx, gy) stands at world (%.3f + %.3f gx, %.3f + %.3f gy) */"
@@ -322,6 +331,13 @@ def main():
            "#define FR_STRAFE %d" % stf, "#define FR_STRAFE_ACC %d" % max(1, round(stf / a.ramp)),
            "#define FR_TURN %d" % trn, "#define FR_TURN_ACC %d" % max(1, round(trn / (a.ramp * 0.8))),
            "#define FR_SPRINT_X16 %d" % round(a.sprint * 16),
+           "/* blend: two spots on alternate frames between them; momentum: speed in"
+           " world space, thrust FR_FWD / 2^FR_FRIC_SHIFT a frame, friction 1/2^FR_FRIC_SHIFT;"
+           " bob: FR_BOB_PX16 / 16 px at full walk, FR_BOB_RATE / 512 of a cycle a frame */",
+           "#define FR_BLEND %d" % a.blend, "#define FR_MOMENTUM %d" % a.momentum,
+           "#define FR_FRIC_SHIFT %d" % a.fric_shift,
+           "#define FR_BOB_PX16 %d" % round(a.bob * 16),
+           "#define FR_BOB_RATE %d" % max(1, round(512 / (a.bob_period * 60))),
            "#define FR_START_X %dL" % round(gx * 65536), "#define FR_START_Y %dL" % round(gy * 65536),
            "#define FR_START_YAW %du" % (round(deg / 360 * 512) % 512 * 128),
            "/* sin, Q7, 512 steps a turn */",

@@ -77,6 +77,13 @@ def read_soup(path):
     return t["p"].reshape(-1, 3, 3).astype(np.float64)
 
 
+_CASTER = None
+
+
+def _caster_part(job):
+    return _CASTER._hit(*job)
+
+
 class Caster:
     def __init__(self, tris):
         self.A = tris[:, 0]
@@ -86,7 +93,24 @@ class Caster:
         self.N = n / (np.linalg.norm(n, axis=1, keepdims=True) + 1e-12)
 
     def hit(self, o, d, tmax):
-        """o (n,3), d (n,3) unit -> nearest t (inf if none within tmax), tri."""
+        """o (n,3), d (n,3) unit -> nearest t (inf if none within tmax), tri.
+        Big batches are split over all cores (fork: the workers share the
+        triangles)."""
+        n = len(o)
+        cpus = os.cpu_count() or 1
+        if n < 8192 or cpus < 2 or not hasattr(os, "fork"):
+            return self._hit(o, d, tmax)
+        import multiprocessing as mp
+        global _CASTER
+        _CASTER = self
+        parts = max(cpus, 1) * 4
+        cuts = np.linspace(0, n, parts + 1).astype(int)
+        jobs = [(o[a:b], d[a:b], tmax) for a, b in zip(cuts[:-1], cuts[1:]) if b > a]
+        with mp.get_context("fork").Pool(cpus) as pool:
+            res = pool.map(_caster_part, jobs)
+        return np.concatenate([r[0] for r in res]), np.concatenate([r[1] for r in res])
+
+    def _hit(self, o, d, tmax):
         ts = np.full(len(o), np.inf)
         tri = np.full(len(o), -1)
         for a in range(0, len(o), 128):

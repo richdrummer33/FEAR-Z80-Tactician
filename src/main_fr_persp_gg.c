@@ -49,11 +49,28 @@
  * each held FR_STEP_SUBF frames per 8 world units of height. The scroll
  * shows up to d/2 lines of the map rows above and below the window (the
  * fill tile) at the screen's top or bottom edge during the step.
+ *
+ * Blend (FR_BLEND, with FR_DITHER): between two spots the two name tables
+ * hold the two views (table A one's A layout, table B the other's B layout),
+ * flipping every frame, so the screen also stands on the half-spot points:
+ * the one nearest the player, a side or a corner neighbour
+ * (blend_partner). One table changes at a time; at rest both hold the
+ * spot's A and B again.
+ *
+ * Momentum (FR_MOMENTUM): speed in world space (g_mx, g_my); each frame
+ * friction takes 1/2^FR_FRIC_SHIFT of it and thrust pushes where the player
+ * faces, so the top speed is the walk speed. Into a wall: slide along it.
+ *
+ * Bob (FR_BOB_PX16): a fixed-rate sine on the vertical scroll, its size
+ * growing with speed (Doom's). The name writes then also fill map rows 2
+ * and 21 with the view's first and last rows, so the bob uncovers the
+ * view's own pixels.
  */
 #include <stdint.h>
 #include <string.h>
 #include <gbdk/platform.h>
 #include "fr_data.h"
+#include "fr_motion.h"
 
 #define VDP_CTRL VDP_CMD
 __sfr __at 0x7E VDP_VCOUNT;
@@ -64,6 +81,19 @@ __sfr __at 0x7E VDP_VCOUNT;
 #define NT_ROW0 3u
 #define NONE 0xFFFFu
 #define HEAD_MASK (FR_HEADINGS - 1u)
+#ifndef FR_CELLS32
+#define FR_CELLS32 0
+#endif
+#ifndef FR_BLEND
+#define FR_BLEND 0
+#endif
+#ifndef FR_MOMENTUM
+#define FR_MOMENTUM 0
+#endif
+#ifndef FR_BOB_PX16
+#define FR_BOB_PX16 0
+#endif
+#define FR_EDGE_ROWS (FR_BOB_PX16 > 0)  /* map rows 2 and 21 repeat the view's edge rows */
 
 /* --- GG-X slot 2 -------------------------------------------------------- */
 #define GGX_HI (*(volatile uint8_t *)0x3FF8u)
@@ -220,8 +250,13 @@ void fr_write(void) __naked {
     ld hl,#0xD800
     ld a,(_g_wtab)           ; write | table (0x3800 or 0x3000)
     ld d,a
+#if FR_EDGE_ROWS
+    ld e,#0x8A               ; + 2 * 64 + 5 * 2: map row 2 takes the first view row too
+    ld a,#20
+#else
     ld e,#0xCA               ; + 3 * 64 + 5 * 2
     ld a,#18
+#endif
 00001$:
     push af
     ld c,#0xBF
@@ -289,8 +324,21 @@ void fr_write(void) __naked {
     inc d
 00002$:
     pop af
+#if FR_EDGE_ROWS
+    cp #20
+    jr z,00003$
+    cp #2
+    jr nz,00004$
+00003$:
+    ld bc,#-40               ; the first and the last row go out twice
+    add hl,bc
+00004$:
+    dec a
+    jp nz,00001$             ; the loop is now past jr reach
+#else
     dec a
     jr nz,00001$
+#endif
     ret
     __endasm;
 }
@@ -334,8 +382,16 @@ static void set_r2(uint8_t v){
 
 /* --- data ----------------------------------------------------------------- */
 static uint16_t node_at(uint16_t gx,uint16_t gy){
-    uint16_t i=gy*FR_NX+gx;     /* nx * ny <= 65535 cells */
+#if FR_CELLS32
+    /* a grid over 65535 cells: gy * FR_NX by shift-and-add (GBDK links no
+     * 16 x 16 -> 32 multiply) */
+    uint32_t i=gx,m=FR_NX;
+    while(gy){if(gy&1u)i+=m;m<<=1;gy>>=1;}
+    map2((uint16_t)(FR_TABLE_BANK+(uint16_t)(i>>13)));
+#else
+    uint16_t i=gy*FR_NX+gx;
     map2(FR_TABLE_BANK+(i>>13));
+#endif
     return *(const uint16_t *)(0x8000u+((i&0x1FFFu)<<1));
 }
 
@@ -351,13 +407,14 @@ static void locate(uint16_t node,uint8_t head){
 }
 
 /* --- movement --------------------------------------------------------------- */
-#include "fr_motion.h"
 
 static int32_t g_px,g_py;
 #if FR_STEPS
 static uint8_t g_step_ok;    /* main loop idle: a step may start */
 static uint8_t g_step_req;   /* move() entered a node at another height */
 static uint8_t g_step_busy;  /* step in progress: input ignored */
+#endif
+#if FR_STEPS || FR_BOB_PX16
 static void set_vscroll(int8_t v){
     VDP_CTRL=(uint8_t)(v<0?224+v:v);
     VDP_CTRL=VDP_R9;
@@ -368,6 +425,9 @@ static uint16_t g_yaw;
 static int16_t g_vf,g_vs,g_vw;      /* forward, strafe, turn speeds */
 static uint16_t g_gx,g_gy;         /* 16-bit: a route grid can pass 255 a side */
 static uint16_t g_want;             /* node at the player's position */
+#if FR_MOMENTUM
+static int32_t g_mx,g_my;           /* momentum: 16.16 lattice units a frame, world axes */
+#endif
 
 static int16_t ease(int16_t v,int8_t dir,int16_t vmax,int16_t acc){
     int16_t t=dir>0?vmax:dir<0?-vmax:0;
@@ -401,32 +461,68 @@ static void move(uint8_t keys){
 #if FR_STEPS
     if(g_step_busy)return;          /* the eye is moving vertically */
 #endif
+#if FR_MOMENTUM
+    if(!(keys&(J_UP|J_DOWN|J_LEFT|J_RIGHT|J_A|J_B))&&!g_mx&&!g_my&&!g_vw)return;
+#else
     if(!(keys&(J_UP|J_DOWN|J_LEFT|J_RIGHT|J_A|J_B))&&!g_vf&&!g_vs&&!g_vw)return;
+#endif
     {
     int8_t c,s;
     int32_t dx,dy,nx,ny,opx=g_px,opy=g_py;
     uint16_t gx,gy;
     uint16_t n,st;
+#if FR_MOMENTUM
+    int16_t tf=(keys&J_UP)?fmax:(keys&J_DOWN)?-fmax:0;
+    int16_t ts=(keys&J_A)?smax:(keys&J_B)?-smax:0;
+#else
     g_vf=ease(g_vf,(keys&J_UP)?1:(keys&J_DOWN)?-1:0,fmax,FR_FWD_ACC);
     g_vs=ease(g_vs,(keys&J_A)?1:(keys&J_B)?-1:0,smax,FR_STRAFE_ACC);
+#endif
     g_vw=ease(g_vw,(keys&J_RIGHT)?1:(keys&J_LEFT)?-1:0,tmax,FR_TURN_ACC);
     g_yaw+=(uint16_t)g_vw;
     st=(uint16_t)(g_yaw>>7)&511u;
     c=fr_sin[(st+128u)&511u];s=fr_sin[st];
     /* forward (cos, sin); right = toward increasing yaw: (-sin, cos).
      * Speeds are Q8 lattice units a frame, sin Q7: products are Q15. */
+#if FR_MOMENTUM
+    /* Doom-style: momentum lives in world space; friction takes 1/2^F of it
+     * a frame, then the thrust (top speed / 2^F) pushes where you face, so
+     * the top speed is the walk speed and you slide to a stop in ~2^F
+     * frames. Turning doesn't swing the momentum round with the view. */
+    g_mx-=g_mx>>FR_FRIC_SHIFT;
+    g_my-=g_my>>FR_FRIC_SHIFT;
+    g_mx+=((int32_t)(int16_t)(tf*c-ts*s)<<1)>>FR_FRIC_SHIFT;
+    g_my+=((int32_t)(int16_t)(tf*s+ts*c)<<1)>>FR_FRIC_SHIFT;
+    if(!tf&&!ts){                   /* the last crawl: stop */
+        if(g_mx<256&&g_mx>-256)g_mx=0;
+        if(g_my<256&&g_my>-256)g_my=0;
+    }
+    dx=g_mx;dy=g_my;
+#else
     dx=(int32_t)(int16_t)(g_vf*c-g_vs*s)<<1;
     dy=(int32_t)(int16_t)(g_vf*s+g_vs*c)<<1;
+#endif
     if(dx||dy){
         nx=g_px+dx;ny=g_py+dy;
         if((n=walkable(nx,ny,&gx,&gy))!=NONE){g_px=nx;g_py=ny;}
+#if FR_MOMENTUM
+        /* against a wall: slide along it, the push into it is lost */
+        else if((n=walkable(nx,g_py,&gx,&gy))!=NONE){g_px=nx;g_my=0;}
+        else if((n=walkable(g_px,ny,&gx,&gy))!=NONE){g_py=ny;g_mx=0;}
+        else{g_mx=g_my=0;}
+#else
         else if((n=walkable(nx,g_py,&gx,&gy))!=NONE){g_px=nx;}
         else if((n=walkable(g_px,ny,&gx,&gy))!=NONE){g_py=ny;}
+#endif
         if(n!=NONE&&(gx!=g_gx||gy!=g_gy)){
 #if FR_STEPS
             if(fr_zq[n]!=fr_zq[g_want]){
                 /* a step: only from rest (no swap in flight); the
                  * lateral and turn speed become the vertical move */
+#if FR_MOMENTUM
+                if(!g_step_ok){g_px=opx;g_py=opy;g_mx=g_my=0;goto moved;}
+                g_mx=g_my=0;
+#endif
                 if(!g_step_ok){g_px=opx;g_py=opy;g_vf=g_vs=0;goto moved;}
                 g_step_req=1u;g_step_busy=1u;g_vf=g_vs=g_vw=0;
             }
@@ -455,6 +551,62 @@ static uint8_t scroll_for(uint8_t head){
     if(d<-8)d=-8;
     return (uint8_t)(-d);
 }
+
+#if FR_BLEND
+#if !FR_DITHER
+#error "blend uses the dither's two name tables"
+#endif
+/* The spot to mix with. Shown 50/50 with the nearest spot (one a frame),
+ * two neighbouring views read as the picture half way between them, so the
+ * screen can stand on the half-spot grid: here, half way to a side
+ * neighbour, or half way to a corner one. The pick is the half-spot point
+ * nearest the player: per axis, past a quarter of the way to the next spot
+ * means that way. If that spot is no place to stand (or at another floor
+ * height), the axis you are further along alone; else none. Real views
+ * only: nothing in between is made up. */
+static uint16_t g_want2;
+static uint16_t blend_try(int8_t sx,int8_t sy){
+    uint16_t gx=(uint16_t)(g_gx+sx),gy=(uint16_t)(g_gy+sy),n;
+    if(gx>=FR_NX||gy>=FR_NY)return NONE;     /* -1 wraps high */
+    n=node_at(gx,gy);
+#if FR_STEPS
+    if(n!=NONE&&fr_zq[n]!=fr_zq[g_want])return NONE;
+#endif
+    return n;
+}
+static void blend_partner(void){
+    int32_t dx=g_px-((int32_t)g_gx<<16),dy=g_py-((int32_t)g_gy<<16);
+    uint16_t ax=(uint16_t)(dx<0?-dx:dx),ay=(uint16_t)(dy<0?-dy:dy);
+    int8_t sx=ax>=0x4000u?(dx<0?-1:1):0,sy=ay>=0x4000u?(dy<0?-1:1):0;
+    g_want2=NONE;
+    if(!sx&&!sy)return;
+    g_want2=blend_try(sx,sy);
+    if(g_want2!=NONE||!sx||!sy)return;
+    /* the corner spot is out: the side the player is further toward */
+    if(ax>=ay){g_want2=blend_try(sx,0);if(g_want2==NONE)g_want2=blend_try(0,sy);}
+    else{g_want2=blend_try(0,sy);if(g_want2==NONE)g_want2=blend_try(sx,0);}
+}
+#endif
+
+#if FR_BOB_PX16
+#if !FR_MOMENTUM
+#error "the bob follows the momentum"
+#endif
+/* View bob (Doom's: a fixed-rate sine, its size growing with speed up to
+ * full walk) through the vertical scroll; map rows 2 and 21 repeat the
+ * view's edges, so the pixels it uncovers are the view's own. */
+static uint16_t g_bob_ph;
+static int8_t g_bob_v;
+static void bob(void){
+    uint32_t ax=(uint32_t)(g_mx<0?-g_mx:g_mx),ay=(uint32_t)(g_my<0?-g_my:g_my);
+    uint32_t sp=ax>ay?ax+(ay>>1):ay+(ax>>1);           /* ~|momentum|, 16.16 */
+    uint16_t q=(uint16_t)(sp>>8),amp;                  /* Q8, as FR_FWD */
+    amp=q>=(uint16_t)FR_FWD?(uint16_t)FR_BOB_PX16:(uint16_t)((uint16_t)(FR_BOB_PX16*q)/(uint16_t)FR_FWD);
+    if(!amp){g_bob_ph=0u;g_bob_v=0;return;}
+    g_bob_ph=(uint16_t)((g_bob_ph+FR_BOB_RATE)&511u);
+    g_bob_v=(int8_t)(((int16_t)amp*fr_sin[g_bob_ph]+1024)>>11);   /* /16 px, /128 sin, rounded */
+}
+#endif
 
 /* --- boot check / error screen --------------------------------------------- */
 static const uint8_t g_sig[16]={'G','G','X','1','-','F','R','E','E','R','O','A','M','-','O','K'};
@@ -547,6 +699,11 @@ void main(void){
     {
     uint16_t ta_node,tb_node,pend_node;
     uint8_t ta_head,tb_head,pend_head,stage,phase;
+#if FR_BLEND
+    uint16_t ram_node=NONE;   /* RAM holds this view's A layout, unpatched (ram_ok) */
+    uint8_t ram_head=0u,ram_ok=0u;
+    g_want2=NONE;
+#endif
 #if FR_STEPS
     uint8_t st_k=0u,st_f=0u,st_len=1u,st_need=0u,st_patched=0u;
     int8_t st_d=0;
@@ -605,7 +762,12 @@ void main(void){
 #endif
         if(stage==1u&&s>=BLANK_LINE&&s<WRITE_LAST){
             g_wtab=TAB_A;g_fr_t[3]=s;fr_write();g_fr_wend=VDP_VCOUNT;
-            ta_node=pend_node;ta_head=pend_head;phase=0u;stage=2u;
+            ta_node=pend_node;ta_head=pend_head;phase=0u;
+#if FR_BLEND
+            stage=0u;                 /* B only if the scheduler wants it there */
+#else
+            stage=2u;
+#endif
             ++g_fr_swaps;
         }else if(stage==3u&&s>=BLANK_LINE&&s<WRITE_LAST){
             g_wtab=TAB_B;g_fr_t[3]=s;fr_write();g_fr_wend=VDP_VCOUNT;
@@ -621,6 +783,12 @@ step_blank_done:
 #endif
         s=scroll_for(sh_head);
         set_scroll(s);
+#if FR_BOB_PX16
+#if FR_STEPS
+        if(!st_k)
+#endif
+        set_vscroll(g_bob_v);
+#endif
         ++g_fr_frames;
         while(!on_window(VDP_VCOUNT)){}
         display(1u);
@@ -629,6 +797,12 @@ step_blank_done:
         g_fr_t[0]=VDP_VCOUNT;
         keys=joypad();
         move(keys);
+#if FR_BLEND
+        blend_partner();
+#endif
+#if FR_BOB_PX16
+        bob();
+#endif
         g_fr_t[1]=VDP_VCOUNT;
         want_head=heading_now();
 #if FR_STEPS
@@ -648,9 +822,50 @@ step_blank_done:
             st_d=(int8_t)(((int16_t)-dz*2*FR_STEP_PX_X16+(dz<0?8:-8))/16);
             st_len=(uint8_t)((az*2u*FR_STEP_SUBF+7u)/8u);if(st_len<2u)st_len=2u;
             st_k=1u;st_f=0u;st_need=0u;st_patched=0u;
+#if FR_BLEND
+            ram_ok=0u;
+#endif
             goto work_done;
         }
 #endif
+#if FR_BLEND
+        /* What the two tables should hold: at rest, the spot's A and B
+         * (dither); between two spots, one in each (table A an A layout,
+         * table B a B layout, so the mix still dithers). One table changes
+         * at a time: decode (+ patch for B) on screen, write in the blank. */
+        if(stage==2u){
+            map2(g_vbank);
+            fr_patch();
+            stage=3u;
+        }else if(stage==0u){
+            uint16_t p=g_want,q=g_want2,v=NONE;
+            uint8_t h=want_head,tab=0u;
+#if FR_STEPS
+            if(g_step_req){p=ta_node;h=ta_head;q=NONE;}   /* settle, then the step */
+#endif
+            if(q==NONE){
+                if(ta_node!=p||ta_head!=h){v=p;tab=1u;}
+                else if(tb_node!=p||tb_head!=h){v=p;tab=2u;}
+            }else{
+                uint8_t aok=(uint8_t)(ta_head==h&&(ta_node==p||ta_node==q));
+                uint8_t bok=(uint8_t)(tb_head==h&&(tb_node==p||tb_node==q));
+                if(aok&&bok&&ta_node!=tb_node){}
+                else if(aok){v=ta_node==p?q:p;tab=2u;}
+                else if(bok){v=tb_node==p?q:p;tab=1u;}
+                else{v=p;tab=1u;}
+            }
+            if(tab){
+                pend_node=v;pend_head=h;
+                if(tab==2u&&ram_ok&&ram_node==v&&ram_head==h){
+                    map2(g_vbank);fr_patch();ram_ok=0u;stage=3u;   /* A just went out: patch it */
+                }else{
+                    locate(v,h);fr_decode();
+                    if(tab==1u){ram_ok=1u;ram_node=v;ram_head=h;stage=1u;}
+                    else{ram_ok=0u;stage=2u;}
+                }
+            }
+        }
+#else
         if(stage==2u){
             map2(g_vbank);
             fr_patch();
@@ -661,9 +876,14 @@ step_blank_done:
             fr_decode();
             stage=1u;
         }
+#endif
 #if FR_STEPS
 work_done:
+#if FR_BLEND
+        g_step_ok=(uint8_t)(stage==0u&&!st_k&&!g_step_req&&ta_node==tb_node&&ta_head==tb_head);
+#else
         g_step_ok=(uint8_t)(stage==0u&&!st_k&&!g_step_req);
+#endif
 #endif
         g_fr_t[2]=VDP_VCOUNT;
         g_fr_vline=VDP_VCOUNT;

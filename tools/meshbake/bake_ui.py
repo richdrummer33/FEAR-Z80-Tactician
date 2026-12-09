@@ -9,6 +9,13 @@ three main doors opened (level_edit.py, from the scene's "soup_edit"),
 nukage not walkable, secrets left shut. About 6,100 spots / 389,000 views;
 it needs a 256 MiB cart (--cart-mib), which the emulator must accept.
 
+--scene route12 is the same route on a 12-unit grid (about 11,000 spots /
+702,000 views, a 512 MiB cart) with the Doom-style motion (--motion doom):
+two neighbouring views mixed one a frame between spots, so the screen
+changes ~3x as often per distance as the 16-unit route; momentum in world
+space with friction; a view bob. --motion doom on the 16-unit route gets the
+same motion with no new bake (pack and ROM only).
+
 Runs the whole chain: environment check, tracer build, sample, palettes,
 tile set, bake, previews, pack, ROM (and an optional copy to Windows). The
 screen always lists every stage with its state, the running stage's sub-step
@@ -37,6 +44,13 @@ SCENES = {
              "rom": "build/meshbake/e1m1_pool_persp.gg", "out": "build/meshbake/pool4", "cart": 64, "spots": 48},
     "route": {"soup": "build/meshbake/e1m1_route.soup", "cfg": "tools/meshbake/scenes/e1m1_route.json",
               "rom": "build/meshbake/e1m1_route_persp.gg", "out": "build/meshbake/route16", "cart": 256, "spots": 96},
+    "route12": {"soup": "build/meshbake/e1m1_route.soup", "cfg": "tools/meshbake/scenes/e1m1_route12.json",
+                "rom": "build/meshbake/e1m1_route12_persp.gg", "out": "build/meshbake/route12", "cart": 512,
+                "spots": 96, "motion": "doom"},
+}
+MOTION = {   # pack_persp.py motion options
+    "classic": [],
+    "doom": ["--blend", "--momentum", "--bob", "2"],
 }
 SOUP = CFG = ROM = None                     # set from --scene in main()
 MB = [sys.executable, "-u", "tools/meshbake/meshbake.py"]
@@ -423,7 +437,11 @@ def main():
     ap = argparse.ArgumentParser(description="E1M1 bake with live progress.",
                                  formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     ap.add_argument("--scene", choices=sorted(SCENES), default="pool",
-                    help="pool: the start room; route: start room to exit, main doors open")
+                    help="pool: the start room; route: start room to exit, main doors open; "
+                         "route12: the route on a 12-unit grid with Doom-style motion")
+    ap.add_argument("--motion", choices=["auto", "classic", "doom"], default="auto",
+                    help="doom: blend between spots, momentum, view bob; classic: snap to the nearest spot, "
+                         "eased speeds; auto: the scene's (route12 doom, else classic)")
     ap.add_argument("--out", default="", help="bake folder, resumes if a bake is there (default: per scene)")
     ap.add_argument("--cart-mib", type=int, default=0, choices=[0, 64, 128, 256, 512, 1024],
                     help="cart size; 0 = the scene's (pool 64, route 256). Over 64 needs an emulator that takes it")
@@ -445,6 +463,7 @@ def main():
     SOUP, CFG, ROM = sc["soup"], sc["cfg"], sc["rom"]
     cart = o.cart_mib or sc["cart"]
     o.sample_spots = o.sample_spots or sc["spots"]
+    motion = sc.get("motion", "classic") if o.motion == "auto" else o.motion
     cfg = json.load(open(CFG))
     out = o.out or sc["out"]
     os.makedirs(out, exist_ok=True)
@@ -473,8 +492,8 @@ def main():
     if o.copy_to:
         stages.append(Stage("copy", "Copy ROM + previews out", 2))
     S = {st.key: st for st in stages}
-    header = ["scene %s  ·  out %s  ·  cart %d MiB  ·  tracer %s  ·  tile-fit %s  ·  dither %d/view%s" % (
-        o.scene, out, cart, o.tracer, o.tilefit, o.max_b, "  ·  fresh" if o.fresh else "")]
+    header = ["scene %s  ·  out %s  ·  cart %d MiB  ·  motion %s  ·  tracer %s  ·  tile-fit %s  ·  dither %d/view%s" % (
+        o.scene, out, cart, motion, o.tracer, o.tilefit, o.max_b, "  ·  fresh" if o.fresh else "")]
     ui = UI(stages, style, header, log_path, live)
     run = Runner(ui, log)
 
@@ -568,7 +587,7 @@ def main():
             cmd = [sys.executable, "-u", "tools/freeroam/pack_persp.py", "-", os.path.join(out, "palettes.json"),
                    out, out, os.path.join(out, "pack"), "--cart-mib", str(cart),
                    "--start", str(cfg["start"][0]), str(-cfg["start"][1]), str(cfg["start"][2]),
-                   "--walk", "128", "--strafe", "96", "--turn", "2.6", "--sprint", "2"]
+                   "--walk", "128", "--strafe", "96", "--turn", "2.6", "--sprint", "2"] + MOTION[motion]
             margin = 2
             for attempt in range(4):
                 try:
