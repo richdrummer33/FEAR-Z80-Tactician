@@ -137,7 +137,7 @@ def lattice(o):
         todo2 = todo[back]
         if not len(todo2):
             break
-        o_[todo2, 2] = pz - t[todo2] - 0.5
+        o_[todo2, 2] = o_[todo2, 2] - t[todo2] - 0.5
         t[todo2] = np.inf
         todo = todo2
     hit_z = o_[:, 2] - t
