@@ -151,6 +151,13 @@ if (-not $installed -or $Reinstall) {
   if ((Wsl ("test -d " + (Q "$repo/.toolchain/gbdk"))) -ne 0 -and (Test-Path (Join-Path $Source '.toolchain'))) {
     Wsl ("cp -a " + (Q "$srcW/.toolchain") + " " + (Q "$repo/")) | Out-Null
   }
+  # shipped bake inputs that a newer kit adds (e.g. the route's opened-door
+  # level and walkable grid): copied only where the WSL copy has none yet
+  foreach ($f in @('build/meshbake/e1m1_route.soup', 'build/meshbake/route16')) {
+    if ((Test-Path (Join-Path $Source $f)) -and (Wsl ("test -e " + (Q "$repo/$f"))) -ne 0) {
+      Wsl ("mkdir -p " + (Q "$repo/build/meshbake") + " && cp -a " + (Q "$srcW/$f") + " " + (Q "$repo/$f")) | Out-Null
+    }
+  }
 }
 Wsl ("chmod +x " + (Q "$repo/.toolchain/gbdk/bin") + "/* " + (Q "$repo/tools/meshbake") + "/*.sh " + (Q "$repo/tools/freeroam") + "/*.sh 2>/dev/null; true") | Out-Null
 
