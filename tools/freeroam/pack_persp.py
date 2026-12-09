@@ -171,19 +171,38 @@ def main():
     else:
         pal = pt.Palettes(a.design, a.lock)
 
+    try:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "meshbake"))
+        from progress import step, report
+    except ImportError:
+        step = report = lambda *a, **k: None
     # Ops, then the 64 most common literals become the short table.
-    allops = [parse(e) for e in lay]
+    step("parsing %d views into copy/literal ops" % len(lay))
+    allops = []
+    for i_, e in enumerate(lay):
+        allops.append(parse(e))
+        report(i_ + 1, len(lay))
+    step("short table + encoding streams")
     lit = Counter(op[1] for ops in allops for op in ops if op[0] == "l")
     table = [w for w, _ in lit.most_common(64)]
     table += [0] * (64 - len(table))
     short = {w: k for k, w in enumerate(table)}
-    streams = [encode(ops, short) for ops in allops]
+    streams = []
+    for i_, ops in enumerate(allops):
+        streams.append(encode(ops, short))
+        report(i_ + 1, len(allops))
     nbs = []
     if layb is not None:
-        pl = [patches(lay[v], layb[v]) for v in range(len(lay))]
+        step("dither patch lists (B table)")
+        pl = []
+        for v in range(len(lay)):
+            pl.append(patches(lay[v], layb[v]))
+            report(v + 1, len(lay))
         nbs = [p[0] for p in pl]
         streams = [s + p for s, p in zip(streams, pl)]
+    step("decode check (every %dth view)" % max(1, len(lay) // 3000))
     for v in range(0, len(lay), max(1, len(lay) // 3000)):     # host check
+        report(v + 1, len(lay))
         w, used = decode(streams[v], table)
         assert w == lay[v].tolist(), v
         if layb is not None:
@@ -192,6 +211,7 @@ def main():
         else:
             assert used == len(streams[v]), v
 
+    step("laying out 16 KiB banks")
     # Banks
     nx, ny = lat["nx"], lat["ny"]
     grid = np.full(nx * ny, 0xFFFF, np.uint16)

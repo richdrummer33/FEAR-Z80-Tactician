@@ -1,0 +1,158 @@
+<#
+.SYNOPSIS
+  Bake the E1M1 pool room and build the Game Gear ROM, on this PC's GPU, through WSL2.
+
+.DESCRIPTION
+  1. Checks WSL2.
+  2. Copies the project into WSL (first run; later runs refresh only the code).
+  3. Runs the one-time Linux setup if needed: compiler, Python, CUDA PyTorch.
+  4. Runs the bake with a live view of every stage, then copies the ROM and
+     previews to -OutDir.
+  Stop any time with Ctrl-C. Run again and the bake picks up where it stopped.
+
+.EXAMPLE
+  .\bake.ps1                      # everything with defaults
+.EXAMPLE
+  .\bake.ps1 -Fresh               # also refit palettes and tile set
+.EXAMPLE
+  .\bake.ps1 -Tracer cpu          # render on the CPU (C tracer)
+.EXAMPLE
+  .\bake.ps1 -Setup               # redo the Linux setup (e.g. after a driver update)
+#>
+[CmdletBinding()]
+param(
+  # Re-fit the sample views, palettes and tile set (adds ~3-4 min).
+  [switch]$Fresh,
+  # Throw away a half-finished bake instead of resuming it.
+  [switch]$RestartBake,
+  # Who renders the views: auto (GPU if available), gpu, cpu.
+  [ValidateSet('auto','gpu','cpu')][string]$Tracer = 'auto',
+  # Who fits the tiles: auto, gpu, cpu.
+  [ValidateSet('auto','gpu','cpu')][string]$TileFit = 'auto',
+  # Dither patches a view: fewer = smaller cart, a little less smooth.
+  [ValidateRange(0,360)][int]$MaxB = 64,
+  # Spots rendered to fit palettes and tiles (only with -Fresh or a first run).
+  [ValidateRange(4,400)][int]$SampleSpots = 48,
+  # Where the ROM and previews are copied (Windows folder).
+  [string]$OutDir = (Join-Path $PSScriptRoot 'out'),
+  # The project folder to install from (default: next to this script).
+  [string]$Source = '',
+  # WSL distro (default: your default distro).
+  [string]$Distro = '',
+  # Folder inside WSL for the project.
+  [string]$WslDir = '~/fear',
+  # Run the Linux setup (compiler, Python, CUDA PyTorch) even if it looks done.
+  [switch]$Setup,
+  # Re-copy the whole project into WSL, including the shipped bake inputs.
+  [switch]$Reinstall,
+  # Plain ASCII symbols (for old consoles).
+  [switch]$Ascii,
+  # Don't open the output folder when done.
+  [switch]$NoOpen
+)
+
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$env:WSL_UTF8 = '1'
+
+function Say([string]$msg) { Write-Host ">> $msg" -ForegroundColor Cyan }
+function Note([string]$msg) { Write-Host "   $msg" -ForegroundColor DarkGray }
+function Fail([string]$msg) { Write-Host "!! $msg" -ForegroundColor Red; exit 1 }
+
+$distroArgs = @()
+if ($Distro) { $distroArgs = @('-d', $Distro) }
+# Bash command lines here use single quotes only: Windows PowerShell 5.1 mangles
+# double quotes inside arguments to programs. --exec skips WSL's default shell,
+# which would otherwise re-split the arguments.
+function Wsl([string]$bash) {
+  # run a bash command line in WSL, output to the console; returns the exit code
+  & wsl.exe @distroArgs --exec bash -lc $bash | Out-Host
+  return $LASTEXITCODE
+}
+function WslOut([string]$bash) {
+  # run it and return its output as text (stderr dropped on the Linux side)
+  $o = & wsl.exe @distroArgs --exec bash -lc "$bash 2>/dev/null"
+  return (($o -join "`n") -replace "`0", '').Trim()
+}
+function Q([string]$s) { "'" + ($s -replace "'", "'\''") + "'" }   # bash single-quote
+
+Write-Host ''
+Write-Host ' E1M1 pool room - GPU bake launcher' -ForegroundColor White
+Write-Host ''
+
+# 1. WSL
+Say 'Checking WSL2'
+if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+  Fail 'WSL is not installed. In an admin PowerShell run:  wsl --install -d Ubuntu   then reboot and run this again.'
+}
+$ok = WslOut 'echo ok'
+if ($ok -ne 'ok') {
+  Fail "WSL has no working Linux distro$(if ($Distro) {" named '$Distro'"}). Run:  wsl --install -d Ubuntu"
+}
+$home_ = WslOut 'printf %s $HOME'
+$dir = $WslDir -replace '^~', $home_
+$repo = "$dir/FEAR-Z80-Tactician"
+Note "Linux folder: $repo"
+
+# 2. project into WSL
+if (-not $Source) {
+  $cands = @((Join-Path $PSScriptRoot 'FEAR-Z80-Tactician'), (Join-Path $PSScriptRoot '..\..\..'))
+  foreach ($c in $cands) { if (Test-Path (Join-Path $c 'tools\meshbake\bake_ui.py')) { $Source = $c; break } }
+}
+if (-not $Source -or -not (Test-Path (Join-Path $Source 'tools\meshbake\bake_ui.py'))) {
+  Fail "Can't find the project next to this script. Unzip the whole kit and run bake.bat from its folder, or pass -Source."
+}
+$Source = (Resolve-Path $Source).Path
+$srcW = WslOut ("wslpath -a " + (Q ($Source -replace '\\', '/')))
+$installed = (Wsl ("test -f " + (Q "$repo/tools/meshbake/bake_ui.py"))) -eq 0
+if (-not $installed -or $Reinstall) {
+  Say 'Copying the project into WSL (fast disk for the bake)'
+  $code = Wsl ("mkdir -p " + (Q $repo) + " && cp -a " + (Q "$srcW/.") + " " + (Q "$repo/"))
+  if ($code -ne 0) { Fail 'Copy into WSL failed.' }
+} else {
+  Say 'Refreshing code in WSL (bake data kept)'
+  $parts = @('tools', 'src', 'docs') | Where-Object { Test-Path (Join-Path $Source $_) }
+  foreach ($p in $parts) {
+    $code = Wsl ("cp -a " + (Q "$srcW/$p") + " " + (Q "$repo/"))
+    if ($code -ne 0) { Fail "Refreshing $p failed." }
+  }
+  if ((Wsl ("test -d " + (Q "$repo/.toolchain/gbdk"))) -ne 0 -and (Test-Path (Join-Path $Source '.toolchain'))) {
+    Wsl ("cp -a " + (Q "$srcW/.toolchain") + " " + (Q "$repo/")) | Out-Null
+  }
+}
+Wsl ("chmod +x " + (Q "$repo/.toolchain/gbdk/bin") + "/* " + (Q "$repo/tools/meshbake") + "/*.sh " + (Q "$repo/tools/freeroam") + "/*.sh 2>/dev/null; true") | Out-Null
+
+# 3. Linux setup
+$venvOk = (Wsl "test -x ~/mbvenv/bin/python && ~/mbvenv/bin/python -c 'import numpy, PIL, torch' 2>/dev/null") -eq 0
+if ($Setup -or -not $venvOk) {
+  Say 'One-time Linux setup (compiler, Python, CUDA PyTorch)'
+  $code = Wsl ("bash " + (Q "$repo/tools/meshbake/setup_wsl.sh"))
+  if ($code -ne 0) { Fail 'Setup failed (see above). Fix it and run again, or run with -Setup.' }
+}
+
+# 4. bake
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$OutDir = (Resolve-Path $OutDir).Path
+$outW = WslOut ("wslpath -a " + (Q ($OutDir -replace '\\', '/')))
+if (-not $outW) { Fail "Can't map $OutDir into WSL." }
+$a = @('--tracer', $Tracer, '--tilefit', $TileFit, '--max-b', $MaxB, '--sample-spots', $SampleSpots, '--copy-to', (Q $outW))
+if ($Fresh) { $a += '--fresh' }
+if ($RestartBake) { $a += '--restart-bake' }
+if ($Ascii) { $a += '--ascii' }
+Say 'Baking'
+# straight to the console (not through a pipe), so the live view can redraw
+& wsl.exe @distroArgs --exec bash -lc ("source ~/mbvenv/bin/activate && cd " + (Q $repo) + " && python3 tools/meshbake/bake_ui.py " + ($a -join ' '))
+$code = $LASTEXITCODE
+if ($code -eq 0) {
+  $rom = Join-Path $OutDir 'e1m1_pool_persp.gg'
+  Write-Host ''
+  Write-Host "   ROM:      $rom" -ForegroundColor Green
+  Write-Host "   Previews: $(Join-Path $OutDir 'preview')" -ForegroundColor Green
+  if (-not $NoOpen) { Start-Process explorer.exe $OutDir }
+  exit 0
+} elseif ($code -eq 130) {
+  Write-Host '   Stopped. Run bake.bat again to carry on.' -ForegroundColor Yellow
+  exit 130
+} else {
+  exit $code
+}

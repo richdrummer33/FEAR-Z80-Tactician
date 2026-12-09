@@ -19,7 +19,49 @@ The bake has two halves, and on this branch both run on the GPU:
   when torch sees it). The output is the same as the numpy path; only float
   ties differ, under 0.01% of cells.
 
-## One-time setup (Windows 10/11 + WSL2 Ubuntu)
+## Quick start on Windows: `bake.bat`
+
+The kit has `bake.bat` and `bake.ps1` at the top (they're also in
+`tools/meshbake/windows/`). Unzip the kit anywhere on Windows and double-click
+`bake.bat`. It does the rest:
+
+1. Checks that WSL2 has a Linux distro. If it doesn't, it tells you to run
+   `wsl --install -d Ubuntu` and reboot.
+2. Copies the project into WSL (`~/fear`) for fast disk. Later runs refresh
+   only the code and keep your bake data.
+3. First run only: installs gcc, a Python venv and CUDA PyTorch
+   (`tools/meshbake/setup_wsl.sh`). This asks for your Linux password once
+   and downloads ~2.5 GB.
+4. Runs the bake with a live view: every stage listed with ✔ / spinner /
+   pending, the running stage's sub-step ("step 2/5 · k-means over 200000
+   tiles"), its counts and bar with time left, and a total bar with elapsed
+   and time left. Full tool output goes to `bake_ui.log`.
+5. Copies the ROM and previews to `out\` next to `bake.bat` and opens it.
+
+Ctrl-C stops it. Run it again and the bake resumes from its last checkpoint.
+
+Options (`bake.bat -Help` lists them all):
+
+| option | default | what |
+|---|---|---|
+| `-Fresh` | off | also re-fit sample views, palettes and the tile set |
+| `-RestartBake` | off | throw away a half-done bake instead of resuming |
+| `-Tracer auto/gpu/cpu` | auto | who renders the views |
+| `-TileFit auto/gpu/cpu` | auto | who fits the tiles |
+| `-MaxB N` | 64 | dither patches a view (fewer = smaller cart) |
+| `-SampleSpots N` | 48 | spots used to fit palettes/tiles (with -Fresh) |
+| `-OutDir PATH` | `.\out` | where the ROM and previews land |
+| `-Setup` | off | redo the Linux setup (e.g. after a driver update) |
+| `-Reinstall` | off | re-copy the whole kit into WSL, data included |
+| `-Distro NAME` | default | which WSL distro |
+| `-Ascii` | off | plain symbols for old consoles |
+| `-NoOpen` | off | don't open the output folder |
+
+e.g. `bake.bat -Fresh -MaxB 48`
+
+Inside WSL the same view runs with `python3 tools/meshbake/bake_ui.py --help`.
+
+## Manual setup (Windows 10/11 + WSL2 Ubuntu)
 
 The scripts are bash and the Game Gear compiler (GBDK) in the package is a
 Linux build, so use WSL2. CUDA works there with the normal Windows NVIDIA

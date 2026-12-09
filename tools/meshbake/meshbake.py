@@ -42,6 +42,7 @@ ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "freeroam"))
 sys.path.insert(0, os.path.join(HERE, "..", "panobake"))
 import vocab_probe as vp  # noqa: E402
+from progress import step, report  # noqa: E402
 import pack_pano as pp  # noqa: E402
 
 W, H = 160, 144
@@ -231,6 +232,7 @@ def torch_tracer(soup, cfg, extra, want):
     key = (soup, tuple(args), str(dev))
     if key not in _TT:
         import torch_trace
+        step("light cache on the CPU (C tracer), then scene to the GPU")
         t0 = time.time()
         _TT[key] = torch_trace.TorchTracer(soup, args, cfg["focal"], W, H, cfg["headings"], dev,
                                            c_tracer=tracer_bin())
@@ -278,10 +280,14 @@ def sample(o):
     arr = np.zeros((len(sel) * hd, H, W, 3), np.uint8)
     ids = np.zeros(len(sel) * hd, np.int64)
     t0 = time.time()
+    step("light cache + tracer start-up")
     for n, (k, h, img) in enumerate(stream_views(o.soup, cfg, sel, os.path.join(o.out, "sample_nodes.txt"),
                                                     tracer=o.tracer)):
+        if n == 0:
+            step("rendering %d sample views (%d spots x %d headings)" % (len(arr), len(sel), hd))
         arr[n] = img
         ids[n] = k * hd + h
+        report(n + 1, len(arr), "spot %d / %d" % (n // hd + 1, len(sel)))
     np.save(os.path.join(o.out, "sample.npy"), arr)
     np.save(os.path.join(o.out, "sample_ids.npy"), ids)
     print(json.dumps({"sample_nodes": len(sel), "views": len(arr), "seconds": round(time.time() - t0, 1)}))
@@ -296,6 +302,7 @@ def set_palettes(out):
 
 
 def palette(o):
+    step("reading sample views")
     arr = np.load(os.path.join(o.out, "sample.npy"), mmap_mode="r")
     rng = np.random.default_rng(1)
     pick = rng.choice(len(arr), min(len(arr), 600), replace=False)
@@ -303,6 +310,7 @@ def palette(o):
     cells = imgs.reshape(len(imgs), 18, 8, 20, 8, 3).transpose(0, 1, 3, 2, 4, 5).reshape(-1, 64, 3)
     lab = pp.to_lab(cells.astype(np.float64)).astype(np.float32)
     pals = pp.solve_palettes(lab, 6, rng)
+    step("neutral highlights, white sun, sort")
     rgb = [pp.snap_rgb(p).astype(int) for p in pals]
     # Highlights neutral, and a white for the sun disc: the sky and the sun
     # are a few cells of the sample, so k-means otherwise tints them (a pink
@@ -326,7 +334,7 @@ def palette(o):
     cram = [int((b << 8) | (g << 4) | r) for p in rgb for r, g, b in p]
     json.dump({"rgb15": [r.tolist() for r in rgb], "cram": cram},
               open(os.path.join(o.out, "palettes.json"), "w"), indent=1)
-    print("palettes:", [[tuple(c) for c in r] for r in rgb])
+    print("palettes:", [[tuple(int(x) for x in c) for c in r] for r in rgb])
 
 
 def truth_features(imgs):
@@ -377,9 +385,12 @@ def train(o):
     rng = np.random.default_rng(2)
     pick = np.sort(rng.choice(len(arr), min(len(arr), o.views), replace=False))
     keys = []
+    step("A/B dither keys for %d views" % len(pick))
     for a in range(0, len(pick), 200):
         ka, kb = phases(truth_features(arr[pick[a:a + 200]]))
         keys += [ka, kb]
+        report(min(a + 200, len(pick)), len(pick))
+    step("counting distinct tiles")
     key = np.concatenate(keys)
     uniq, cnt = np.unique(key, axis=0, return_counts=True)
     flat = (uniq[:, 1:] == uniq[:, 1:2]).all(1)
@@ -550,6 +561,8 @@ def bake(o):
     t0 = time.time()
     batch, bid = [], []
     nd = done
+    step("light cache + tracer start-up")
+    first = True
 
     def flush():
         nonlocal batch, bid
@@ -564,6 +577,11 @@ def bake(o):
     for k, h, img in stream_views(o.soup, cfg, todo, os.path.join(o.out, "bake_nodes.txt"),
                                   tracer=o.tracer):
         v = k * hd + h
+        if first:
+            first = False
+            step("tracing + tile-fitting, %d headings a spot%s" % (
+                hd, " (resumed at spot %d)" % (done + 1) if done else ""))
+            t0 = time.time()
         if v in keep_truth:
             Image.fromarray(img).save(os.path.join(tdir, "view-%07d.png" % v))
         batch.append(img)
@@ -572,6 +590,9 @@ def bake(o):
             flush()
         if h == hd - 1:
             nd += 1
+            el = time.time() - t0
+            rate = (nd - done) * hd / max(el, 1e-6)
+            report(nd, len(nodes), "spot %d / %d  ·  %.0f views/s" % (nd, len(nodes), rate))
             if nd % 25 == 0 or nd == len(nodes):
                 flush()
                 LA.flush()
@@ -624,7 +645,9 @@ def preview(o):
     pdir = os.path.join(o.out, "preview")
     os.makedirs(pdir, exist_ok=True)
     rows = []
-    for v in o.views:
+    step("drawing %d preview views" % len(o.views))
+    for n_, v in enumerate(o.views):
+        report(n_, len(o.views))
         a = render_words(LA[v], vocab, prgb)
         b = render_words(LB[v], vocab, prgb)
         avg = ((a.astype(np.uint16) + b) // 2).astype(np.uint8)

@@ -104,6 +104,11 @@ def nearest(x, cand, chunk=8192):
 
 def train(x, w, k, iters, rnd):
     """Weighted k-means with flip-invariant assignment; returns medoid rows."""
+    try:
+        from progress import step, report
+    except ImportError:
+        step = report = lambda *a, **k: None
+    step("seeding %d tile centres (k-means++)" % k)
     # k-means++ seeding on a weighted sample
     s = rnd.choice(len(x), size=min(len(x), 20000), replace=False, p=w / w.sum())
     xs = x[s]
@@ -112,8 +117,11 @@ def train(x, w, k, iters, rnd):
     for _ in range(1, k):
         c.append(xs[rnd.choice(len(xs), p=d / d.sum())])
         d = np.minimum(d, ((xs - c[-1]) ** 2).sum(1))
+        report(len(c), k)
     c = np.array(c, np.float32)
-    for _ in range(iters):
+    step("k-means over %d tiles, %d passes" % (len(x), iters))
+    for it in range(iters):
+        report(it, iters, "pass %d / %d" % (it + 1, iters))
         cand = np.concatenate([flip(c, f) for f in range(4)])
         i, _ = nearest(x, cand)
         kk, ff = i % k, i // k
@@ -129,6 +137,8 @@ def train(x, w, k, iters, rnd):
         if len(dead):           # reseed dead centres on the worst-fit tiles
             _, dd = nearest(x, np.concatenate([flip(c, f) for f in range(4)]))
             c[dead] = x[np.argsort(-dd * w)[:len(dead)]]
+    report(iters, iters)
+    step("picking real tiles (medoids)")
     # medoids: the real tile (in its matching flip) nearest each centre
     cand = np.concatenate([flip(c, f) for f in range(4)])
     i, _ = nearest(x, cand)

@@ -134,6 +134,11 @@ def solve_palettes(cells, iters, rng):
     then each half refitted by k-means over its own cells, on the GG grid."""
     sample = cells[rng.choice(len(cells), min(len(cells), 3000), replace=False)].astype(np.float64)
     px = cells[rng.choice(len(cells), min(len(cells), 6000), replace=False)].reshape(-1, 3).astype(np.float64)
+    try:
+        from progress import step, report
+    except ImportError:
+        step = report = lambda *a, **k: None
+    step("32-colour k-means")
     c32 = kmeans(px, 32, 15, rng, init=kmeanspp(px, 32, rng))
     c32 = snap(c32)[1]
     d = ((sample[:, :, None, :] - c32[None, None]) ** 2 * WEIGHT).sum(-1)     # (S,64,32)
@@ -146,7 +151,9 @@ def solve_palettes(cells, iters, rng):
     mask = np.zeros(32, bool)
     mask[order[1::2]] = True          # start: alternate by lightness
     best = cost(mask)
+    step("splitting 32 colours into two palettes of 16")
     for it in range(iters):
+        report(it, iters, "swap pass %d / %d" % (it + 1, iters))
         improved = False
         for i in range(32):
             if mask[i]:
@@ -165,7 +172,9 @@ def solve_palettes(cells, iters, rng):
             break
     pals = [c32[~mask], c32[mask]]
     keep = (assign(sample, pals)[1].mean(), [p.copy() for p in pals])
-    for _ in range(3):
+    step("refitting each palette")
+    for r_ in range(3):
+        report(r_, 3, "refit %d / 3" % (r_ + 1))
         lab, e = assign(sample, pals)
         for p in range(2):
             ppx = sample[lab == p].reshape(-1, 3)
