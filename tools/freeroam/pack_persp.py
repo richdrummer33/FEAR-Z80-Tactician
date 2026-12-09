@@ -191,6 +191,7 @@ def main():
     for i_, ops in enumerate(allops):
         streams.append(encode(ops, short))
         report(i_ + 1, len(allops))
+    a_lens = np.array([len(s) for s in streams], np.int32)
     nbs = []
     if layb is not None:
         step("dither patch lists (B table)")
@@ -241,6 +242,13 @@ def main():
         vbanks.append(bytes(cur) + b"\xff" * (BANK - len(cur)))
     sig_bank = max(view_bank + len(vbanks), 256)
     end_bank = sig_bank + 1
+    if end_bank > 4096:
+        # what a fit needs (tools/meshbake/bake_ui.py picks the dither cap
+        # from it): each view's A stream size and the first free view bank
+        os.makedirs(a.out, exist_ok=True)
+        np.save(os.path.join(a.out, "fit_a_lens.npy"), a_lens)
+        json.dump({"view_bank": view_bank, "last_bank": 4095, "bank": BANK},
+                  open(os.path.join(a.out, "fit.json"), "w"))
     assert end_bank <= 4096, "data exceeds 64 MiB: %d banks" % end_bank
     os.makedirs(a.out, exist_ok=True)
     with open(os.path.join(a.out, "fr_data.bin"), "wb") as f:

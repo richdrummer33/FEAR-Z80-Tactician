@@ -690,8 +690,11 @@ def trim_b(o):
         d = np.zeros(la.shape, np.float32)
         r, c = np.nonzero(diff)
         d[r, c] = ((feat(la[r, c]) - feat(lb[r, c])) ** 2).sum(1)
-        thr = -np.sort(-d, 1)[:, o.max_b - 1:o.max_b]          # n-th largest per view
-        drop = diff & ((d < thr) | ((d == thr) & (np.cumsum(d == thr, 1) > 1)))
+        if o.max_b <= 0:
+            drop = diff
+        else:
+            thr = -np.sort(-d, 1)[:, o.max_b - 1:o.max_b]      # n-th largest per view
+            drop = diff & ((d < thr) | ((d == thr) & (np.cumsum(d == thr, 1) > 1)))
         n = diff.sum(1) - drop.sum(1)
         over = np.nonzero(n > o.max_b)[0]
         for k in over:                                          # ties: exact cut

@@ -365,6 +365,47 @@ def check_env(st, o, ui):
 
 
 # ----------------------------------------------------------------------------
+# fitting the cart: the most dither patches a view that still fit 64 MiB
+
+def fit_cap(out, margin_banks=2):
+    """After pack_persp overflowed (it leaves pack/fit.json and each view's A
+    stream size), find the largest per-view B patch cap whose views still fit
+    the banks left, by laying the banks out as pack_persp does (each view is
+    A + 1 count byte + 3 bytes a patch, views never split across banks)."""
+    import numpy as np
+    info = json.load(open(os.path.join(out, "pack", "fit.json")))
+    a = np.load(os.path.join(out, "pack", "fit_a_lens.npy")).astype(np.int64)
+    LA = np.load(os.path.join(out, "layouts.npy"), mmap_mode="r")
+    fb = os.path.join(out, "layouts_b_full.npy")
+    LB = np.load(fb if os.path.exists(fb) else os.path.join(out, "layouts_b.npy"), mmap_mode="r")
+    n = np.concatenate([(np.asarray(LA[i:i + 8192]) != np.asarray(LB[i:i + 8192])).sum(1)
+                        for i in range(0, len(LA), 8192)]).astype(np.int64)
+    room = info["last_bank"] - info["view_bank"] - margin_banks
+    bank = info["bank"]
+
+    def banks(cap):
+        sizes = (a + 1 + 3 * np.minimum(n, cap)).tolist()
+        nb, cur = 0, 0
+        for z in sizes:
+            if cur + z > bank:
+                nb += 1
+                cur = 0
+            cur += z
+        return nb + (1 if cur else 0)
+    if banks(0) > room:
+        raise RuntimeError("even with no dither the views need %d banks of %d: the A frames alone are "
+                           "too big for 64 MiB" % (banks(0), room))
+    lo, hi = 0, int(n.max())
+    while lo < hi:                       # largest cap that fits
+        mid = (lo + hi + 1) // 2
+        if banks(mid) <= room:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo, float(np.minimum(n, lo).mean()), float(n.mean())
+
+
+# ----------------------------------------------------------------------------
 
 def main():
     ap = argparse.ArgumentParser(description="E1M1 pool-room bake with live progress.",
@@ -496,17 +537,22 @@ def main():
             cmd = [sys.executable, "-u", "tools/freeroam/pack_persp.py", "-", os.path.join(out, "palettes.json"),
                    out, out, os.path.join(out, "pack"), "--start", "-780", "-3232", "180",
                    "--walk", "128", "--strafe", "96", "--turn", "2", "--sprint", "2"]
-            try:
-                run.run(st, cmd)
-            except RuntimeError as e:
-                if "exceeds 64 MiB" not in str(e):
-                    raise
-                st.plan = st.plan + [("over 64 MiB", 0.0)]
-                st.start_sub("over 64 MiB: trimming dither to 48 patches a view, packing again")
-                st.base = 0.0
-                run.run(st, MB + ["trim-b", out, "--max-b", "48"])
-                run.run(st, cmd)
-                st.note = "dither trimmed to 48/view"
+            margin = 2
+            for attempt in range(4):
+                try:
+                    run.run(st, cmd)
+                    break
+                except RuntimeError as e:
+                    if "exceeds 64 MiB" not in str(e) or attempt == 3:
+                        raise
+                st.start_sub("over 64 MiB: working out how much dither fits")
+                cap, mean_after, mean_before = fit_cap(out, margin)
+                st.start_sub("trimming dither to %d patches a view (%.0f -> %.0f on average)" % (
+                    cap, mean_before, mean_after))
+                run.run(st, MB + ["trim-b", out, "--max-b", str(cap)])
+                st.note = "dither cut to %d/view to fit" % cap
+                st.base, st.sub = 0.0, ""          # the pack's own steps run again
+                margin += 4                        # if it still misses, leave more slack
             sz = os.path.getsize(os.path.join(out, "pack", "fr_data.bin"))
             st.note = ("%.1f MiB  " % (sz / 2 ** 20)) + st.note
         go("pack", do_pack)
