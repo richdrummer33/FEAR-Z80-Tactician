@@ -149,7 +149,7 @@ def main():
     ap.add_argument("--strafe", type=float, default=6.0, help="world units / s")
     ap.add_argument("--turn", type=float, default=2.0, help="1/512 turns / frame")
     ap.add_argument("--ramp", type=int, default=10, help="frames to full speed")
-    ap.add_argument("--sprint", type=float, default=2.0, help="speed factor with Start held")
+    ap.add_argument("--sprint", type=float, default=2.0, help="speed factor while sprint is on (Start toggles it)")
     ap.add_argument("--step-px", type=float, default=0.5,
                     help="steps: screen px the content moves per world unit of eye height")
     ap.add_argument("--step-subf", type=int, default=3,

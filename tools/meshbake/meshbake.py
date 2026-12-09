@@ -374,8 +374,35 @@ def train(o):
 # --------------------------------------------------------------------------
 # streamed pair-snap
 
+def keep_top(use, gain, max_b):
+    """Per view (row), keep only the max_b used cells with the most gain."""
+    g = np.where(use, gain, -np.inf)
+    order = np.argsort(-g, 1, kind="stable")
+    rank = np.empty_like(order)
+    np.put_along_axis(rank, order, np.arange(use.shape[1])[None].repeat(len(use), 0), 1)
+    return use & (rank < max_b)
+
+
+def pick_device(want):
+    """"cpu" -> None (numpy); "cuda"/"auto" -> a torch device when there is
+    one. auto falls back to numpy quietly; cuda insists."""
+    if want == "cpu":
+        return None
+    try:
+        import torch
+    except ImportError:
+        if want == "auto":
+            return None
+        sys.exit("--device %s: PyTorch is not installed (see tools/meshbake/LOCAL_GPU.md)" % want)
+    if want == "auto":
+        return torch.device("cuda") if torch.cuda.is_available() else None
+    if want.startswith("cuda") and not torch.cuda.is_available():
+        sys.exit("--device %s: torch sees no CUDA GPU" % want)
+    return torch.device(want)
+
+
 class PairSnap:
-    def __init__(self, out, gain, max_b):
+    def __init__(self, out, gain, max_b, device=None):
         set_palettes(out)
         self.vocab = np.load(os.path.join(out, "vocab.npy"))
         self.K = len(self.vocab)
@@ -383,6 +410,54 @@ class PairSnap:
         VF = vp.features(self.vocab[:, 0], self.vocab[:, 1:])
         self.cand = np.concatenate([vp.flip(VF, f) for f in range(4)]).astype(np.float32)
         self.gain, self.max_b = gain, max_b
+        self.dev = device
+        if device is not None:
+            self._torch_init()
+
+    # -- torch path (GPU): same maths as run(), everything stays on device --
+    def _torch_init(self):
+        import torch
+        self.torch = torch
+        d = self.dev
+        self.tc = torch.from_numpy(self.cand).to(d)
+        self.tcn = (self.tc * self.tc).sum(1)
+        self.twords = torch.from_numpy(self.word(np.arange(4 * self.K)).astype(np.int32)).to(d)
+        self.tluma = torch.from_numpy(LUMA).to(d)
+
+    def _tnear(self, x):
+        d = self.tcn[None, :] - 2.0 * (x @ self.tc.T)
+        dm, i = d.min(1)
+        return i, (dm + (x * x).sum(1)).clamp_min(0)
+
+    def _run_torch(self, imgs):
+        torch = self.torch
+        n = len(imgs)
+        x = torch.from_numpy(np.array(imgs, copy=True)).to(self.dev, non_blocking=True)
+        rgb = x.reshape(n, 18, 8, 20, 8, 3).permute(0, 1, 3, 2, 4, 5).reshape(n * 360, 64, 3)
+        rgb = rgb.float() * (1.0 / 17.0)
+        y = rgb @ self.tluma
+        T = torch.stack([y, 0.5 * (rgb[..., 0] - y), 0.5 * (rgb[..., 2] - y)], 2).reshape(n * 360, 192)
+        c = self.tc
+        s1, d1 = self._tnear(T)
+        a, _ = self._tnear(2 * T - c[s1])
+        b = a
+        a, _ = self._tnear(2 * T - c[b])
+        b, _ = self._tnear(2 * T - c[a])
+        dp = (((c[a] + c[b]) * 0.5 - T) ** 2).sum(1)
+        e1 = (d1 / 64.0).reshape(n, 360)
+        ep = (dp / 64.0).reshape(n, 360)
+        gain = e1 - ep
+        use = gain >= self.gain
+        g = torch.where(use, gain, torch.full_like(gain, -float("inf")))
+        order = torch.argsort(-g, dim=1, stable=True)
+        rank = torch.empty_like(order)
+        rank.scatter_(1, order, torch.arange(360, device=self.dev).expand(n, 360).contiguous())
+        use &= rank < self.max_b
+        wa = torch.where(use, self.twords[a].reshape(n, 360), self.twords[s1].reshape(n, 360))
+        wb = torch.where(use, self.twords[b].reshape(n, 360), wa)
+        pe = torch.where(use, ep, e1).mean(1)
+        out = [t.cpu().numpy() for t in (wa, wb, e1.mean(1), pe, use.sum(1))]
+        return out[0].astype(np.uint16), out[1].astype(np.uint16), out[2], out[3], out[4]
 
     def word(self, ci):
         slot, f = ci % self.K, ci // self.K
@@ -391,6 +466,8 @@ class PairSnap:
 
     def run(self, imgs):
         """(n,H,W,3) uint8 -> A words (n,360), B words, single err, pair err."""
+        if self.dev is not None:
+            return self._run_torch(imgs)
         n = len(imgs)
         T = truth_features(imgs)
         cand = self.cand
@@ -403,11 +480,7 @@ class PairSnap:
         e1 = (d1 / 64.0).reshape(n, 360)
         ep = (dp / 64.0).reshape(n, 360)
         gain = e1 - ep
-        use = gain >= self.gain
-        for k in range(n):
-            idx = np.nonzero(use[k])[0]
-            if len(idx) > self.max_b:
-                use[k, idx[np.argsort(gain[k, idx])[:len(idx) - self.max_b]]] = False
+        use = keep_top(gain >= self.gain, gain, self.max_b)
         wa = np.where(use, self.word(a).reshape(n, 360), self.word(s1).reshape(n, 360))
         wb = np.where(use, self.word(b).reshape(n, 360), wa)
         return wa, wb, e1.mean(1), np.where(use, ep, e1).mean(1), use.sum(1)
@@ -418,7 +491,9 @@ def bake(o):
     nodes = load_nodes(o.out)
     hd = cfg["headings"]
     nv = len(nodes) * hd
-    ps = PairSnap(o.out, o.gain, o.max_b)
+    dev = pick_device(o.device)
+    print("pair-snap on", dev if dev is not None else "cpu (numpy)", flush=True)
+    ps = PairSnap(o.out, o.gain, o.max_b, dev)
     pa, pb = os.path.join(o.out, "layouts.npy"), os.path.join(o.out, "layouts_b.npy")
     prog = os.path.join(o.out, "bake_progress.json")
     done = 0
@@ -589,6 +664,7 @@ def main():
     s.add_argument("--batch", type=int, default=64)
     s.add_argument("--limit", type=int, default=0, help="nodes this run (0 = all left)")
     s.add_argument("--keep-truth", type=int, nargs="*", help="view ids whose truth PNG to keep")
+    s.add_argument("--device", default="auto", help="pair-snap on: auto (CUDA if torch sees one), cpu, cuda, cuda:N")
     s = sub.add_parser("trim-b"); s.add_argument("out"); s.add_argument("--max-b", type=int, default=64)
     s = sub.add_parser("preview"); s.add_argument("out"); s.add_argument("views", type=int, nargs="+")
     s.add_argument("--name", default="sheet.png")
