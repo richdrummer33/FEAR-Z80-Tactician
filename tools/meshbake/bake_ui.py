@@ -568,7 +568,7 @@ def main():
             cmd = [sys.executable, "-u", "tools/freeroam/pack_persp.py", "-", os.path.join(out, "palettes.json"),
                    out, out, os.path.join(out, "pack"), "--cart-mib", str(cart),
                    "--start", str(cfg["start"][0]), str(-cfg["start"][1]), str(cfg["start"][2]),
-                   "--walk", "128", "--strafe", "96", "--turn", "2", "--sprint", "2"]
+                   "--walk", "128", "--strafe", "96", "--turn", "2.6", "--sprint", "2"]
             margin = 2
             for attempt in range(4):
                 try:
