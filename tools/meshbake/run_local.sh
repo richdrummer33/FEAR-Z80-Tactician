@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Local (desktop) run of the E1M1 pool-room bake: bake -> pack -> GG-X ROM.
-# Pair-snap runs on the GPU when PyTorch sees CUDA (--device auto), else numpy.
+# Tracing and pair-snap run on the GPU when PyTorch sees CUDA (auto), else on
+# the CPU (C tracer, numpy pair-snap).
 # See tools/meshbake/LOCAL_GPU.md.
 #
 # Usage: tools/meshbake/run_local.sh [OUT_DIR] [--fresh] [--device auto|cpu|cuda]
+#                                    [--tracer auto|c|torch]
 #   OUT_DIR   default build/meshbake/pool4 (the package ships its lattice,
 #             palettes and tile set there, so only the bake itself runs)
 #   --fresh   redo sample, palette and tile training too (+3-4 min)
@@ -11,11 +13,12 @@
 # 25-node checkpoint.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-P=build/meshbake/pool4; FRESH=0; DEV=auto
+P=build/meshbake/pool4; FRESH=0; DEV=auto; TR=auto
 while [ $# -gt 0 ]; do
   case $1 in
     --fresh) FRESH=1;;
     --device) DEV=$2; shift;;
+    --tracer) TR=$2; shift;;
     *) P=$1;;
   esac; shift
 done
@@ -29,14 +32,14 @@ stamp() { echo "[$(( $(date +%s) - T0 ))s] $*"; }
 mkdir -p "$P"
 if [ ! -f "$P/lattice.json" ]; then stamp lattice; $MB lattice "$SOUP" $CFG "$P"; fi
 if [ $FRESH = 1 ] || [ ! -f "$P/palettes.json" ]; then
-  stamp sample;  $MB sample "$SOUP" $CFG "$P" --nodes 48 2>&1 | grep -v "^light cache"
+  stamp sample;  $MB sample "$SOUP" $CFG "$P" --nodes 48 --tracer $TR 2>&1 | grep -v "^light cache"
   stamp palette; $MB palette "$P"
 fi
 if [ $FRESH = 1 ] || [ ! -f "$P/vocab.npy" ]; then stamp train; $MB train "$P" --k 384; fi
 
 START=$(python3 -c "import json;print(json.load(open('$P/lattice.json'))['start_node']*64)")
-stamp "bake (device $DEV)"
-$MB bake "$SOUP" $CFG "$P" --device "$DEV" --max-b 64 --batch 256 \
+stamp "bake (tracer $TR, pair-snap $DEV)"
+$MB bake "$SOUP" $CFG "$P" --tracer "$TR" --device "$DEV" --max-b 64 --batch 256 \
   --keep-truth $(seq $START $((START+63))) 2>&1 | grep -v "^light cache"
 stamp preview; $MB preview "$P" $(seq $START 8 $((START+63)))
 

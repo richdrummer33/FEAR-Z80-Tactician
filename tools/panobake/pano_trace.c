@@ -51,6 +51,7 @@
  *   -matsun i:k,...        sun gain per material (a dark carpet that should glow)
  *   -matsat i:s,...        saturation per material (overrides -sat)
  *   -tone lift,shoulder    lift the darks (toe), roll off highs above shoulder
+ *   -lcdump FILE           write the light cache (for the GPU tracer) and exit
  */
 #define _GNU_SOURCE
 #include <math.h>
@@ -475,7 +476,7 @@ static void parse3(const char *s, float *o) { if (sscanf(s, "%f,%f,%f", &o[0], &
 int main(int argc, char **argv) {
     if (argc < 4) die("usage: pano_trace SOUP NODES OUTDIR [options]");
     int W = 640, H = 152, SS = 2, headings = 0;
-    const char *skymats = NULL, *skyfile = NULL, *matsun = NULL, *matsat = NULL;
+    const char *skymats = NULL, *skyfile = NULL, *matsun = NULL, *matsat = NULL, *lcdump = NULL;
     float planar = 0;
     float az = -20, el = 24;
     for (int i = 4; i < argc; ++i) {
@@ -502,6 +503,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(o, "-mip")) { g_mip = 1; g_mip_bias = (float)atof(v); }
         else if (!strcmp(o, "-sunrange")) g_sun_range = (float)atof(v);
         else if (!strcmp(o, "-lcache")) g_lc_texel = (float)atof(v);
+        else if (!strcmp(o, "-lcdump")) lcdump = v;
         else if (!strcmp(o, "-lcfocus")) { if (sscanf(v, "%f,%f,%f", &g_lc_cx, &g_lc_cy, &g_lc_r) != 3) die("-lcfocus"); }
         else if (!strcmp(o, "-headings")) headings = atoi(v);
         else if (!strcmp(o, "-sun")) { if (sscanf(v, "%f,%f,%f", &az, &el, &g_sun_k) < 2) die("-sun"); }
@@ -560,6 +562,20 @@ int main(int argc, char **argv) {
     build(0, (int)g_ntri);
     link_right();
     if (g_lc_texel > 0) lcache_build();
+    if (lcdump) {   /* the light cache for the GPU tracer (meshbake/torch_trace.py), then stop:
+                     * "LCACHE1\0", u32 ntri, i32 n[ntri] (0: none), then per
+                     * triangle with n > 0: 2 faces x (n+1)^2 x {ambient*AO, sun} f32 */
+        if (!g_lc) die("-lcdump needs -lcache");
+        FILE *df = fopen(lcdump, "wb");
+        if (!df) die("-lcdump: open");
+        fwrite("LCACHE1\0", 1, 8, df);
+        fwrite(&g_ntri, 4, 1, df);
+        for (uint32_t i = 0; i < g_ntri; ++i) { int32_t n = g_lc[i] ? g_lc_n[i] : 0; fwrite(&n, 4, 1, df); }
+        for (uint32_t i = 0; i < g_ntri; ++i)
+            if (g_lc[i]) fwrite(g_lc[i], sizeof(float), (size_t)2 * (g_lc_n[i] + 1) * (g_lc_n[i] + 1) * 2, df);
+        fclose(df);
+        return 0;
+    }
     FILE *nf = fopen(argv[2], "r");
     if (!nf) die("nodes");
     if (planar > 0) {

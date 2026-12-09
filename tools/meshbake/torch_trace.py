@@ -1,0 +1,430 @@
+"""GPU (PyTorch) version of pano_trace's planar views, for the mesh bake.
+
+Same output as `pano_trace SOUP NODES - -planar F -headings N ...` up to
+float rounding (a few texels on a mip or triangle edge, a level or two of
+0..255; see compare() below). The C tracer still builds the per-triangle
+light cache (-lcdump, a few seconds), because those are many short shadow
+and AO rays; this module does the part that costs: one primary ray per
+supersample for every heading of a node, and all the shading.
+
+Visibility is found by rasterising rather than walking a BVH, which suits
+torch: every triangle is clipped to the near plane and bounded in each of a
+node's views; each (triangle, sample) pair in its bounds gets the exact
+Moller-Trumbore ray test of pano_trace.c; the nearest hit per sample wins
+through one scatter-min over (distance bits << 32 | triangle). Shading then
+runs per sample: texture (nearest texel of the footprint's mip level), light
+cache (bilinear), sky image with the sun disc and glow, log fog, linear haze,
+camera-distance light, saturation, then the 2x2 average and the tone curve.
+
+Options read from the trace args (the rest go to the C light cache build):
+  -ss -sun -sunpow -suncol -ambcol -exposure -gamma -sat -matsun -matsat
+  -skymat -sky -skyv -skyyaw -skyk -sunsize -fog -fogcol -fogsky -linfog
+  -linfogcol -mip -camlight -tone -lcache (required)
+"""
+import math
+import os
+import struct
+import subprocess
+import tempfile
+
+import numpy as np
+import torch
+
+PI = math.pi
+
+
+def parse_args(args):
+    o = {"ss": 2, "sun": [-20.0, 24.0, 1.2], "sunpow": 1.0, "suncol": [1.0, 0.86, 0.66],
+         "ambcol": [0.92, 0.95, 1.0], "fogcol": [0.07, 0.065, 0.06], "fog": [160.0, 1400.0],
+         "exposure": 1.0, "gamma": 1.0, "sat": 1.0, "matsun": {}, "matsat": {}, "skymat": [],
+         "sky": None, "skyv": [0.5, 180.0], "skyyaw": 0.0, "skyk": 1.0, "sunsize": [1.6, 0.6],
+         "fogsky": 0, "linfog": [0.0, 0.0, 0.0], "linfogcol": [0.62, 0.50, 0.38], "mip": None,
+         "camlight": [0.0, 1.0, 0], "tone": [0.0, 1.0], "lcache": 0.0}
+    fl = lambda v: [float(x) for x in v.split(",")]
+    i = 0
+    while i < len(args):
+        k, v = args[i].lstrip("-"), args[i + 1]
+        i += 2
+        if k in ("sun",):
+            s = fl(v); o["sun"] = s + o["sun"][len(s):]
+        elif k in ("suncol", "ambcol", "fogcol", "linfogcol", "fog", "skyv", "sunsize", "linfog", "tone"):
+            o[k] = fl(v)
+        elif k == "camlight":
+            a = v.split(","); o[k] = [float(a[0]), float(a[1]), int(a[2])]
+        elif k in ("ss", "fogsky"):
+            o[k] = int(v)
+        elif k in ("sunpow", "exposure", "gamma", "sat", "skyyaw", "skyk", "lcache"):
+            o[k] = float(v)
+        elif k == "mip":
+            o[k] = float(v)
+        elif k in ("matsun", "matsat"):
+            o[k] = {int(a.split(":")[0]): float(a.split(":")[1]) for a in v.split(",")}
+        elif k == "skymat":
+            o[k] = [int(a) for a in v.split(",")]
+        elif k == "sky":
+            o[k] = v
+        # -ao -sunrange -lcfocus -w -h -planar -headings: C side / fixed here
+    return o
+
+
+def read_soup(path):
+    b = open(path, "rb").read()
+    assert b[:6] == b"PSOUP1"
+    nmat, ntri = struct.unpack_from("<II", b, 8)
+    off, mats = 16, []
+    for _ in range(nmat):
+        amb, fb, w, h = struct.unpack_from("<fIII", b, off)
+        rgb = np.frombuffer(b, np.uint8, w * h * 3, off + 16).reshape(h, w, 3)
+        mats.append((amb, fb, w, h, rgb))
+        off += 16 + w * h * 3
+    t = np.frombuffer(b, np.dtype([("p", "<f4", 9), ("uv", "<f4", 6), ("m", "<u4")]), ntri, off)
+    m = np.minimum(t["m"].astype(np.int64), nmat - 1)
+    return mats, t["p"].reshape(-1, 3, 3).copy(), t["uv"].reshape(-1, 6).copy(), m
+
+
+def read_lcache(path, ntri):
+    b = open(path, "rb").read()
+    assert b[:8] == b"LCACHE1\0"
+    assert struct.unpack_from("<I", b, 8)[0] == ntri
+    n = np.frombuffer(b, np.int32, ntri, 12).astype(np.int64)
+    data = np.frombuffer(b, np.float32, offset=12 + 4 * ntri)
+    size = np.where(n > 0, 2 * (n + 1) ** 2 * 2, 0)
+    off = np.concatenate([[0], np.cumsum(size)[:-1]])
+    assert size.sum() == len(data)
+    return n, off, data
+
+
+def build_mips(rgb):
+    """pano_trace.c build_mips: 2x2 box chain, odd edges dropped."""
+    lv = [rgb.astype(np.float32) / 255.0]
+    while (lv[-1].shape[0] > 1 or lv[-1].shape[1] > 1) and len(lv) < 16:
+        s = lv[-1]
+        h, w = s.shape[:2]
+        nh, nw = max(h // 2, 1), max(w // 2, 1)
+        acc = np.zeros((nh, nw, 3), np.float32)
+        cnt = np.zeros((nh, nw, 1), np.float32)
+        for dy in range(2):
+            for dx in range(2):
+                ys, xs = np.arange(nh) * 2 + dy, np.arange(nw) * 2 + dx
+                my, mx = ys < h, xs < w
+                part = np.zeros((nh, nw, 3), np.float32)
+                part[np.ix_(my, mx)] = s[np.ix_(ys[my], xs[mx])]
+                acc += part
+                cnt += (my[:, None] & mx[None, :])[..., None]
+        lv.append(acc / cnt)
+    return lv
+
+
+class TorchTracer:
+    def __init__(self, soup, trace_args, focal, W=160, H=144, headings=64, device="cuda",
+                 c_tracer=None, frag_chunk=8_000_000):
+        self.o = o = parse_args(trace_args)
+        assert o["lcache"] > 0, "the GPU tracer needs -lcache in the trace args"
+        self.dev = dev = torch.device(device)
+        self.W, self.H, self.F, self.NH, self.SS = W, H, float(focal), headings, o["ss"]
+        self.frag_chunk = frag_chunk
+        mats, P, UV, M = read_soup(soup)
+        nmat, ntri = len(mats), len(P)
+        # light cache from the C tracer
+        with tempfile.TemporaryDirectory() as td:
+            lc, nodes = os.path.join(td, "lc.bin"), os.path.join(td, "n.txt")
+            open(nodes, "w").close()
+            subprocess.check_call([c_tracer, soup, nodes, td] + list(trace_args) + ["-lcdump", lc],
+                                  stderr=subprocess.DEVNULL)
+            lcn, lco, lcd = read_lcache(lc, ntri)
+        f32 = lambda a: torch.as_tensor(np.array(a), dtype=torch.float32, device=dev)
+        i64 = lambda a: torch.as_tensor(np.array(a), dtype=torch.int64, device=dev)
+        self.ntri = ntri
+        self.P = f32(P)                                   # T 3 3
+        self.E1, self.E2 = self.P[:, 1] - self.P[:, 0], self.P[:, 2] - self.P[:, 0]
+        n = torch.cross(self.E1, self.E2, dim=1)
+        self.N = n / n.norm(dim=1, keepdim=True).clamp_min(1e-30)
+        self.UV = f32(UV)
+        self.M = i64(M)
+        self.lcn, self.lco, self.lcd = i64(lcn), i64(lco), f32(lcd)
+        # materials: flags and a texel atlas of every mip level
+        sky = np.zeros(nmat, bool); sky[[k for k in o["skymat"] if 0 <= k < nmat]] = True
+        self.msky = torch.as_tensor(sky, device=dev)
+        self.mfb = torch.as_tensor(np.array([m[1] != 0 for m in mats]), device=dev)
+        self.msun = f32([o["matsun"].get(i, 1.0) for i in range(nmat)])
+        self.msat = f32([o["matsat"].get(i, o["sat"]) for i in range(nmat)])
+        self.mw0 = f32([m[2] for m in mats]); self.mh0 = f32([m[3] for m in mats])
+        levels = [build_mips(m[4]) if o["mip"] is not None else [m[4].astype(np.float32) / 255.0]
+                  for m in mats]
+        nl = max(len(l) for l in levels)
+        loff = np.zeros((nmat, nl), np.int64); lw = np.ones((nmat, nl), np.int64)
+        lh = np.ones((nmat, nl), np.int64); parts, pos = [], 0
+        for i, l in enumerate(levels):
+            for j in range(nl):
+                img = l[min(j, len(l) - 1)]
+                loff[i, j], lh[i, j], lw[i, j] = pos, img.shape[0], img.shape[1]
+                parts.append(img.reshape(-1, 3)); pos += img.shape[0] * img.shape[1]
+        self.atlas = f32(np.concatenate(parts))
+        self.loff, self.lw, self.lh = i64(loff), i64(lw), i64(lh)
+        self.mnl = i64([len(l) for l in levels])
+        # texel density (texels per world unit), as pano_trace.c
+        wa = n.norm(dim=1)
+        du1 = (self.UV[:, 2] - self.UV[:, 0]) * self.mw0[self.M]
+        dv1 = (self.UV[:, 3] - self.UV[:, 1]) * self.mh0[self.M]
+        du2 = (self.UV[:, 4] - self.UV[:, 0]) * self.mw0[self.M]
+        dv2 = (self.UV[:, 5] - self.UV[:, 1]) * self.mh0[self.M]
+        ta = (du1 * dv2 - du2 * dv1).abs()
+        self.dens = torch.where(wa > 1e-9, (ta / wa.clamp_min(1e-30)).sqrt(), torch.ones_like(wa))
+        # sun and sky
+        az, el, self.sunk = (math.radians(o["sun"][0]), math.radians(o["sun"][1]), o["sun"][2])
+        self.sund = f32([math.cos(el) * math.cos(az), -math.cos(el) * math.sin(az), math.sin(el)])
+        self.suncol, self.ambcol = f32(o["suncol"]), f32(o["ambcol"])
+        self.fogcol, self.lfcol = f32(o["fogcol"]), f32(o["linfogcol"])
+        self.skyimg = None
+        if o["sky"]:
+            from PIL import Image
+            self.skyimg = f32(np.asarray(Image.open(o["sky"]).convert("RGB"), np.float32) / 255.0)
+        # sample grid of one view (rays per heading are this, rotated)
+        S = self.SS
+        X = torch.arange(W * S, device=dev, dtype=torch.float32)
+        Y = torch.arange(H * S, device=dev, dtype=torch.float32)
+        self.ga = ((X + 0.5) / S - W * 0.5) / self.F            # right offset per column
+        self.gb = (H * 0.5 - (Y + 0.5) / S) / self.F            # up offset per row
+        th = 2 * PI * torch.arange(headings, device=dev, dtype=torch.float32) / headings
+        self.fw = torch.stack([torch.cos(th), -torch.sin(th), torch.zeros_like(th)], 1)
+        self.rt = torch.stack([-torch.sin(th), -torch.cos(th), torch.zeros_like(th)], 1)
+
+    # ---------------------------------------------------------------- rays
+    def _dirs(self, h, iy, ix):
+        a, b = self.ga[ix], self.gb[iy]
+        fw, rt = self.fw[h], self.rt[h]
+        # pano_trace.c's order: norm(fw + (rt*a + up*b)), norm = mul(1/sqrt(dot))
+        dx = fw[:, 0] + rt[:, 0] * a
+        dy = fw[:, 1] + rt[:, 1] * a
+        dz = fw[:, 2] + (rt[:, 2] * a + b)
+        il = 1.0 / torch.sqrt(dx * dx + dy * dy + dz * dz)
+        return torch.stack([dx * il, dy * il, dz * il], 1)
+
+    def _isect(self, o, d, tri):
+        """Moller-Trumbore as pano_trace.c trace(): -> t (inf on miss), u, v."""
+        e1, e2 = self.E1[tri], self.E2[tri]
+        pv = torch.cross(d, e2, dim=1)
+        det = (e1 * pv).sum(1)
+        ok = det.abs() >= 1e-9
+        idt = 1.0 / torch.where(ok, det, torch.ones_like(det))
+        tv = o[None] - self.P[tri, 0]
+        u = (tv * pv).sum(1) * idt
+        qv = torch.cross(tv, e1, dim=1)
+        v = (d * qv).sum(1) * idt
+        t = (e2 * qv).sum(1) * idt
+        ok &= (u >= 0) & (u <= 1) & (v >= 0) & (u + v <= 1) & (t > 1e-3)
+        return torch.where(ok, t, torch.full_like(t, float("inf"))), u, v
+
+    def _visible(self, o):
+        """Nearest triangle per sample of every heading: (NH*SH*SW,) int64, -1 = none."""
+        dev, NH, S = self.dev, self.NH, self.SS
+        SW, SH = self.W * S, self.H * S
+        rel = self.P - o                                        # T 3 3
+        z = torch.einsum("tkc,hc->htk", rel, self.fw)           # NH T 3 depth
+        x = torch.einsum("tkc,hc->htk", rel, self.rt)
+        y = rel[None, :, :, 2].expand(NH, -1, -1)
+        eps = 1e-3
+        front = z > eps
+        # near-plane clip: vertices in front, plus edge crossings
+        px, py, pm = [x], [y], [front]
+        zz = z
+        for i, j in ((0, 1), (1, 2), (2, 0)):
+            zi, zj = zz[..., i], zz[..., j]
+            cr = (zi > eps) != (zj > eps)
+            s = (eps - zi) / torch.where(cr, zj - zi, torch.ones_like(zi))
+            px.append((x[..., i] + s * (x[..., j] - x[..., i]))[..., None])
+            py.append((y[..., i] + s * (y[..., j] - y[..., i]))[..., None])
+            pm.append(cr[..., None])
+        X3, Y3, M3 = torch.cat(px, -1), torch.cat(py, -1), torch.cat(pm, -1)
+        Z3 = torch.cat([z, torch.full_like(X3[..., 3:], eps)], -1)
+        Zs = torch.where(M3, Z3.clamp_min(eps), torch.ones_like(Z3))
+        sx = (X3 / Zs * self.F + self.W * 0.5) * S - 0.5        # sample-index coordinates
+        sy = (self.H * 0.5 - Y3 / Zs * self.F) * S - 0.5
+        big = 1e9
+        x0 = torch.where(M3, sx, torch.full_like(sx, big)).amin(-1)
+        x1 = torch.where(M3, sx, torch.full_like(sx, -big)).amax(-1)
+        y0 = torch.where(M3, sy, torch.full_like(sy, big)).amin(-1)
+        y1 = torch.where(M3, sy, torch.full_like(sy, -big)).amax(-1)
+        ix0 = (x0 - 1).ceil().clamp(0, SW).long(); ix1 = (x1 + 1).floor().clamp(-1, SW - 1).long()
+        iy0 = (y0 - 1).ceil().clamp(0, SH).long(); iy1 = (y1 + 1).floor().clamp(-1, SH - 1).long()
+        w = (ix1 - ix0 + 1).clamp_min(0); h = (iy1 - iy0 + 1).clamp_min(0)
+        cnt = (w * h).reshape(-1)                                # (NH*T)
+        nz = torch.nonzero(cnt).squeeze(1)
+        cnt, ix0, iy0, w = cnt[nz], ix0.reshape(-1)[nz], iy0.reshape(-1)[nz], w.reshape(-1)[nz]
+        hv, tv = nz // self.ntri, nz % self.ntri
+        best = torch.full((NH * SH * SW,), torch.iinfo(torch.int64).max, dtype=torch.int64, device=dev)
+        # chunks of (view, triangle) pairs, about frag_chunk fragments each
+        cs = torch.cumsum(cnt, 0)
+        starts = [0]
+        total = int(cs[-1]) if len(cs) else 0
+        lim = self.frag_chunk
+        while starts[-1] < len(cnt):
+            base = int(cs[starts[-1] - 1]) if starts[-1] else 0
+            e = int(torch.searchsorted(cs, torch.tensor(base + lim, device=dev), right=True))
+            starts.append(max(e, starts[-1] + 1))
+        for a, b in zip(starts[:-1], starts[1:]):
+            c = cnt[a:b]
+            pair = torch.repeat_interleave(torch.arange(a, b, device=dev), c)
+            first = torch.cumsum(c, 0) - c
+            k = torch.arange(len(pair), device=dev) - torch.repeat_interleave(first, c)
+            ww = w[pair]
+            fx, fy = ix0[pair] + k % ww, iy0[pair] + k // ww
+            hh, tt = hv[pair], tv[pair]
+            d = self._dirs(hh, fy, fx)
+            t, _, _ = self._isect(o, d, tt)
+            hit = torch.isfinite(t)
+            key = (t[hit].view(torch.int32).long() << 32) | tt[hit]
+            pix = (hh[hit] * SH + fy[hit]) * SW + fx[hit]
+            best.scatter_reduce_(0, pix, key, "amin")
+        self.last_frags = total
+        tri = best & 0xFFFFFFFF
+        return torch.where(best == torch.iinfo(torch.int64).max, torch.full_like(tri, -1), tri)
+
+    # ------------------------------------------------------------- shading
+    def _sky_img(self, d):
+        o = self.o
+        az = torch.atan2(-d[:, 1], d[:, 0])
+        az = torch.where(az < 0, az + 2 * PI, az)
+        el = torch.asin(d[:, 2].clamp(-1, 1)) * 180 / PI
+        u = az / (2 * PI) + o["skyyaw"] / 360
+        v = o["skyv"][0] - el / o["skyv"][1]
+        u = u - u.floor()
+        sh, sw = self.skyimg.shape[:2]
+        x = (u * sw).long() % sw
+        y = (v * sh).long().clamp(0, sh - 1)    # C casts toward zero, then clamps
+        y = torch.where(v * sh < 0, torch.zeros_like(y), y)
+        return self.skyimg[y, x] * o["skyk"]
+
+    def _sky(self, d):
+        o = self.o
+        if self.skyimg is None:
+            e = d[:, 2].clamp_min(0)
+            hz = torch.tensor([0.80, 0.84, 0.90], device=self.dev)
+            zn = torch.tensor([0.36, 0.52, 0.82], device=self.dev)
+            g = (d @ self.sund).clamp_min(0) ** 64
+            return hz + (zn - hz) * e.sqrt()[:, None] + g[:, None] * 0.5
+        c = self._sky_img(d)
+        g = d @ self.sund
+        cs = math.cos(math.radians(o["sunsize"][0]))
+        gp = g.clamp_min(0)
+        glow = torch.where(g > 0, o["sunsize"][1] * (gp ** 600 + 0.35 * gp ** 40), torch.zeros_like(g))
+        c = c + glow[:, None] * self.suncol
+        return torch.where((g >= cs)[:, None], torch.full_like(c, 1.6), c)
+
+    def _camlight(self, t):
+        near, lo, bands = self.o["camlight"]
+        if near <= 0:
+            return torch.ones_like(t)
+        g = (near / t).clamp_min(lo)
+        if bands > 0 and lo < 1:
+            x = (g - lo) / (1 - lo)
+            x = torch.ceil(x * bands - 1e-4) / bands
+            g = lo + (1 - lo) * x
+        return torch.where(t <= near, torch.ones_like(t), g)
+
+    def _tone(self, s):
+        lift, sh = self.o["tone"]
+        s = s.clamp_min(0)
+        if sh < 1:
+            r = 1 - sh
+            s = torch.where(s > sh, sh + r * (1 - torch.exp(-(s - sh) / r)), s)
+        s = s.clamp_max(1) ** self.o["gamma"]
+        if lift > 0:
+            s = s + lift * s * (1 - s) * (1 - s) * 4
+        return s.clamp_max(1)
+
+    def _shade(self, o, d, tri):
+        """Linear colour per sample (n,3), as pano_trace.c shade()."""
+        out = torch.empty((len(d), 3), device=self.dev)
+        miss = tri < 0
+        trc = tri.clamp_min(0)
+        m = self.M[trc]
+        skyish = miss | self.msky[m]
+        if skyish.any():
+            out[skyish] = self._sky(d[skyish])
+        sel = torch.nonzero(~skyish).squeeze(1)
+        if len(sel) == 0:
+            return out
+        d, t_i = d[sel], trc[sel]
+        m = self.M[t_i]
+        t, u, v = self._isect(o, d, t_i)
+        t = torch.where(torch.isfinite(t), t, torch.full_like(t, 1e9))  # rounding guard
+        w0 = 1 - u - v
+        UV = self.UV[t_i]
+        tu = w0 * UV[:, 0] + u * UV[:, 2] + v * UV[:, 4]
+        tvv = w0 * UV[:, 1] + u * UV[:, 3] + v * UV[:, 5]
+        if self.o["mip"] is not None:
+            cosv = (self.N[t_i] * d).sum(1).abs().clamp_min(0.3)
+            fp = t * (1.0 / self.F) * self.dens[t_i] / cosv / self.SS
+            lv = torch.where(fp > 1, torch.floor(torch.log2(fp.clamp_min(1e-30)) + self.o["mip"] + 0.5),
+                             torch.zeros_like(fp)).long()
+            lv = torch.minimum(lv.clamp_min(0), self.mnl[m] - 1)
+        else:
+            lv = torch.zeros_like(m)
+        mw, mh = self.lw[m, lv], self.lh[m, lv]
+        x2 = torch.floor(tu * mw).long() % mw     # torch % is floor-mod: matches the C fix-up
+        y2 = torch.floor(tvv * mh).long() % mh
+        px = self.atlas[self.loff[m, lv] + y2 * mw + x2]
+        # light: fullbright 1, else cache (bilinear on the facing side)
+        n = self.N[t_i]
+        face = ((n * d).sum(1) > 0).long()
+        ln = self.lcn[t_i]
+        has = (ln > 0) & ~self.mfb[m]
+        lnc = ln.clamp_min(1)
+        fu, fv = u * lnc, v * lnc
+        a = torch.minimum(fu.floor().long().clamp_min(0), lnc - 1)
+        b = torch.minimum(fv.floor().long().clamp_min(0), lnc - 1)
+        wu = (fu - a).clamp(0, 1); wv = (fv - b).clamp(0, 1)
+        g0 = self.lco[t_i] + face * (lnc + 1) ** 2 * 2
+        def at(bb, aa):
+            i = g0 + (bb * (lnc + 1) + aa) * 2
+            i = torch.where(has, i, torch.zeros_like(i))
+            return self.lcd[i], self.lcd[i + 1]
+        p00, p10, p01, p11 = at(b, a), at(b, a + 1), at(b + 1, a), at(b + 1, a + 1)
+        A = (p00[0] * (1 - wu) + p10[0] * wu) * (1 - wv) + (p01[0] * (1 - wu) + p11[0] * wu) * wv
+        Sn = (p00[1] * (1 - wu) + p10[1] * wu) * (1 - wv) + (p01[1] * (1 - wu) + p11[1] * wu) * wv
+        A = A * self._camlight(t)
+        L = A[:, None] * self.ambcol + (Sn * self.msun[m])[:, None] * self.suncol
+        L = torch.where(has[:, None], L, torch.ones_like(L))
+        oo = self.o
+        fogc = self._sky_img(d) if (oo["fogsky"] and self.skyimg is not None) else self.fogcol.expand(len(d), 3)
+        d0, fmax = oo["fog"]
+        f = (torch.log(1 + t / d0) / math.log(1 + fmax / d0)).clamp_max(1)
+        x = px * L * oo["exposure"]
+        if oo["tone"][1] >= 1:
+            x = x.clamp_max(1)
+        c = x + (fogc - x) * f[:, None]
+        if oo["linfog"][2] > 0:
+            l0, l1, lm = oo["linfog"]
+            lf = ((t - l0) / (l1 - l0)).clamp(0, 1) * lm
+            c = c + (self.lfcol - c) * lf[:, None]
+        sat = self.msat[m]
+        y = 0.299 * c[:, 0] + 0.587 * c[:, 1] + 0.114 * c[:, 2]
+        c = y[:, None] + (c - y[:, None]) * sat[:, None]
+        out[sel] = torch.where((t >= fmax)[:, None], fogc, c)   # past the fog: fog only
+        return out
+
+    @torch.no_grad()
+    def node(self, x, y, z):
+        """All headings of one node: (NH, H, W, 3) uint8 tensor on the device."""
+        o = torch.tensor([x, y, z], dtype=torch.float32, device=self.dev)
+        S, NH = self.SS, self.NH
+        SW, SH = self.W * S, self.H * S
+        tri = self._visible(o)
+        idx = torch.arange(NH * SH * SW, device=self.dev)
+        hh, rem = idx // (SH * SW), idx % (SH * SW)
+        d = self._dirs(hh, rem // SW, rem % SW)
+        c = torch.empty((len(idx), 3), device=self.dev)
+        step = 1 << 21
+        for a in range(0, len(idx), step):
+            c[a:a + step] = self._shade(o, d[a:a + step], tri[a:a + step])
+        c = c.reshape(NH, self.H, S, self.W, S, 3).mean((2, 4))
+        return (self._tone(c) * 255 + 0.5).floor().to(torch.uint8)
+
+
+def stream_views(tracer, nodes):
+    """Like meshbake.stream_views: yields (node id, heading, (H,W,3) uint8)."""
+    for k, x, y, z in nodes:
+        imgs = tracer.node(x, y, z).cpu().numpy()
+        for h in range(tracer.NH):
+            yield k, h, imgs[h]

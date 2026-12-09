@@ -1,9 +1,17 @@
-# Running the E1M1 pool-room bake on your own PC (GPU pair-snap)
+# Running the E1M1 pool-room bake on your own PC (GPU tracer + pair-snap)
 
-The bake has two halves that run side by side:
+The bake has two halves, and on this branch both run on the GPU:
 
-- **Tracer** (`tools/panobake/pano_trace.c`): C + OpenMP, renders the
-  97,472 views (1,523 spots x 64 headings). It uses every CPU thread.
+- **Tracer**: renders the 97,472 views (1,523 spots x 64 headings).
+  `tools/meshbake/torch_trace.py` is a PyTorch port of the C tracer
+  (`tools/panobake/pano_trace.c`) that rasterises every triangle into all
+  64 headings of a spot at once, with the C tracer's exact ray-triangle test
+  per sample, then shades on the GPU. Its output matches the C tracer
+  (mean difference 0.000 levels over 16 test views; one sample in 37k off by
+  11 levels on a triangle edge). The C tracer still builds the per-triangle
+  light cache (sun shadows + AO) once at start-up, a few seconds on all
+  cores, and hands it over as a file (`pano_trace -lcdump`).
+  `--tracer auto` uses the GPU tracer when CUDA is there, otherwise the C one.
 - **Pair-snap** (`tools/meshbake/meshbake.py bake`): matches each 8x8 cell
   of each view to the 384-tile set and picks the A/B dither pair. On the
   cloud box this ran on the CPU too and competed with the tracer. On this
@@ -53,7 +61,8 @@ tools/meshbake/run_local.sh            # bake -> previews -> pack -> ROM
   from its last 25-spot checkpoint.
 - The package already has the lattice, the 2x16-colour palettes and the
   384-tile set for the new lighting. Add `--fresh` to redo them too (+3-4 min).
-- Add `--device cpu` to skip the GPU (numpy).
+- Add `--device cpu` to run pair-snap on the CPU (numpy), and `--tracer c` to use
+  the C tracer.
 
 Each line is time-stamped. The bake prints `node N / 1523  R views/s  eta M min`
 every 25 spots.
@@ -62,14 +71,21 @@ every 25 spots.
 
 | step | time |
 |---|---|
-| tracer build + light cache | ~10 s |
-| bake (tracer-bound once pair-snap is on the GPU) | ~6-10 min |
+| tracer build + light cache (C, all cores) | ~10 s |
+| bake: GPU tracer + GPU pair-snap | ~2-4 min |
 | previews, pack, ROM | ~2-3 min |
-| **total** | **~9-13 min** |
+| **total** | **~4-7 min** |
 
-With `--device cpu` the bake is about 1.5-2x slower, since numpy pair-snap
-takes CPU time from the tracer. For reference, the 4-vCPU cloud box ran the
-same bake in 34 min.
+The bake estimate is worked out on paper (it hasn't run on a 3080 yet): about
+40M triangle-sample tests and 5.9M shaded samples a spot, roughly 50 ms of
+GPU time a spot. The bake prints its real rate every 25 spots.
+
+Fallbacks: `--tracer c` (C tracer on the CPU, GPU pair-snap) is ~6-10 min;
+`--tracer c --device cpu` (all CPU) is ~10-15 min. For reference, the 4-vCPU
+cloud box took 34 min.
+
+If the GPU runs out of memory, lower `frag_chunk` in `torch_trace.py`
+(default 8M fragments a pass, about 2 GB).
 
 ## If the pack is over 64 MiB
 

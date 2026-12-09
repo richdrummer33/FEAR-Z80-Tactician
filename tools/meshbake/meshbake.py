@@ -210,8 +210,42 @@ def load_cfg(path):
     return c
 
 
-def stream_views(soup, cfg, nodes, tmp, extra=()):
-    """nodes: [(id, x, y, z)] -> yields (node id, heading, (H,W,3) uint8)."""
+_TT = {}
+
+
+def torch_tracer(soup, cfg, extra, want):
+    """The GPU tracer (torch_trace.py) when want is torch/cuda, or auto and
+    CUDA is there; else None (the C tracer). Cached per (soup, args)."""
+    if want == "c":
+        return None
+    if want == "torch-cpu":          # testing the GPU code path without a GPU
+        import torch
+        dev = torch.device("cpu")
+    else:
+        dev = pick_device("auto" if want == "auto" else ("cuda" if want == "torch" else want))
+    if dev is None:
+        if want != "auto":
+            sys.exit("--tracer %s: no CUDA GPU for torch" % want)
+        return None
+    args = list(cfg["trace"]) + sky_args(cfg, soup) + list(extra)
+    key = (soup, tuple(args), str(dev))
+    if key not in _TT:
+        import torch_trace
+        t0 = time.time()
+        _TT[key] = torch_trace.TorchTracer(soup, args, cfg["focal"], W, H, cfg["headings"], dev,
+                                           c_tracer=tracer_bin())
+        print("GPU tracer on %s ready in %.1fs" % (dev, time.time() - t0), flush=True)
+    return _TT[key]
+
+
+def stream_views(soup, cfg, nodes, tmp, extra=(), tracer="c"):
+    """nodes: [(id, x, y, z)] -> yields (node id, heading, (H,W,3) uint8).
+    tracer: c (pano_trace), auto (GPU when CUDA), torch/cuda/cuda:N."""
+    tt = torch_tracer(soup, cfg, extra, tracer)
+    if tt is not None:
+        import torch_trace
+        yield from torch_trace.stream_views(tt, nodes)
+        return
     with open(tmp, "w") as f:
         for k, x, y, z in nodes:
             f.write("%d %.3f %.3f %.3f\n" % (k, x, y, z))
@@ -244,7 +278,8 @@ def sample(o):
     arr = np.zeros((len(sel) * hd, H, W, 3), np.uint8)
     ids = np.zeros(len(sel) * hd, np.int64)
     t0 = time.time()
-    for n, (k, h, img) in enumerate(stream_views(o.soup, cfg, sel, os.path.join(o.out, "sample_nodes.txt"))):
+    for n, (k, h, img) in enumerate(stream_views(o.soup, cfg, sel, os.path.join(o.out, "sample_nodes.txt"),
+                                                    tracer=o.tracer)):
         arr[n] = img
         ids[n] = k * hd + h
     np.save(os.path.join(o.out, "sample.npy"), arr)
@@ -526,7 +561,8 @@ def bake(o):
         ST[ids] = np.stack([e1, ep, nb], 1)
         batch, bid = [], []
 
-    for k, h, img in stream_views(o.soup, cfg, todo, os.path.join(o.out, "bake_nodes.txt")):
+    for k, h, img in stream_views(o.soup, cfg, todo, os.path.join(o.out, "bake_nodes.txt"),
+                                  tracer=o.tracer):
         v = k * hd + h
         if v in keep_truth:
             Image.fromarray(img).save(os.path.join(tdir, "view-%07d.png" % v))
@@ -651,6 +687,7 @@ def main():
     s = sub.add_parser("lattice"); s.add_argument("soup"); s.add_argument("cfg"); s.add_argument("out")
     s = sub.add_parser("sample"); s.add_argument("soup"); s.add_argument("cfg"); s.add_argument("out")
     s.add_argument("--nodes", type=int, default=48)
+    s.add_argument("--tracer", default="auto", help="auto (GPU tracer if CUDA), c, torch")
     s = sub.add_parser("palette"); s.add_argument("out")
     s = sub.add_parser("train"); s.add_argument("out")
     s.add_argument("--k", type=int, default=384)
@@ -665,6 +702,7 @@ def main():
     s.add_argument("--limit", type=int, default=0, help="nodes this run (0 = all left)")
     s.add_argument("--keep-truth", type=int, nargs="*", help="view ids whose truth PNG to keep")
     s.add_argument("--device", default="auto", help="pair-snap on: auto (CUDA if torch sees one), cpu, cuda, cuda:N")
+    s.add_argument("--tracer", default="auto", help="views from: auto (GPU tracer if CUDA), c, torch, cuda:N")
     s = sub.add_parser("trim-b"); s.add_argument("out"); s.add_argument("--max-b", type=int, default=64)
     s = sub.add_parser("preview"); s.add_argument("out"); s.add_argument("views", type=int, nargs="+")
     s.add_argument("--name", default="sheet.png")
