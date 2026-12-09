@@ -17,7 +17,8 @@
  *
  * Moving: position is continuous and the view swaps to the nearest node
  * whenever it changes, at most once a frame. UP/DOWN walk, LEFT/RIGHT turn,
- * button 1/2 strafe, START held = sprint. Every speed eases in and out.
+ * button 1/2 strafe, START toggles sprint (faster walk, strafe and
+ * turn: +15% turn). Every speed eases in and out.
  *
  * GG-X: slot 2 takes a 16-bit bank (high byte staged by a write to 0x3FF8,
  * committed by the write to 0xFFFF); the ROM checks a signature bank above
@@ -80,6 +81,7 @@ volatile uint16_t g_fr_swaps;    /* views shown */
 volatile uint8_t g_fr_vline;     /* V counter when the frame's work ended */
 volatile uint8_t g_fr_late;      /* frames whose work ran into the blank */
 volatile int32_t g_fr_px, g_fr_py;  /* position, 16.16 lattice units */
+volatile uint8_t g_fr_sprint;   /* 1 while sprint is toggled on */
 volatile uint16_t g_fr_yaw;      /* heading, 1/128 of a 1/512 turn */
 volatile uint8_t g_fr_wend;      /* V counter after the last name write */
 volatile uint8_t g_fr_t[4];      /* V counter: work start, after move, after decode */
@@ -384,11 +386,17 @@ static uint16_t walkable(int32_t x,int32_t y,uint8_t *gx,uint8_t *gy){
     return node_at(*gx,*gy);
 }
 
+static uint8_t g_sprint,g_start_was; /* START toggles sprint (on its press) */
+#define FR_TURN_SPRINT ((int16_t)(FR_TURN+(FR_TURN*5)/32))  /* +15.6% */
 static void move(uint8_t keys){
-    int16_t fmax=FR_FWD,smax=FR_STRAFE;
-    if(keys&J_START){
+    int16_t fmax=FR_FWD,smax=FR_STRAFE,tmax=FR_TURN;
+    if((keys&J_START)&&!g_start_was)g_sprint^=1u;
+    g_start_was=(uint8_t)(keys&J_START);
+    g_fr_sprint=g_sprint;
+    if(g_sprint){
         fmax=(int16_t)((FR_FWD*FR_SPRINT_X16)>>4);
         smax=(int16_t)((FR_STRAFE*FR_SPRINT_X16)>>4);
+        tmax=FR_TURN_SPRINT;
     }
 #if FR_STEPS
     if(g_step_busy)return;          /* the eye is moving vertically */
@@ -401,7 +409,7 @@ static void move(uint8_t keys){
     uint16_t n,st;
     g_vf=ease(g_vf,(keys&J_UP)?1:(keys&J_DOWN)?-1:0,fmax,FR_FWD_ACC);
     g_vs=ease(g_vs,(keys&J_A)?1:(keys&J_B)?-1:0,smax,FR_STRAFE_ACC);
-    g_vw=ease(g_vw,(keys&J_RIGHT)?1:(keys&J_LEFT)?-1:0,FR_TURN,FR_TURN_ACC);
+    g_vw=ease(g_vw,(keys&J_RIGHT)?1:(keys&J_LEFT)?-1:0,tmax,FR_TURN_ACC);
     g_yaw+=(uint16_t)g_vw;
     st=(uint16_t)(g_yaw>>7)&511u;
     c=fr_sin[(st+128u)&511u];s=fr_sin[st];

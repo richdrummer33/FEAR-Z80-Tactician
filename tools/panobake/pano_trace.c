@@ -46,6 +46,11 @@
  *   -lcache TEXEL          precompute light per triangle on a TEXEL grid
  *   -lcfocus x,y,r         ... TEXEL out to r from (x, y), growing with
  *                          distance beyond (far light coarser)
+ *   -camlight near,lo,bands  static light diminishes with eye distance:
+ *                          1 to near, then near/t, floor lo, in bands steps
+ *   -matsun i:k,...        sun gain per material (a dark carpet that should glow)
+ *   -matsat i:s,...        saturation per material (overrides -sat)
+ *   -tone lift,shoulder    lift the darks (toe), roll off highs above shoulder
  */
 #define _GNU_SOURCE
 #include <math.h>
@@ -67,7 +72,8 @@ static v3 cross(v3 a, v3 b) { return V(a.y * b.z - a.z * b.y, a.z * b.x - a.x * 
 static v3 norm(v3 a) { float l = sqrtf(dot(a, a)); return l > 0 ? mul(a, 1.0f / l) : a; }
 
 typedef struct { float ambient; uint32_t fullbright, w, h; uint8_t *rgb;
-                 int nmip; uint32_t mw[16], mh[16]; float *mip[16]; int sky; } mat_t;
+                 int nmip; uint32_t mw[16], mh[16]; float *mip[16]; int sky;
+                 float sunk, sat; } mat_t;   /* -matsun, -matsat (sat < 0: -sat) */
 typedef struct { v3 p[3]; float uv[6]; uint32_t m; v3 n; float dens; } tri_t;
 typedef struct { v3 lo, hi; int left, count, first; } bnode_t;  /* count>0: leaf */
 
@@ -219,6 +225,37 @@ static float g_sky_v0 = 0.5f, g_sky_span = 180, g_sky_yaw = 0, g_sky_k = 1.0f;
 static float g_sun_size = 1.6f, g_sun_glow = 0.6f;
 static int g_fog_sky = 0;
 static float g_sat = 1, g_lf0 = 0, g_lf1 = 0, g_lfmax = 0, g_lfcol[3] = {0.62f, 0.50f, 0.38f};
+/* -camlight near,lo,bands: the static light diminishes with distance from
+ * the eye, Doom-style: full (1) out to near, then near/t, never below lo,
+ * stepped into bands levels between lo and 1 (0 = smooth). Sun untouched. */
+static float g_cl_near = 0, g_cl_lo = 1; static int g_cl_bands = 0;
+/* -tone lift,shoulder: lift raises the darks (x + lift*(1-x)^4 ... folded
+ * into a toe), shoulder rolls the highs off softly from that level up. */
+static float g_lift = 0, g_shoulder = 1;
+static float camlight(float t) {
+    if (g_cl_near <= 0 || t <= g_cl_near) return 1;
+    float g = g_cl_near / t;
+    if (g < g_cl_lo) g = g_cl_lo;
+    if (g_cl_bands > 0 && g_cl_lo < 1) {
+        float x = (g - g_cl_lo) / (1 - g_cl_lo);
+        x = ceilf(x * g_cl_bands - 1e-4f) / g_cl_bands;
+        g = g_cl_lo + (1 - g_cl_lo) * x;
+    }
+    return g;
+}
+/* Linear light in (unclamped), display value out: shoulder (highs above it
+ * roll off toward 1 instead of clipping), clamp, -gamma, then the toe lift. */
+static float tone(float s) {
+    if (s < 0) s = 0;
+    if (g_shoulder < 1 && s > g_shoulder) {
+        float r = 1 - g_shoulder;
+        s = g_shoulder + r * (1 - expf(-(s - g_shoulder) / r));
+    }
+    if (s > 1) s = 1;
+    s = powf(s, g_gamma);
+    if (g_lift > 0) s += g_lift * s * (1 - s) * (1 - s) * 4;   /* ends fixed */
+    return s > 1 ? 1 : s;
+}
 static void sky_img(v3 d, float *c) {
     float az = atan2f(-d.y, d.x); if (az < 0) az += 2 * (float)M_PI;
     float el = asinf(d.z < -1 ? -1 : d.z > 1 ? 1 : d.z) * 180 / (float)M_PI;
@@ -246,7 +283,9 @@ static void sky(v3 d, float *c) {
     for (int k = 0; k < 3; ++k) c[k] = hz[k] + (zn[k] - hz[k]) * sqrtf(e) + g * 0.5f;
 }
 
-/* Light (ambient * AO + sun * shadow) at point p on triangle t, facing n. */
+/* Light at point p on triangle t, facing n, as two scalars: L[0] = ambient
+ * * AO (the static world light), L[1] = sun * shadow. shade() colours them
+ * (-ambcol, -suncol) and scales the first by the camera-distance light. */
 static void light_at(const tri_t *t, v3 p, v3 n, float *L) {
     const mat_t *m = &g_mat[t->m];
     v3 po = add(p, mul(n, 0.05f));
@@ -264,7 +303,7 @@ static void light_at(const tri_t *t, v3 p, v3 n, float *L) {
     v3 s = V(g_sun_dir[0], g_sun_dir[1], g_sun_dir[2]);
     float ndl = dot(n, s), sun = 0;
     if (ndl > 0) { hit_t hh; sun = trace(po, s, g_sun_range, &hh, 1) ? 0 : powf(ndl, g_sun_pow) * g_sun_k; }
-    for (int k = 0; k < 3; ++k) L[k] = m->ambient * ao * g_ambcol[k] + sun * g_suncol[k];
+    L[0] = m->ambient * ao; L[1] = sun;
 }
 
 /* Light cache (-lcache TEXEL): each lit triangle carries an (n+1)^2 grid of
@@ -298,7 +337,7 @@ static void lcache_build(void) {
         if (n < 1) n = 1;
         if (n > 1024) n = 1024;
         g_lc_n[i] = n;
-        g_lc[i] = malloc(sizeof(float) * 2 * (n + 1) * (n + 1) * 3);
+        g_lc[i] = malloc(sizeof(float) * 2 * (n + 1) * (n + 1) * 2);
         total += 2L * (n + 1) * (n + 1);
     }
     #pragma omp parallel for schedule(dynamic, 1)
@@ -313,7 +352,7 @@ static void lcache_build(void) {
                     float u = (float)a / n, v = (float)b / n;
                     if (u + v > 1) { float k = 1 / (u + v); u *= k; v *= k; }
                     v3 p = add(t->p[0], add(mul(sub(t->p[1], t->p[0]), u), mul(sub(t->p[2], t->p[0]), v)));
-                    light_at(t, p, nn, &g_lc[i][((f * (n + 1) + b) * (n + 1) + a) * 3]);
+                    light_at(t, p, nn, &g_lc[i][((f * (n + 1) + b) * (n + 1) + a) * 2]);
                 }
         }
     }
@@ -327,10 +366,10 @@ static void lcache_get(int ti, int face, float u, float v, float *L) {
     if (b < 0) b = 0; if (b > n - 1) b = n - 1;
     float wu = fu - a, wv = fv - b;
     wu = wu < 0 ? 0 : wu > 1 ? 1 : wu; wv = wv < 0 ? 0 : wv > 1 ? 1 : wv;
-    const float *g = &g_lc[ti][(size_t)face * (n + 1) * (n + 1) * 3];
-    const float *p00 = &g[((b) * (n + 1) + a) * 3], *p10 = &g[((b) * (n + 1) + a + 1) * 3];
-    const float *p01 = &g[((b + 1) * (n + 1) + a) * 3], *p11 = &g[((b + 1) * (n + 1) + a + 1) * 3];
-    for (int k = 0; k < 3; ++k)
+    const float *g = &g_lc[ti][(size_t)face * (n + 1) * (n + 1) * 2];
+    const float *p00 = &g[((b) * (n + 1) + a) * 2], *p10 = &g[((b) * (n + 1) + a + 1) * 2];
+    const float *p01 = &g[((b + 1) * (n + 1) + a) * 2], *p11 = &g[((b + 1) * (n + 1) + a + 1) * 2];
+    for (int k = 0; k < 2; ++k)
         L[k] = (p00[k] * (1 - wu) + p10[k] * wu) * (1 - wv) + (p01[k] * (1 - wu) + p11[k] * wu) * wv;
 }
 
@@ -405,15 +444,18 @@ static void shade(v3 o, v3 d, float *c) {
     if (!m->fullbright) {
         v3 n = t->n;
         int face = 0;
+        float as[2];
         if (dot(n, d) > 0) { n = mul(n, -1); face = 1; }
-        if (g_lc) lcache_get(h.tri, face, h.u, h.v, L);
-        else light_at(t, add(o, mul(d, h.t)), n, L);
+        if (g_lc) lcache_get(h.tri, face, h.u, h.v, as);
+        else light_at(t, add(o, mul(d, h.t)), n, as);
+        float a = as[0] * camlight(h.t);
+        for (int k = 0; k < 3; ++k) L[k] = a * g_ambcol[k] + as[1] * m->sunk * g_suncol[k];
     }
     float f = logf(1 + h.t / g_fog_d0) / logf(1 + g_fog_max / g_fog_d0);
     if (f > 1) f = 1;
     for (int k = 0; k < 3; ++k) {
         float x = px[k] / 255.0f * L[k] * g_exposure;
-        if (x > 1) x = 1;
+        if (x > 1 && g_shoulder >= 1) x = 1;   /* -tone rolls highs off later */
         c[k] = x + (fogc[k] - x) * f;
     }
     if (g_lfmax > 0) {   /* linear haze: tints with distance, never hides */
@@ -421,9 +463,10 @@ static void shade(v3 o, v3 d, float *c) {
         lf = (lf < 0 ? 0 : lf > 1 ? 1 : lf) * g_lfmax;
         for (int k = 0; k < 3; ++k) c[k] += (g_lfcol[k] - c[k]) * lf;
     }
-    if (g_sat != 1) {
+    float sat = m->sat >= 0 ? m->sat : g_sat;
+    if (sat != 1) {
         float y = 0.299f * c[0] + 0.587f * c[1] + 0.114f * c[2];
-        for (int k = 0; k < 3; ++k) c[k] = y + (c[k] - y) * g_sat;
+        for (int k = 0; k < 3; ++k) c[k] = y + (c[k] - y) * sat;
     }
 }
 
@@ -432,7 +475,7 @@ static void parse3(const char *s, float *o) { if (sscanf(s, "%f,%f,%f", &o[0], &
 int main(int argc, char **argv) {
     if (argc < 4) die("usage: pano_trace SOUP NODES OUTDIR [options]");
     int W = 640, H = 152, SS = 2, headings = 0;
-    const char *skymats = NULL, *skyfile = NULL;
+    const char *skymats = NULL, *skyfile = NULL, *matsun = NULL, *matsat = NULL;
     float planar = 0;
     float az = -20, el = 24;
     for (int i = 4; i < argc; ++i) {
@@ -443,12 +486,16 @@ int main(int argc, char **argv) {
         else if (!strcmp(o, "-planar")) planar = (float)atof(v);
         else if (!strcmp(o, "-sunpow")) g_sun_pow = (float)atof(v);
         else if (!strcmp(o, "-skymat")) skymats = v;
+        else if (!strcmp(o, "-matsun")) matsun = v;
+        else if (!strcmp(o, "-matsat")) matsat = v;
         else if (!strcmp(o, "-sky")) skyfile = v;
         else if (!strcmp(o, "-skyv")) { if (sscanf(v, "%f,%f", &g_sky_v0, &g_sky_span) != 2) die("-skyv"); }
         else if (!strcmp(o, "-skyyaw")) g_sky_yaw = (float)atof(v);
         else if (!strcmp(o, "-skyk")) g_sky_k = (float)atof(v);
         else if (!strcmp(o, "-sunsize")) { if (sscanf(v, "%f,%f", &g_sun_size, &g_sun_glow) != 2) die("-sunsize"); }
         else if (!strcmp(o, "-sat")) g_sat = (float)atof(v);
+        else if (!strcmp(o, "-camlight")) { if (sscanf(v, "%f,%f,%d", &g_cl_near, &g_cl_lo, &g_cl_bands) != 3) die("-camlight"); }
+        else if (!strcmp(o, "-tone")) { if (sscanf(v, "%f,%f", &g_lift, &g_shoulder) != 2) die("-tone"); }
         else if (!strcmp(o, "-linfog")) { if (sscanf(v, "%f,%f,%f", &g_lf0, &g_lf1, &g_lfmax) != 3) die("-linfog"); }
         else if (!strcmp(o, "-linfogcol")) parse3(v, g_lfcol);
         else if (!strcmp(o, "-fogsky")) { g_fog_sky = atoi(v); }
@@ -481,6 +528,16 @@ int main(int argc, char **argv) {
         g_ao_dir[k] = V(r * cosf(a), r * sinf(a), z);
     }
     load_soup(argv[1]);
+    for (uint32_t k = 0; k < g_nmat; ++k) { g_mat[k].sunk = 1; g_mat[k].sat = -1; }
+    for (int w = 0; w < 2; ++w) {   /* "i:k,j:k": per-material sun gain / saturation */
+        const char *q = w ? matsat : matsun;
+        while (q && *q) {
+            int k; float f;
+            if (sscanf(q, "%d:%f", &k, &f) != 2 || k < 0 || k >= (int)g_nmat) die("-matsun/-matsat i:k,...");
+            if (w) g_mat[k].sat = f; else g_mat[k].sunk = f;
+            while (*q && *q != ',') ++q; if (*q) ++q;
+        }
+    }
     if (skymats) {   /* comma-separated material indices drawn as sky */
         const char *q = skymats;
         while (*q) { int k = atoi(q); if (k >= 0 && k < (int)g_nmat) g_mat[k].sky = 1;
@@ -529,9 +586,7 @@ int main(int argc, char **argv) {
                                 for (int k = 0; k < 3; ++k) acc[k] += c[k];
                             }
                         for (int k = 0; k < 3; ++k) {
-                            float s = acc[k] / (SS * SS);
-                            s = s <= 0 ? 0 : s >= 1 ? 1 : s;
-                            out[(py * W + px) * 3 + k] = (uint8_t)(powf(s, g_gamma) * 255 + 0.5f);
+                            out[(py * W + px) * 3 + k] = (uint8_t)(tone(acc[k] / (SS * SS)) * 255 + 0.5f);
                         }
                     }
                 if (stream) {
@@ -576,8 +631,7 @@ int main(int argc, char **argv) {
         if (!of) die("open output");
         fprintf(of, "P6\n%d %d\n255\n", W, H);
         for (int i = 0; i < W * H * 3; ++i) {
-            float s = img[i] <= 0 ? 0 : img[i] >= 1 ? 1 : img[i];
-            s = powf(s, g_gamma);          /* > 1: deeper shadows, highs kept */
+            float s = tone(img[i]);        /* gamma > 1: deeper shadows */
             fputc((int)(s * 255 + 0.5f), of);
         }
         fclose(of);

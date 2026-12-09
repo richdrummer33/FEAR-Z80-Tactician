@@ -1,5 +1,5 @@
 {
- "comment": "Doom E1M1 (vrchris, CC-BY-4.0) blue-pool room east of the sky courtyard. Sun from the west (az 190, el 18), above the skybox mountains, shining through the two west windows: soft beams across the floor, sun disc visible through the windows. F_SKY1 (material 35) is the mountain skybox and is open to shadow and AO rays. Muted (sat 0.7), matte (n.L falloff), linear warm haze that tints distance without hiding it. Textures mipmapped.",
+ "comment": "Doom E1M1 (vrchris, CC-BY-4.0) blue-pool room east of the sky courtyard. Sun from the west (az 190, el 18), above the skybox mountains, shining through the two west windows: soft beams across the floor, sun disc visible through the windows. F_SKY1 (material 35) is the mountain skybox and is open to shadow and AO rays. Muted (sat 0.7), matte (n.L falloff), linear warm haze that tints distance without hiding it. Textures mipmapped. Static light raised for readability (ambient 1.15) and diminished with eye distance Doom-style (full to 128 units, then 128/d in 6 bands, floor 0.55); toe lift 0.12 and a soft shoulder from 0.85 keep the sun peaks. The pool carpet (material 23) takes 2.3x sun at near-full saturation so its beams glow blue.",
  "gltf_soup_args": [
   "--ambient",
   "0.8",
@@ -40,7 +40,7 @@
   "-suncol",
   "1.0,0.9,0.75",
   "-ambcol",
-  "0.62,0.62,0.66",
+  "1.15,1.15,1.2",
   "-ao",
   "40,0.55,12",
   "-exposure",
@@ -58,7 +58,15 @@
   "-lcache",
   "2",
   "-lcfocus",
-  "-1024,3280,420"
+  "-1024,3280,420",
+  "-camlight",
+  "128,0.55,6",
+  "-tone",
+  "0.12,0.85",
+  "-matsun",
+  "23:2.3",
+  "-matsat",
+  "23:0.95"
  ],
  "sky_image": "sky_mountains.png"
 }
