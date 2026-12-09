@@ -87,9 +87,20 @@ class Pack:
         self.cache[key] = img
         return img
 
-    def view(self, node, head, scroll, phase=0):
+    def view(self, node, head, scroll, phase=0, vscroll=0):
         m = self.map_image(node, head, phase)
-        return m[:, [(48 + x - scroll) % 256 for x in range(160)]]
+        out = m[:, [(48 + x - scroll) % 256 for x in range(160)]]
+        v = vscroll - 224 if vscroll >= 112 else vscroll
+        if v:   # FR_STEPS: lines from outside the window show name word 0
+            t = self.rgb[self.pix[0]]
+            fillrows = np.concatenate([np.tile(t[r % 8][None], (1, 20, 1)) for r in range(144)], 0)
+            sh = np.empty_like(out)
+            if v > 0:
+                sh[:-v], sh[-v:] = out[v:], fillrows[:v]
+            else:
+                sh[-v:], sh[:-v] = out[:v], fillrows[:-v]
+            out = sh
+        return out
 
 
 def main():
@@ -169,8 +180,12 @@ def main():
             late0 = u8("_g_fr_late")
         node, head, sc = u16("_g_fr_node"), u8("_g_fr_head"), u8("_g_fr_scroll")
         ph = u8("_g_fr_phase") if dither else 0
+        st = u8("_g_fr_step") if "_g_fr_step" in sym else 0
+        vs = u8("_g_fr_vscroll") if st else 0
+        if st >= 2:          # mid-step the tables hold A layouts only
+            ph = 0
         views.add((node, head))
-        want = pack.view(node, head, sc, ph)
+        want = pack.view(node, head, sc, ph, vs)
         n = int((np.abs(want.astype(int) - px.astype(int)).max(2) > 24).sum())
         checked += 1
         if n:
