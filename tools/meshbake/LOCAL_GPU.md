@@ -45,13 +45,15 @@ Options (`bake.bat -Help` lists them all):
 
 | option | default | what |
 |---|---|---|
+| `-Scene pool/route` | pool | `route` = the whole main route (see below); `bake_route.bat` does the same |
+| `-CartMiB N` | per scene | cart size: pool 64, route 256 (64-1024) |
 | `-Fresh` | off | also re-fit sample views, palettes and the tile set |
 | `-RestartBake` | off | throw away a half-done bake instead of resuming |
 | `-Tracer auto/gpu/cpu` | auto | who renders the views |
 | `-TileFit auto/gpu/cpu` | auto | who fits the tiles |
 | `-MaxB N` | 64 | dither patches a view (fewer = smaller cart) |
-| `-SampleSpots N` | 48 | spots used to fit palettes/tiles (with -Fresh) |
-| `-OutDir PATH` | `.\out` | where the ROM and previews land |
+| `-SampleSpots N` | 48 / 96 | spots used to fit palettes/tiles (with -Fresh) |
+| `-OutDir PATH` | `.\out\<scene>` | where the ROM and previews land |
 | `-Setup` | off | redo the Linux setup (e.g. after a driver update) |
 | `-Reinstall` | off | re-copy the whole kit into WSL, data included |
 | `-Distro NAME` | default | which WSL distro |
@@ -137,3 +139,31 @@ If the GPU runs out of memory, lower `frag_chunk` in `torch_trace.py`
 The brighter look has more detail, so views may code a little bigger.
 `run_local.sh` checks this. If the pack doesn't fit, it trims the dither
 patches from 64 to 48 a view (`meshbake.py trim-b`) and packs again.
+
+## The main route (`bake_route.bat`, or `-Scene route`)
+
+Start room to exit room: the three main doors (BIGDOOR2 out of the start
+area, BIGDOOR4 at the end of the nukage walkway, EXITDOOR into the exit room)
+are opened Doom-style by `level_edit.py`. Each door's ceiling is raised to
+its lintel and DOORTRAK jambs are added. The secret doors stay shut, so the
+walkable grid never reaches the secrets. Nukage (`NUKAGE3`) is not walkable.
+The scene is `scenes/e1m1_route.json`. The first run makes
+`build/meshbake/e1m1_route.soup` from `e1m1.soup` with the scene's `soup_edit`.
+
+* ~5,100 spots x 64 headings = ~327,000 views, about 3.4x the pool room.
+* At ~650-700 bytes a view (A frame + 64 dither patches) that is ~210-225
+  MiB: a **256 MiB** cart. If it doesn't fit, the pack trims the dither to fit,
+  as it does for 64 MiB.
+* Time on the 3080: about 3.4x the pool room's bake, so ~15-20 min. The
+  walkable grid (lattice, CPU) adds ~3-5 min on the first run. The 256 MiB
+  ROM write is ~10 s.
+* The grid is 286 x 177 cells: the runtime keeps grid x/y in 16 bits
+  (up to 65,535 cells).
+
+Cart size: the GG-X mapper's bank register is 16 bits of 16 KiB banks, so it
+can reach **1 GiB** (65,536 banks). `ggx_build_rom.py` now takes 128, 256,
+512 and 1024 MiB. The GG-X v1 drop as shipped accepted only up to 64 MiB, so
+**the emulator must accept the bigger image**. In MesenCE's GG-X mapper that
+means the size check and the bank mask (banks = file size / 16 KiB). A
+mapper that masks the bank to 12 bits would wrap bank 4096 onto bank 0. The
+ROM's boot check catches that and shows its error screen instead of garbage.

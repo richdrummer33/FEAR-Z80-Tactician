@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-  Bake the E1M1 pool room and build the Game Gear ROM, on this PC's GPU, through WSL2.
+  Bake E1M1 (the pool room, or the whole main route) and build the Game Gear ROM,
+  on this PC's GPU, through WSL2.
 
 .DESCRIPTION
   1. Checks WSL2.
@@ -13,6 +14,8 @@
 .EXAMPLE
   .\bake.ps1                      # everything with defaults
 .EXAMPLE
+  .\bake.ps1 -Scene route         # the main route, start room to exit (256 MiB cart)
+.EXAMPLE
   .\bake.ps1 -Fresh               # also refit palettes and tile set
 .EXAMPLE
   .\bake.ps1 -Tracer cpu          # render on the CPU (C tracer)
@@ -23,6 +26,12 @@
 #>
 [CmdletBinding()]
 param(
+  # What to bake: pool (the start room, 64 MiB) or route (start room to exit,
+  # main doors open, nukage and secrets off the walk; 256 MiB, ~3x the bake time).
+  [ValidateSet('pool','route')][string]$Scene = 'pool',
+  # Cart size in MiB; 0 = the scene's own (pool 64, route 256). Over 64 needs an
+  # emulator build that takes big GG-X carts.
+  [ValidateSet(0,64,128,256,512,1024)][int]$CartMiB = 0,
   # Re-fit the sample views, palettes and tile set (adds ~3-4 min).
   [switch]$Fresh,
   # Throw away a half-finished bake instead of resuming it.
@@ -33,10 +42,11 @@ param(
   [ValidateSet('auto','gpu','cpu')][string]$TileFit = 'auto',
   # Dither patches a view: fewer = smaller cart, a little less smooth.
   [ValidateRange(0,360)][int]$MaxB = 64,
-  # Spots rendered to fit palettes and tiles (only with -Fresh or a first run).
-  [ValidateRange(4,400)][int]$SampleSpots = 48,
-  # Where the ROM and previews are copied (Windows folder).
-  [string]$OutDir = (Join-Path $PSScriptRoot 'out'),
+  # Spots rendered to fit palettes and tiles (only with -Fresh or a first run;
+  # 0 = the scene's: pool 48, route 96).
+  [ValidateRange(0,400)][int]$SampleSpots = 0,
+  # Where the ROM and previews are copied (Windows folder; default out\<scene>).
+  [string]$OutDir = '',
   # The project folder to install from (default: next to this script).
   [string]$Source = '',
   # WSL distro (default: your default distro).
@@ -99,7 +109,7 @@ function Play-DoneSound {
 function Q([string]$s) { "'" + ($s -replace "'", "'\''") + "'" }   # bash single-quote
 
 Write-Host ''
-Write-Host ' E1M1 pool room - GPU bake launcher' -ForegroundColor White
+Write-Host (' E1M1 ' + $(if ($Scene -eq 'route') { 'main route' } else { 'pool room' }) + ' - GPU bake launcher') -ForegroundColor White
 Write-Host ''
 
 # 1. WSL
@@ -153,11 +163,12 @@ if ($Setup -or -not $venvOk) {
 }
 
 # 4. bake
+if (-not $OutDir) { $OutDir = Join-Path (Join-Path $PSScriptRoot 'out') $Scene }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path $OutDir).Path
 $outW = WslOut ("wslpath -a " + (Q ($OutDir -replace '\\', '/')))
 if (-not $outW) { Fail "Can't map $OutDir into WSL." }
-$a = @('--tracer', $Tracer, '--tilefit', $TileFit, '--max-b', $MaxB, '--sample-spots', $SampleSpots, '--copy-to', (Q $outW))
+$a = @('--scene', $Scene, '--cart-mib', $CartMiB, '--tracer', $Tracer, '--tilefit', $TileFit, '--max-b', $MaxB, '--sample-spots', $SampleSpots, '--copy-to', (Q $outW))
 if ($Fresh) { $a += '--fresh' }
 if ($RestartBake) { $a += '--restart-bake' }
 if ($Ascii) { $a += '--ascii' }
@@ -166,7 +177,7 @@ Say 'Baking'
 & wsl.exe @distroArgs --exec bash -lc ("source ~/mbvenv/bin/activate && cd " + (Q $repo) + " && python3 tools/meshbake/bake_ui.py " + ($a -join ' '))
 $code = $LASTEXITCODE
 if ($code -eq 0) {
-  $rom = Join-Path $OutDir 'e1m1_pool_persp.gg'
+  $rom = Join-Path $OutDir ('e1m1_' + $Scene + '_persp.gg')
   Write-Host ''
   Write-Host "   ROM:      $rom" -ForegroundColor Green
   Write-Host "   Previews: $(Join-Path $OutDir 'preview')" -ForegroundColor Green

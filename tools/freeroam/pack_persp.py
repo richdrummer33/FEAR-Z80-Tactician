@@ -143,6 +143,8 @@ def main():
     ap.add_argument("tiles")
     ap.add_argument("out")
     ap.add_argument("--data-bank", type=int, default=16)
+    ap.add_argument("--cart-mib", type=int, default=64,
+                    help="cartridge size the data must fit (64; 128..1024 need an emulator that takes them)")
     ap.add_argument("--start", type=float, nargs=3, default=(78.0, -14.0, 90.0),
                     metavar=("X", "Y", "DEG"))
     ap.add_argument("--walk", type=float, default=8.0, help="world units / s")
@@ -215,6 +217,7 @@ def main():
     step("laying out 16 KiB banks")
     # Banks
     nx, ny = lat["nx"], lat["ny"]
+    assert nx * ny < 65536 and nx < 32768 and ny < 32768, "grid over the runtime's 16-bit cell index"
     grid = np.full(nx * ny, 0xFFFF, np.uint16)
     for y, row in enumerate(lat["grid"]):
         for x, v in enumerate(row):
@@ -242,14 +245,16 @@ def main():
         vbanks.append(bytes(cur) + b"\xff" * (BANK - len(cur)))
     sig_bank = max(view_bank + len(vbanks), 256)
     end_bank = sig_bank + 1
-    if end_bank > 4096:
+    nbanks = a.cart_mib * 2 ** 20 // BANK
+    assert nbanks <= 65536, "the 16-bit bank register reaches 1024 MiB"
+    if end_bank > nbanks:
         # what a fit needs (tools/meshbake/bake_ui.py picks the dither cap
         # from it): each view's A stream size and the first free view bank
         os.makedirs(a.out, exist_ok=True)
         np.save(os.path.join(a.out, "fit_a_lens.npy"), a_lens)
-        json.dump({"view_bank": view_bank, "last_bank": 4095, "bank": BANK},
+        json.dump({"view_bank": view_bank, "last_bank": nbanks - 1, "cart_mib": a.cart_mib, "bank": BANK},
                   open(os.path.join(a.out, "fit.json"), "w"))
-    assert end_bank <= 4096, "data exceeds 64 MiB: %d banks" % end_bank
+    assert end_bank <= nbanks, "data exceeds %d MiB: %d banks" % (a.cart_mib, end_bank)
     os.makedirs(a.out, exist_ok=True)
     with open(os.path.join(a.out, "fr_data.bin"), "wb") as f:
         f.write(tbytes + b"\xff" * (tbanks * BANK - len(tbytes)))
@@ -330,7 +335,7 @@ def main():
                             "p95": int(np.percentile(sizes, 95)), "max": int(sizes.max())},
            "banks": {"table": table_bank, "tiles": tile_bank, "index": index_bank,
                      "views": view_bank, "view_banks": len(vbanks), "end": end_bank},
-           "image_used_mib": round(end_bank * BANK / 2 ** 20, 2)}
+           "image_used_mib": round(end_bank * BANK / 2 ** 20, 2), "cart_mib": a.cart_mib}
     if nbs:
         rep["b_patches"] = {"mean": round(float(np.mean(nbs)), 1),
                             "p95": int(np.percentile(nbs, 95)), "max": int(max(nbs))}

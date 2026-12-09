@@ -333,8 +333,8 @@ static void set_r2(uint8_t v){
 #endif
 
 /* --- data ----------------------------------------------------------------- */
-static uint16_t node_at(uint8_t gx,uint8_t gy){
-    uint16_t i=(uint16_t)gy*FR_NX+gx;
+static uint16_t node_at(uint16_t gx,uint16_t gy){
+    uint16_t i=gy*FR_NX+gx;     /* nx * ny <= 65535 cells */
     map2(FR_TABLE_BANK+(i>>13));
     return *(const uint16_t *)(0x8000u+((i&0x1FFFu)<<1));
 }
@@ -366,7 +366,7 @@ static void set_vscroll(int8_t v){
 #endif
 static uint16_t g_yaw;
 static int16_t g_vf,g_vs,g_vw;      /* forward, strafe, turn speeds */
-static uint8_t g_gx,g_gy;
+static uint16_t g_gx,g_gy;         /* 16-bit: a route grid can pass 255 a side */
 static uint16_t g_want;             /* node at the player's position */
 
 static int16_t ease(int16_t v,int8_t dir,int16_t vmax,int16_t acc){
@@ -378,10 +378,10 @@ static int16_t round_hi(int32_t v){
     v+=0x8000;
     return ((int16_t *)&v)[1];
 }
-static uint16_t walkable(int32_t x,int32_t y,uint8_t *gx,uint8_t *gy){
+static uint16_t walkable(int32_t x,int32_t y,uint16_t *gx,uint16_t *gy){
     int16_t rx=round_hi(x),ry=round_hi(y);
     if(rx<0||ry<0||rx>=(int16_t)FR_NX||ry>=(int16_t)FR_NY)return NONE;
-    *gx=(uint8_t)rx;*gy=(uint8_t)ry;
+    *gx=(uint16_t)rx;*gy=(uint16_t)ry;
     if(*gx==g_gx&&*gy==g_gy)return g_want;
     return node_at(*gx,*gy);
 }
@@ -405,7 +405,7 @@ static void move(uint8_t keys){
     {
     int8_t c,s;
     int32_t dx,dy,nx,ny,opx=g_px,opy=g_py;
-    uint8_t gx,gy;
+    uint16_t gx,gy;
     uint16_t n,st;
     g_vf=ease(g_vf,(keys&J_UP)?1:(keys&J_DOWN)?-1:0,fmax,FR_FWD_ACC);
     g_vs=ease(g_vs,(keys&J_A)?1:(keys&J_B)?-1:0,smax,FR_STRAFE_ACC);
@@ -541,7 +541,7 @@ void main(void){
     vram_addr(0x3000u);
     for(i=0u;i<0x400u;++i){VDP_DATA=0u;VDP_DATA=0u;}
     g_px=FR_START_X;g_py=FR_START_Y;g_yaw=FR_START_YAW;
-    g_gx=(uint8_t)((g_px+0x8000)>>16);g_gy=(uint8_t)((g_py+0x8000)>>16);
+    g_gx=(uint16_t)((g_px+0x8000)>>16);g_gy=(uint16_t)((g_py+0x8000)>>16);
     g_want=node_at(g_gx,g_gy);
     g_fr_px=g_px;g_fr_py=g_py;g_fr_yaw=g_yaw;
     {
@@ -673,7 +673,7 @@ work_done:
 #else
     /* start */
     g_px=FR_START_X;g_py=FR_START_Y;g_yaw=FR_START_YAW;
-    g_gx=(uint8_t)((g_px+0x8000)>>16);g_gy=(uint8_t)((g_py+0x8000)>>16);
+    g_gx=(uint16_t)((g_px+0x8000)>>16);g_gy=(uint16_t)((g_py+0x8000)>>16);
     g_want=node_at(g_gx,g_gy);
     g_fr_px=g_px;g_fr_py=g_py;g_fr_yaw=g_yaw;
     disp_node=g_want;disp_head=heading_now();

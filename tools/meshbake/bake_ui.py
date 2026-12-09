@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
-"""E1M1 pool-room bake with a live terminal view of every stage.
+"""E1M1 bakes (the pool room, or the main route) with a live terminal view of
+every stage.
 
-    python3 tools/meshbake/bake_ui.py [options]        (from the repo root)
+    python3 tools/meshbake/bake_ui.py [--scene pool|route] [options]   (from the repo root)
+
+--scene route bakes the whole main route, start room to exit room: the
+three main doors opened (level_edit.py, from the scene's "soup_edit"),
+nukage not walkable, secrets left shut. About 5,100 spots / 327,000 views;
+it needs a 256 MiB cart (--cart-mib), which the emulator must accept.
 
 Runs the whole chain: environment check, tracer build, sample, palettes,
 tile set, bake, previews, pack, ROM (and an optional copy to Windows). The
@@ -25,9 +31,14 @@ import threading
 import time
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
-SOUP = "build/meshbake/e1m1.soup"
-CFG = "tools/meshbake/scenes/e1m1_poolroom.json"
-ROM = "build/meshbake/e1m1_pool_persp.gg"
+BASE_SOUP = "build/meshbake/e1m1.soup"     # the level as converted (ships in the kit)
+SCENES = {
+    "pool": {"soup": BASE_SOUP, "cfg": "tools/meshbake/scenes/e1m1_poolroom.json",
+             "rom": "build/meshbake/e1m1_pool_persp.gg", "out": "build/meshbake/pool4", "cart": 64, "spots": 48},
+    "route": {"soup": "build/meshbake/e1m1_route.soup", "cfg": "tools/meshbake/scenes/e1m1_route.json",
+              "rom": "build/meshbake/e1m1_route_persp.gg", "out": "build/meshbake/route16", "cart": 256, "spots": 96},
+}
+SOUP = CFG = ROM = None                     # set from --scene in main()
 MB = [sys.executable, "-u", "tools/meshbake/meshbake.py"]
 
 
@@ -359,13 +370,13 @@ def check_env(st, o, ui):
     lcc = os.path.join(os.environ.get("GBDK", os.path.join(ROOT, ".toolchain", "gbdk")), "bin", "lcc")
     if not os.path.exists(lcc):
         raise RuntimeError("GBDK not found at %s (it ships in the kit's .toolchain/)" % lcc)
-    if not os.path.exists(os.path.join(ROOT, SOUP)):
-        raise RuntimeError("missing %s (the level mesh; it ships in the kit)" % SOUP)
+    if not os.path.exists(os.path.join(ROOT, BASE_SOUP)):
+        raise RuntimeError("missing %s (the level mesh; it ships in the kit)" % BASE_SOUP)
     return info
 
 
 # ----------------------------------------------------------------------------
-# fitting the cart: the most dither patches a view that still fit 64 MiB
+# fitting the cart: the most dither patches a view that still fit the cart
 
 def fit_cap(out, margin_banks=2):
     """After pack_persp overflowed (it leaves pack/fit.json and each view's A
@@ -394,7 +405,7 @@ def fit_cap(out, margin_banks=2):
         return nb + (1 if cur else 0)
     if banks(0) > room:
         raise RuntimeError("even with no dither the views need %d banks of %d: the A frames alone are "
-                           "too big for 64 MiB" % (banks(0), room))
+                           "too big for %d MiB (try a bigger --cart-mib)" % (banks(0), room, info.get("cart_mib", 64)))
     lo, hi = 0, int(n.max())
     while lo < hi:                       # largest cap that fits
         mid = (lo + hi + 1) // 2
@@ -408,15 +419,21 @@ def fit_cap(out, margin_banks=2):
 # ----------------------------------------------------------------------------
 
 def main():
-    ap = argparse.ArgumentParser(description="E1M1 pool-room bake with live progress.",
+    global SOUP, CFG, ROM
+    ap = argparse.ArgumentParser(description="E1M1 bake with live progress.",
                                  formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    ap.add_argument("--out", default="build/meshbake/pool4", help="bake folder (resumes if a bake is there)")
+    ap.add_argument("--scene", choices=sorted(SCENES), default="pool",
+                    help="pool: the start room; route: start room to exit, main doors open")
+    ap.add_argument("--out", default="", help="bake folder, resumes if a bake is there (default: per scene)")
+    ap.add_argument("--cart-mib", type=int, default=0, choices=[0, 64, 128, 256, 512, 1024],
+                    help="cart size; 0 = the scene's (pool 64, route 256). Over 64 needs an emulator that takes it")
     ap.add_argument("--fresh", action="store_true", help="redo sample views, palettes and tile set too")
     ap.add_argument("--restart-bake", action="store_true", help="throw away a part-done bake and start it over")
     ap.add_argument("--tracer", choices=["auto", "gpu", "cpu"], default="auto", help="who renders the views")
     ap.add_argument("--tilefit", choices=["auto", "gpu", "cpu"], default="auto", help="who fits tiles (pair-snap)")
     ap.add_argument("--max-b", type=int, default=64, help="dither patches a view (fewer = smaller cart)")
-    ap.add_argument("--sample-spots", type=int, default=48, help="spots rendered for palettes/tiles (--fresh)")
+    ap.add_argument("--sample-spots", type=int, default=0,
+                    help="spots rendered for palettes/tiles (first run or --fresh); 0 = the scene's (pool 48, route 96)")
     ap.add_argument("--tiles", type=int, default=384, help="tile-set size (<= 384 with dither)")
     ap.add_argument("--copy-to", default="", help="also copy the ROM and previews here (e.g. /mnt/c/...)")
     ap.add_argument("--log", default="", help="log file (default OUT/bake_ui.log)")
@@ -424,7 +441,12 @@ def main():
     ap.add_argument("--no-color", action="store_true", help="no colours")
     o = ap.parse_args()
     os.chdir(ROOT)
-    out = o.out
+    sc = SCENES[o.scene]
+    SOUP, CFG, ROM = sc["soup"], sc["cfg"], sc["rom"]
+    cart = o.cart_mib or sc["cart"]
+    o.sample_spots = o.sample_spots or sc["spots"]
+    cfg = json.load(open(CFG))
+    out = o.out or sc["out"]
     os.makedirs(out, exist_ok=True)
     log_path = o.log or os.path.join(out, "bake_ui.log")
     log = open(log_path, "a")
@@ -436,7 +458,7 @@ def main():
 
     stages = [
         Stage("env", "Check environment", 2, [("Python", .2), ("GPU", .6), ("C compiler", .2)]),
-        Stage("build", "Build C tracer", 5),
+        Stage("build", "Build C tracer" + (" + open the doors" if cfg.get("soup_edit") else ""), 5),
         Stage("sample", "Render sample views", 25, [("light cache", .4), ("rendering", .6)]),
         Stage("palette", "Fit two 16-colour palettes", 60,
               [("reading", .05), ("32-colour", .35), ("splitting", .4), ("refitting", .15), ("neutral", .05)]),
@@ -446,13 +468,13 @@ def main():
         Stage("preview", "Draw previews", 5),
         Stage("pack", "Pack cartridge data", 90,
               [("parsing", .3), ("short", .25), ("dither", .25), ("decode", .05), ("laying", .15)]),
-        Stage("rom", "Build 64 MiB GG-X ROM", 20),
+        Stage("rom", "Build %d MiB GG-X ROM" % cart, 20 * max(1, cart // 64)),
     ]
     if o.copy_to:
         stages.append(Stage("copy", "Copy ROM + previews out", 2))
     S = {st.key: st for st in stages}
-    header = ["out %s  ·  tracer %s  ·  tile-fit %s  ·  dither %d/view%s" % (
-        out, o.tracer, o.tilefit, o.max_b, "  ·  fresh" if o.fresh else "")]
+    header = ["scene %s  ·  out %s  ·  cart %d MiB  ·  tracer %s  ·  tile-fit %s  ·  dither %d/view%s" % (
+        o.scene, out, cart, o.tracer, o.tilefit, o.max_b, "  ·  fresh" if o.fresh else "")]
     ui = UI(stages, style, header, log_path, live)
     run = Runner(ui, log)
 
@@ -495,8 +517,15 @@ def main():
         if not os.path.exists(lat):     # a new OUT folder: the walkable grid first (part of sample)
             S["sample"].plan = [("walkable", .2), ("light cache", .3), ("rendering", .5)]
 
-        go("build", [sys.executable, "-c", "import sys; sys.path.insert(0,'tools/meshbake'); "
-                     "import meshbake as m; print(m.tracer_bin())"])
+        def do_build(st):
+            run.run(st, [sys.executable, "-c", "import sys; sys.path.insert(0,'tools/meshbake'); "
+                         "import meshbake as m; print(m.tracer_bin())"])
+            if cfg.get("soup_edit") and not os.path.exists(SOUP):
+                # the scene's level edit (doors opened), from the converted level
+                st.start_sub("opening the doors (level_edit.py)")
+                ed = cfg["soup_edit"]
+                run.run(st, [sys.executable, "-u", "tools/meshbake/level_edit.py", ed[0], BASE_SOUP, SOUP] + ed[1:])
+        go("build", do_build)
         fresh_needed = o.fresh or not os.path.exists(os.path.join(out, "palettes.json"))
 
         def do_sample(st):
@@ -515,6 +544,8 @@ def main():
                 if os.path.exists(p):
                     os.remove(p)
         L = json.load(open(lat))
+        if L["nx"] * L["ny"] >= 65536:
+            raise RuntimeError("walkable grid %d x %d is over the runtime's 65535 cells" % (L["nx"], L["ny"]))
         nnodes = L.get("nodes") or sum(v >= 0 for row in L["grid"] for v in row)
         start = L["start_node"] * 64
         S["bake"].title = "Bake: trace + tile-fit %s views" % format(nnodes * 64, ",")
@@ -535,7 +566,8 @@ def main():
 
         def do_pack(st):
             cmd = [sys.executable, "-u", "tools/freeroam/pack_persp.py", "-", os.path.join(out, "palettes.json"),
-                   out, out, os.path.join(out, "pack"), "--start", "-780", "-3232", "180",
+                   out, out, os.path.join(out, "pack"), "--cart-mib", str(cart),
+                   "--start", str(cfg["start"][0]), str(-cfg["start"][1]), str(cfg["start"][2]),
                    "--walk", "128", "--strafe", "96", "--turn", "2", "--sprint", "2"]
             margin = 2
             for attempt in range(4):
@@ -543,9 +575,9 @@ def main():
                     run.run(st, cmd)
                     break
                 except RuntimeError as e:
-                    if "exceeds 64 MiB" not in str(e) or attempt == 3:
+                    if "data exceeds" not in str(e) or attempt == 3:
                         raise
-                st.start_sub("over 64 MiB: working out how much dither fits")
+                st.start_sub("over %d MiB: working out how much dither fits" % cart)
                 cap, mean_after, mean_before = fit_cap(out, margin)
                 st.start_sub("trimming dither to %d patches a view (%.0f -> %.0f on average)" % (
                     cap, mean_before, mean_after))
@@ -559,7 +591,7 @@ def main():
 
         def do_rom(st):
             st.start_sub("compiling the runtime (GBDK) and laying out banks")
-            run.run(st, ["bash", "tools/freeroam/build_freeroam_rom.sh", os.path.join(out, "pack"), ROM, "64"],
+            run.run(st, ["bash", "tools/freeroam/build_freeroam_rom.sh", os.path.join(out, "pack"), ROM, str(cart)],
                     env_extra={"FR_MAIN": "main_fr_persp_gg.c"})
             st.note = ROM
         go("rom", do_rom)

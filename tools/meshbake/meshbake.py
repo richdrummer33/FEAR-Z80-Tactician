@@ -53,6 +53,18 @@ LUMA = np.array([0.299, 0.587, 0.114], np.float32)
 # --------------------------------------------------------------------------
 # geometry (numpy ray casts against the soup, for the lattice only)
 
+def read_soup_materials(path):
+    """Each triangle's material index."""
+    b = open(path, "rb").read()
+    nmat, ntri = np.frombuffer(b, "<u4", 2, 8)
+    off = 16
+    for _ in range(nmat):
+        _, _, w, h = np.frombuffer(b, "<u4", 4, off)
+        off += 16 + int(w) * int(h) * 3
+    t = np.frombuffer(b, np.dtype([("p", "<f4", 9), ("uv", "<f4", 6), ("m", "<u4")]), int(ntri), off)
+    return t["m"].astype(np.int64)
+
+
 def read_soup(path):
     b = open(path, "rb").read()
     assert b[:6] == b"PSOUP1"
@@ -111,10 +123,32 @@ def lattice(o):
     pts = np.stack([X.ravel(), Y.ravel()], 1)
     m = len(pts)
     # floor: straight down from probe_z
-    o_ = np.column_stack([pts, np.full(m, float(cfg["probe_z"]))])
-    t, tri = c.hit(o_, np.tile([0.0, 0.0, -1.0], (m, 1)), 1000.0)
+    # Pass through the backs of ceilings (a low corridor seen from above
+    # probe_z) until an up-facing floor is hit: up to 4 layers.
+    pz = float(cfg["probe_z"])
+    o_ = np.column_stack([pts, np.full(m, pz)])
+    t = np.full(m, np.inf)
+    tri = np.full(m, -1)
+    todo = np.arange(m)
+    for _ in range(4):
+        tt, tr = c.hit(o_[todo], np.tile([0.0, 0.0, -1.0], (len(todo), 1)), 1000.0)
+        t[todo], tri[todo] = tt, tr
+        back = np.isfinite(tt) & (tr >= 0) & (c.N[np.maximum(tr, 0), 2] < -0.7)
+        todo2 = todo[back]
+        if not len(todo2):
+            break
+        o_[todo2, 2] = pz - t[todo2] - 0.5
+        t[todo2] = np.inf
+        todo = todo2
+    hit_z = o_[:, 2] - t
+    t = pz - hit_z
     ok = np.isfinite(t) & (tri >= 0)
-    ok &= np.abs(c.N[np.maximum(tri, 0), 2]) > 0.7
+    ok &= c.N[np.maximum(tri, 0), 2] > 0.7
+    if cfg.get("nowalk_materials"):          # e.g. nukage: never a place to stand
+        mat = read_soup_materials(o.soup)
+        ok &= ~np.isin(mat[np.maximum(tri, 0)], cfg["nowalk_materials"])
+    for r in cfg.get("exclude_rects", []):    # areas left out by hand
+        ok &= ~((pts[:, 0] >= r[0]) & (pts[:, 0] <= r[2]) & (pts[:, 1] >= r[1]) & (pts[:, 1] <= r[3]))
     fz = cfg["probe_z"] - np.where(ok, t, 0)
     # headroom
     up, _ = c.hit(np.column_stack([pts, fz + 1]), np.tile([0.0, 0.0, 1.0], (m, 1)), 1000.0)
@@ -175,6 +209,8 @@ def lattice(o):
     Image.fromarray(img).resize((nx * 6, ny * 6), Image.NEAREST).save(os.path.join(o.out, "map.png"))
     rep = {"nodes": len(nodes), "grid": [nx, ny], "views": len(nodes) * cfg["headings"],
            "start_node": lat["start_node"]}
+    if nx > 255 or ny > 255:
+        print("note: grid %d x %d is over 255 a side; the runtime keeps grid x/y in 16 bits" % (nx, ny))
     print(json.dumps(rep))
 
 

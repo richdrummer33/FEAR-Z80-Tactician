@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 # Copied from the GG-X source drop (ggx/build_rom.py; only this note added), so
-# the ROM build does not depend on where that tree is unpacked.
+# the ROM build does not depend on where that tree is unpacked. Capacities past
+# 64 MiB (128..1024: the 16-bit bank register's reach) are this repo's addition
+# and need an emulator build that accepts them.
 """Build a raw GG-X v1 .gg image. Base code and assets are supplied by developer."""
 import argparse, hashlib, json
 from pathlib import Path
 BANK=0x4000
 MARKER_OFFSET=0x7fd0
 MARKER=b'GGX1-16K-BANKED!'
-CAPACITIES=(4,8,16,32,64)
+CAPACITIES=(4,8,16,32,64,128,256,512,1024)
 def build(base:bytes, size_mib:int=64, assets=(), replace_marker=False):
-    if size_mib not in CAPACITIES: raise ValueError('capacity must be 4, 8, 16, 32 or 64 MiB')
+    if size_mib not in CAPACITIES: raise ValueError('capacity must be one of %s MiB'%(CAPACITIES,))
     size=size_mib*1024*1024
     if len(base)<0x100 or len(base)>size: raise ValueError('base size outside cartridge capacity')
     image=bytearray(b'\xff')*size;image[:len(base)]=base
