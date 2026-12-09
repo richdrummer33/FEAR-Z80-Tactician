@@ -279,23 +279,48 @@ def shade_one(a, pre=None):
         part = (cov > 0) & (cov < 1) & okr & near
         ys, xs = np.nonzero(part)
         errs = {}
-        for y, x in zip(ys, xs):
-            f = famn[y, x]
-            st = sa[y, x] if statue[y, x] else san[y, x]
-            sc = np.array(rgb[sid(f, st)], float)
-            bg = roomn[y, x]
-            want = cov[y, x] * sc + (1 - cov[y, x]) * np.array(rgb[bg], float)
-            opts = [(sid(f, k), np.array(rgb[sid(f, k)], float)) for k in range(5 if o.stops == 5 else 3)]
-            opts.append((bg, np.array(rgb[bg], float)))
-            ds = sorted((float(((c - want) ** 2).sum()), i) for i, c in opts)
-            A[y, x] = B[y, x] = ds[0][1]
-            # Best pair to alternate: the two colours whose average is
-            # nearest the mix. Gain = how much closer that gets.
-            bp = min(((float((((ci + cj) / 2 - want) ** 2).sum()), i, j)
-                      for i, ci in opts for j, cj in opts if i != j),
-                     default=None)
-            if bp and bp[0] < ds[0][0]:
-                errs[(y, x)] = (ds[0][0] - bp[0], bp[1], bp[2])
+        if len(ys):
+            # Whole-array form of the per-pixel choice: identical results,
+            # including ties (the smaller colour id wins, as with sorted()).
+            pal = np.array([rgb.get(i, (0, 0, 0)) for i in range(256)], float)
+            nst = 5 if o.stops == 5 else 3
+            fq = famn[ys, xs]
+            st = np.where(statue[ys, xs], sa[ys, xs], san[ys, xs])
+            cv = cov[ys, xs][:, None]
+            bg = roomn[ys, xs]
+            want = cv * pal[sid(fq, st)] + (1 - cv) * pal[bg]
+            oid = np.concatenate([sid(fq[:, None], np.arange(nst)[None, :]),
+                                  bg[:, None]], 1)                        # n x m
+            ocol = pal[oid]                                                # n x m x 3
+            d1 = ((ocol - want[:, None, :]) ** 2).sum(-1)
+            n, m = oid.shape
+            # argmin of (d, id): smallest d, ties to the smallest id
+            key_best = np.full(n, np.inf)
+            best = np.zeros(n, int)
+            for k in range(m):
+                better = (d1[:, k] < key_best) | ((d1[:, k] == key_best) & (oid[:, k] < oid[np.arange(n), best]))
+                best = np.where(better, k, best)
+                key_best = np.where(better, d1[:, k], key_best)
+            pick = oid[np.arange(n), best]
+            A[ys, xs] = pick
+            B[ys, xs] = pick
+            if o.aa_cells:
+                # best ordered pair (d, i, j), i != j
+                bd = np.full(n, np.inf)
+                bi = np.zeros(n, int)
+                bj = np.zeros(n, int)
+                for a_ in range(m):
+                    for b_ in range(m):
+                        if a_ == b_:
+                            continue
+                        d2 = ((((ocol[:, a_] + ocol[:, b_]) / 2) - want) ** 2).sum(-1)
+                        ia, ib = oid[:, a_], oid[:, b_]
+                        better = (d2 < bd) | ((d2 == bd) & ((ia < bi) | ((ia == bi) & (ib < bj))))
+                        bd = np.where(better, d2, bd)
+                        bi = np.where(better, ia, bi)
+                        bj = np.where(better, ib, bj)
+                for k in np.nonzero(bd < key_best)[0]:
+                    errs[(int(ys[k]), int(xs[k]))] = (float(key_best[k] - bd[k]), int(bi[k]), int(bj[k]))
         stats["aa_px"] += int(part.sum())
         if o.aa_cells:
             gain = collections.Counter()
