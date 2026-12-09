@@ -104,7 +104,7 @@ def nearest(mask, values, fill):
     return out, got
 
 
-def main():
+def parser():
     ap = argparse.ArgumentParser()
     ap.add_argument("bake")
     ap.add_argument("out")
@@ -156,6 +156,11 @@ def main():
                          "(uint8 = 16 x the 0-15 GG level, H x W x 3) before stops and dither, with "
                          "partial coverage and the floor shadow edge blended; "
                          "the reference for dither experiments (5 stops)")
+    return ap
+
+
+def main():
+    ap = parser()
     o = ap.parse_args()
     global W, O, RGB, LO, HI, Q5
     W = o.width
@@ -211,9 +216,38 @@ def main():
 
 
 def shade_one(a, pre=None):
-    o, rgb, lo, hi, q5 = O, RGB, LO, HI, Q5
+    o = O
     if pre is None:
         ids, cap = load(o.bake, a)
+    else:
+        ids, cap = pre[0], pre[1]
+    fpath = os.path.join(o.bake, fname(a, ".fcov"))
+    fraw = np.fromfile(fpath, np.uint8) if os.path.exists(fpath) else None
+    A, B, T, stats = shade_core(ids, cap, fraw, pre)
+    if T is not None:
+        T.tofile(os.path.join(o.out, fname(a, ".truth")))
+    A.astype(np.uint8).tofile(os.path.join(o.out, fname(a, ".a.ids")))
+    B.astype(np.uint8).tofile(os.path.join(o.out, fname(a, ".b.ids")))
+    return stats
+
+
+def setup(o, thresholds):
+    """Module state for shade_core without main() (streaming callers)."""
+    global W, O, RGB, LO, HI, Q5
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from ttcolours import gg_colours
+    W, O = o.width, o
+    RGB = gg_colours(o.design)
+    th = json.load(open(thresholds))
+    LO, HI, Q5 = th["lo"], th["hi"], np.array(th["q5"])
+
+
+def shade_core(ids, cap, fraw, pre=None):
+    """One view in memory: baked ids, capture, floor-coverage bytes (or None)
+    -> phase A ids, phase B ids, truth (uint8 RGB x16, or None), stats."""
+    o, rgb, lo, hi, q5 = O, RGB, LO, HI, Q5
+    if pre is None:
         statue = ids >= 16
         b = brightness(cap, o) * (1 - o.ssao * ssao(cap, statue, o))
     else:
@@ -333,9 +367,8 @@ def shade_one(a, pre=None):
                     # and an edge never blinks as one block.
                     A[y, x], B[y, x] = (i, j) if (x + y) & 1 else (j, i)
             stats["aa_temporal_cells"] = stats.get("aa_temporal_cells", 0) + len(pick)
-    fpath = os.path.join(o.bake, fname(a, ".fcov"))
-    if o.floor and os.path.exists(fpath):
-        raw = np.fromfile(fpath, np.uint8)
+    if o.floor and fraw is not None:
+        raw = fraw
         flag, fc = raw[:H * W].reshape(H, W), raw[H * W:].reshape(H, W).astype(int)
         yy, xx = np.indices((H, W))
         bay = BAYER4[yy & 3, xx & 3]
@@ -348,16 +381,15 @@ def shade_one(a, pre=None):
         B[soft] = np.where(litB, LIT_FLOOR, AMB_FLOOR)[soft]
         stats["floor_flicker_px"] = stats.get("floor_flicker_px", 0) + int(
             (soft & (litA != litB)).sum())
+    T = None
     if o.truth:
-        write_truth(o, a, rgb, ids, cap, statue, b, q5, fam, lit, famn, roomn, okr, cov, sid)
+        T = make_truth(o, fraw, rgb, ids, cap, statue, b, q5, fam, lit, famn, roomn, okr, cov, sid)
     stats["flicker_px"] += int((A != B).sum())
     stats["statue_px"] += int(statue.sum())
-    A.astype(np.uint8).tofile(os.path.join(o.out, fname(a, ".a.ids")))
-    B.astype(np.uint8).tofile(os.path.join(o.out, fname(a, ".b.ids")))
-    return stats
+    return A, B, T, stats
 
 
-def write_truth(o, a, rgb, ids, cap, statue, b, q5, fam, lit, famn, roomn, okr, cov, sid):
+def make_truth(o, fraw, rgb, ids, cap, statue, b, q5, fam, lit, famn, roomn, okr, cov, sid):
     """Continuous-tone reference: the statue's brightness placed between the
     five stops (stop k is centred between thresholds k-1 and k), each stop's
     colour interpolated; room pixels as baked; partial coverage mixed."""
@@ -380,14 +412,13 @@ def write_truth(o, a, rgb, ids, cap, statue, b, q5, fam, lit, famn, roomn, okr, 
     near[:, :-1] |= near[:, 1:].copy()
     part = (cov > 0) & (cov < 1) & okr & near
     T[part] = cov[part, None] * col[part] + (1 - cov[part, None]) * pal[roomn[part]]
-    fpath = os.path.join(o.bake, fname(a, ".fcov"))
-    if os.path.exists(fpath):
-        raw = np.fromfile(fpath, np.uint8)
+    if fraw is not None:
+        raw = fraw
         flag, fc = raw[:H * W].reshape(H, W), raw[H * W:].reshape(H, W) / 255.0
         soft = (flag > 0) & ((ids == AMB_FLOOR) | (ids == LIT_FLOOR)) & ~statue
         mix = fc[..., None] * pal[LIT_FLOOR] + (1 - fc[..., None]) * pal[AMB_FLOOR]
         T[soft] = mix[soft]
-    np.clip(T * 16 + 0.5, 0, 255).astype(np.uint8).tofile(os.path.join(o.out, fname(a, ".truth")))
+    return np.clip(T * 16 + 0.5, 0, 255).astype(np.uint8)
 
 
 if __name__ == "__main__":

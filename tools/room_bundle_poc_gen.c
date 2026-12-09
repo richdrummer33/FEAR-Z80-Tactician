@@ -2902,6 +2902,7 @@ static void bake_doomguy_views(const char *outdir){
     const char *pf=getenv("ROOM_BUNDLE_VIEWS");
     const char *ze=getenv("ROOM_BUNDLE_PANORAMA_Z");
     const char *fe=getenv("ROOM_BUNDLE_VIEWS_FOCAL");
+    const int stream=getenv("ROOM_BUNDLE_VIEWS_STREAM")!=NULL;
     double z=ze?atof(ze):11.0;
     FILE *in=fopen(pf,"r");
     World w;
@@ -2922,18 +2923,23 @@ static void bake_doomguy_views(const char *outdir){
         tsp_host_composite_reset_cache();
         rmb_capture_begin();
         render_pose(&w,&p,map);
-        g_crop_x0=0;g_crop_w=160;g_crop_append=0;
-        snprintf(q,sizeof(q),"%s/view-%07u.cap",outdir,id);
+        g_crop_x0=0;g_crop_w=160;g_crop_append=(uint8_t)stream;  /* no truncation */
+        /* ROOM_BUNDLE_VIEWS_STREAM: every view's capture, floor coverage and
+         * colour ids go to stdout back to back, in pose order, for a reader
+         * that shades them in memory (tools/freeroam/stream_bake.py). */
+        if(stream)snprintf(q,sizeof(q),"/dev/stdout");
+        else snprintf(q,sizeof(q),"%s/view-%07u.cap",outdir,id);
         if(!rmb_capture_write(q))die("view capture dump failed");
-        snprintf(q,sizeof(q),"%s/view-%07u.fcov",outdir,id);
+        if(!stream)snprintf(q,sizeof(q),"%s/view-%07u.fcov",outdir,id);
         if(!tsp_host_composite_write_floor_cov(q))die("view floor dump failed");
-        snprintf(q,sizeof(q),"%s/view-%07u.ids",outdir,id);
+        if(!stream)snprintf(q,sizeof(q),"%s/view-%07u.ids",outdir,id);
         if(!tsp_host_composite_write_colour_ids(q,ROOM_BUNDLE_DOOMGUY_VISUAL_OWNER))
             die("view id dump failed");
         ++count;
     }
     fclose(in);
-    printf("VIEWS_DONE count=%u\n",count);
+    if(!stream)printf("VIEWS_DONE count=%u\n",count);
+    else fprintf(stderr,"VIEWS_DONE count=%u\n",count);
     g_view_focal=80.0;
 }
 
