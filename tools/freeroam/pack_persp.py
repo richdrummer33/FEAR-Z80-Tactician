@@ -25,6 +25,11 @@ Data, all read through slot 2 (0x8000) with 16-bit banks:
                  11IIIIII         one word from the 64-word short table
                                   (FR_SHORT, in the ROM's header)
                From FR_VIEW_BANK.
+               With temporal dither (TILES_DIR/layouts_b.npy, FR_DITHER) the
+               A stream is followed by B's patches: a count byte, then per
+               patch a gap byte (words on from the last patch, or from word
+               0) and the word, little-endian. B = A with the patches. A gap
+               over 255 takes a filler patch that rewrites A's own word.
 
 Usage: pack_persp.py DESIGN_JSON LOCK_JSON LATTICE_DIR TILES_DIR OUT_DIR
            [--data-bank 16] [--start X Y DEG] [--walk 8] [--strafe 6]
@@ -101,6 +106,32 @@ def decode(data, table):
     return w, i
 
 
+def patches(a, b):
+    """B's patch list against A: count, then (gap, lo, hi) per patch."""
+    out, pos, n = bytearray(), 0, 0
+    for i in np.nonzero(a != b)[0]:
+        i = int(i)
+        while i - pos > 255:                      # filler: A's own word
+            pos += 255
+            out += bytes((255, int(a[pos]) & 255, int(a[pos]) >> 8))
+            n += 1
+        out += bytes((i - pos, int(b[i]) & 255, int(b[i]) >> 8))
+        pos = i
+        n += 1
+    assert n <= 255, n
+    return bytes((n,)) + bytes(out)
+
+
+def apply_patches(words, data):
+    """Host model of the ROM's patcher: data starts at the count byte."""
+    w, pos = list(words), 0
+    for k in range(data[0]):
+        g, lo, hi = data[1 + 3 * k:4 + 3 * k]
+        pos += g
+        w[pos] = lo | hi << 8
+    return w, 1 + 3 * data[0]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("design")
@@ -122,6 +153,10 @@ def main():
     nnodes = lat["nodes"]
     vocab = np.load(os.path.join(a.tiles, "vocab.npy"))
     lay = np.load(os.path.join(a.tiles, "layouts.npy"))
+    bpath = os.path.join(a.tiles, "layouts_b.npy")
+    layb = np.load(bpath) if os.path.exists(bpath) else None
+    if layb is not None:
+        assert len(vocab) <= 384, "dither needs VRAM 0x3000 for the B name table"
     assert len(lay) == nnodes * H, (len(lay), nnodes * H)
     pal = pt.Palettes(a.design, a.lock)
 
@@ -132,9 +167,19 @@ def main():
     table += [0] * (64 - len(table))
     short = {w: k for k, w in enumerate(table)}
     streams = [encode(ops, short) for ops in allops]
+    nbs = []
+    if layb is not None:
+        pl = [patches(lay[v], layb[v]) for v in range(len(lay))]
+        nbs = [p[0] for p in pl]
+        streams = [s + p for s, p in zip(streams, pl)]
     for v in range(0, len(lay), max(1, len(lay) // 3000)):     # host check
         w, used = decode(streams[v], table)
-        assert w == lay[v].tolist() and used == len(streams[v]), v
+        assert w == lay[v].tolist(), v
+        if layb is not None:
+            wb, n = apply_patches(w, streams[v][used:])
+            assert wb == layb[v].tolist() and used + n == len(streams[v]), v
+        else:
+            assert used == len(streams[v]), v
 
     # Banks
     nx, ny = lat["nx"], lat["ny"]
@@ -192,6 +237,7 @@ def main():
            "#define FR_TABLE_BANK %du" % table_bank,
            "#define FR_TILE_BANK %du" % tile_bank,
            "#define FR_TILES %du" % len(vocab),
+           "#define FR_DITHER %du" % (layb is not None),
            "#define FR_INDEX_BANK %du" % index_bank,
            "#define FR_VIEW_BANK %du" % view_bank,
            "#define FR_SIG_BANK %du" % sig_bank,
@@ -234,6 +280,9 @@ def main():
            "banks": {"table": table_bank, "tiles": tile_bank, "index": index_bank,
                      "views": view_bank, "view_banks": len(vbanks), "end": end_bank},
            "image_used_mib": round(end_bank * BANK / 2 ** 20, 2)}
+    if nbs:
+        rep["b_patches"] = {"mean": round(float(np.mean(nbs)), 1),
+                            "p95": int(np.percentile(nbs, 95)), "max": int(max(nbs))}
     json.dump(rep, open(os.path.join(a.out, "fr_pack.json"), "w"), indent=2)
     print(json.dumps(rep, indent=2))
 

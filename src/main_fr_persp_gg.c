@@ -25,6 +25,13 @@
  *
  * Frame: the display is off from line 0xA8 (below the LCD window) to line
  * 0x10 (above it); that blank carries the name writes and the scroll.
+ *
+ * Temporal dither (FR_DITHER): every view has two layouts, A and B (B = A
+ * with a short patch list), in two name tables -- A at 0x3800, B at 0x3000
+ * (so at most 384 tiles) -- and register 2 flips between them every frame;
+ * the eye, and the slow LCD, see their average. A new view takes two
+ * blanks: A is written (and shown), the RAM copy is patched into B while the
+ * display is on, and B is written (and shown) in the next blank.
  */
 #include <stdint.h>
 #include <string.h>
@@ -60,6 +67,7 @@ volatile int32_t g_fr_px, g_fr_py;  /* position, 16.16 lattice units */
 volatile uint16_t g_fr_yaw;      /* heading, 1/128 of a 1/512 turn */
 volatile uint8_t g_fr_wend;      /* V counter after the last name write */
 volatile uint8_t g_fr_t[4];      /* V counter: work start, after move, after decode */
+volatile uint8_t g_fr_phase;     /* dither: name table on screen, 0 = A, 1 = B */
 
 /* --- view decode ---------------------------------------------------------- */
 /* Decoded view: 360 name words, row-major 18 x 20, at a fixed address. */
@@ -67,6 +75,9 @@ volatile uint8_t g_fr_t[4];      /* V counter: work start, after move, after dec
 const uint16_t g_short[64]=FR_SHORT;
 const uint8_t g_backtab[4]={2u,40u,42u,38u};   /* copy distances, bytes */
 const uint8_t *g_dsrc;
+const uint8_t *g_bsrc;     /* after the decode: the view's B patch list */
+uint16_t g_vbank;          /* the view's bank */
+uint8_t g_wtab=0x78u;      /* fr_write's table: VDP write command high byte */
 
 /* Op stream at g_dsrc (slot 2 mapped) -> 720 bytes at LAY. */
 void fr_decode(void) __naked {
@@ -79,7 +90,7 @@ void fr_decode(void) __naked {
     jr nz,00002$
     ld a,d
     cp #0xDA
-    ret z
+    jr z,00099$
 00002$:
     ld a,(hl)
     inc hl
@@ -141,6 +152,44 @@ void fr_decode(void) __naked {
     ldi
     pop hl
     jr 00001$
+00099$:
+    ld (_g_bsrc),hl
+    ret
+    __endasm;
+}
+
+/* Dither: B's patches (count, then gap / word lo / word hi) onto the
+ * decoded view in RAM; the view's bank must be in slot 2. */
+void fr_patch(void) __naked {
+    __asm
+    ld hl,(_g_bsrc)
+    ld a,(hl)
+    inc hl
+    or a
+    ret z
+    ld b,a
+    ld de,#0xD800
+00001$:
+    ld a,(hl)               ; gap in words
+    inc hl
+    ex de,hl
+    ld c,a
+    ld a,b
+    ld b,#0
+    add hl,bc
+    add hl,bc
+    ld b,a
+    ex de,hl
+    ld a,(hl)
+    ld (de),a
+    inc hl
+    inc de
+    ld a,(hl)
+    ld (de),a
+    inc hl
+    dec de
+    djnz 00001$
+    ret
     __endasm;
 }
 
@@ -149,7 +198,9 @@ void fr_decode(void) __naked {
 void fr_write(void) __naked {
     __asm
     ld hl,#0xD800
-    ld de,#0x78CA            ; write | 0x3800 + 3 * 64 + 5 * 2
+    ld a,(_g_wtab)           ; write | table (0x3800 or 0x3000)
+    ld d,a
+    ld e,#0xCA               ; + 3 * 64 + 5 * 2
     ld a,#18
 00001$:
     push af
@@ -243,6 +294,18 @@ static uint8_t on_window(uint8_t v){
     return (uint8_t)(v>=SHOW_LINE&&v<BLANK_LINE);
 }
 
+#define TAB_A 0x78u        /* name table 0x3800, VDP write command high byte */
+#define TAB_B 0x70u        /* name table 0x3000 */
+#define R2_A 0xFFu
+#define R2_B 0xFDu
+static void set_r2(uint8_t v){
+    VDP_CTRL=v;
+    VDP_CTRL=VDP_R2;
+}
+#if FR_DITHER && FR_TILES > 384
+#error "dither: the B name table at 0x3000 leaves room for 384 tiles"
+#endif
+
 /* --- data ----------------------------------------------------------------- */
 static uint16_t node_at(uint8_t gx,uint8_t gy){
     uint16_t i=(uint16_t)gy*FR_NX+gx;
@@ -257,7 +320,8 @@ static void locate(uint16_t node,uint8_t head){
     map2((uint16_t)(FR_INDEX_BANK+(uint16_t)(v>>12)));
     e=(const uint8_t *)(0x8000u+(((uint16_t)v&0x0FFFu)<<2));
     g_dsrc=(const uint8_t *)((uint16_t)e[2]|((uint16_t)e[3]<<8));
-    map2((uint16_t)e[0]|((uint16_t)e[1]<<8));
+    g_vbank=(uint16_t)e[0]|((uint16_t)e[1]<<8);
+    map2(g_vbank);
 }
 
 /* --- movement --------------------------------------------------------------- */
@@ -415,6 +479,75 @@ void main(void){
     for(i=0u;i<FR_TILES*32u;++i)VDP_DATA=((const uint8_t *)0x8000u)[i];
     vram_addr(0x3800u);
     for(i=0u;i<32u*28u;++i){VDP_DATA=0u;VDP_DATA=0u;}
+#if FR_DITHER
+    vram_addr(0x3000u);
+    for(i=0u;i<0x400u;++i){VDP_DATA=0u;VDP_DATA=0u;}
+    g_px=FR_START_X;g_py=FR_START_Y;g_yaw=FR_START_YAW;
+    g_gx=(uint8_t)((g_px+0x8000)>>16);g_gy=(uint8_t)((g_py+0x8000)>>16);
+    g_want=node_at(g_gx,g_gy);
+    g_fr_px=g_px;g_fr_py=g_py;g_fr_yaw=g_yaw;
+    {
+    uint16_t ta_node,tb_node,pend_node;
+    uint8_t ta_head,tb_head,pend_head,stage,phase;
+    ta_node=tb_node=pend_node=g_want;ta_head=tb_head=pend_head=heading_now();
+    locate(pend_node,pend_head);fr_decode();
+    g_wtab=TAB_A;fr_write();
+    map2(g_vbank);fr_patch();
+    g_wtab=TAB_B;fr_write();
+    phase=0u;set_r2(R2_A);
+    set_scroll(scroll_for(ta_head));
+    stage=0u;
+    while(on_window(VDP_VCOUNT)){}
+    while(!on_window(VDP_VCOUNT)){}
+    display(1u);
+    g_fr_node=ta_node;g_fr_head=ta_head;g_fr_scroll=scroll_for(ta_head);g_fr_phase=0u;
+
+    for(;;){
+        uint8_t keys,s,want_head,sh_head;
+        uint16_t sh_node;
+        while(on_window(VDP_VCOUNT)){}
+        display(0u);
+        /* blank: a pending table write (A, then B a blank later), else the
+         * other table; then the register flip and the scroll */
+        s=VDP_VCOUNT;
+        if(stage==1u&&s>=BLANK_LINE&&s<WRITE_LAST){
+            g_wtab=TAB_A;g_fr_t[3]=s;fr_write();g_fr_wend=VDP_VCOUNT;
+            ta_node=pend_node;ta_head=pend_head;phase=0u;stage=2u;
+            ++g_fr_swaps;
+        }else if(stage==3u&&s>=BLANK_LINE&&s<WRITE_LAST){
+            g_wtab=TAB_B;g_fr_t[3]=s;fr_write();g_fr_wend=VDP_VCOUNT;
+            tb_node=pend_node;tb_head=pend_head;phase=1u;stage=0u;
+        }else phase^=1u;
+        set_r2(phase?R2_B:R2_A);
+        if(phase){sh_node=tb_node;sh_head=tb_head;}else{sh_node=ta_node;sh_head=ta_head;}
+        s=scroll_for(sh_head);
+        set_scroll(s);
+        ++g_fr_frames;
+        while(!on_window(VDP_VCOUNT)){}
+        display(1u);
+        g_fr_node=sh_node;g_fr_head=sh_head;g_fr_scroll=s;g_fr_phase=phase;
+        /* display on: input, movement; B's patches, or the next decode */
+        g_fr_t[0]=VDP_VCOUNT;
+        keys=joypad();
+        move(keys);
+        g_fr_t[1]=VDP_VCOUNT;
+        want_head=heading_now();
+        if(stage==2u){
+            map2(g_vbank);
+            fr_patch();
+            stage=3u;
+        }else if(stage==0u&&(g_want!=ta_node||want_head!=ta_head)){
+            pend_node=g_want;pend_head=want_head;
+            locate(pend_node,pend_head);
+            fr_decode();
+            stage=1u;
+        }
+        g_fr_t[2]=VDP_VCOUNT;
+        g_fr_vline=VDP_VCOUNT;
+        if(!on_window(g_fr_vline))++g_fr_late;
+    }
+    }
+#else
     /* start */
     g_px=FR_START_X;g_py=FR_START_Y;g_yaw=FR_START_YAW;
     g_gx=(uint8_t)((g_px+0x8000)>>16);g_gy=(uint8_t)((g_py+0x8000)>>16);
@@ -467,4 +600,5 @@ void main(void){
         g_fr_vline=VDP_VCOUNT;
         if(!on_window(g_fr_vline))++g_fr_late;
     }
+#endif
 }

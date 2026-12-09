@@ -70,6 +70,35 @@ Every speed eases in and out over about 10 frames (sprint over 20).
 * MesenCE native, 1,500-frame script (walk to the statue, turn, strafe both
   ways, sprint, back up): 0 of 1,469 checked frames differ, on 5 seeds.
 
+## Temporal dither (pilot, 40,000 views)
+
+* Shading `--stops 5 --half --floor --truth`: each half stop is the stop
+  above in phase A and below in phase B; `--truth` keeps the continuous
+  image. 384 tiles trained on both phases (`persp_tiles.py ... train
+  --phases ab --k 384`), so the B name table fits at VRAM 0x3000.
+* `persp_tiles.py ... pairsnap`: per cell the tile pair whose average is
+  nearest the truth (a = nearest(T), b = nearest(2T - a), refit); a cell
+  gets its own B only if that saves 0.05 per pixel, at most 128 a view.
+  Error per pixel against the truth: single 0.38, dithered 0.26.
+* Pack: B is a patch list after A's stream (count, then gap / word); views
+  average 57 patches. 13.4 MiB for the pilot.
+* ROM (FR_DITHER): A at 0x3800, B at 0x3000, register 2 flips every frame.
+  A new view: A written and shown, B patched in RAM while the display is
+  on, B written and shown the next blank.
+* MesenCE, 1,000-frame walk: 0 of 973 frames differ from the pack (phase
+  included); view changes as quick as without dither.
+
+## Bake speed
+
+* Profile: the baker's start-up (floor contact grid, statue vertex
+  lighting) is ~8 s a process; a view renders in ~2.5 ms. Shading was
+  ~20 ms a view, now ~9 (whole-array silhouette AA, byte-identical).
+* `stream_bake.py POSES OUT {shade|pairsnap}`: one baker per worker
+  streams views down a pipe (ROOM_BUNDLE_VIEWS_STREAM), shading and
+  pair-snapping in memory with a cache of cells already matched (85-90%
+  hits); only name words are kept (1.4 KB a view instead of ~0.67 MB on
+  disk). Outputs are identical to the file pipeline.
+
 ## Known limits
 
 * `move()` is SDCC C at ~40 lines a frame; with a decode (~80-100 lines) a
