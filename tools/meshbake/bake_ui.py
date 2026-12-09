@@ -6,7 +6,7 @@ every stage.
 
 --scene route bakes the whole main route, start room to exit room: the
 three main doors opened (level_edit.py, from the scene's "soup_edit"),
-nukage not walkable, secrets left shut. About 5,100 spots / 327,000 views;
+nukage not walkable, secrets left shut. About 6,100 spots / 389,000 views;
 it needs a 256 MiB cart (--cart-mib), which the emulator must accept.
 
 Runs the whole chain: environment check, tracer build, sample, palettes,

@@ -150,13 +150,13 @@ walkable grid never reaches the secrets. Nukage (`NUKAGE3`) is not walkable.
 The scene is `scenes/e1m1_route.json`. The first run makes
 `build/meshbake/e1m1_route.soup` from `e1m1.soup` with the scene's `soup_edit`.
 
-* ~5,100 spots x 64 headings = ~327,000 views, about 3.4x the pool room.
-* At ~650-700 bytes a view (A frame + 64 dither patches) that is ~210-225
-  MiB: a **256 MiB** cart. If it doesn't fit, the pack trims the dither to fit,
-  as it does for 64 MiB.
-* Time on the 3080: about 3.4x the pool room's bake, so ~15-20 min. The
-  walkable grid (lattice, CPU) adds ~3-5 min on the first run. The 256 MiB
-  ROM write is ~10 s.
+* ~6,100 spots x 64 headings = ~389,000 views, 4x the pool room.
+* At ~700 bytes a view (A frame + dither patches) that is ~265 MiB. On a
+  **256 MiB** cart the pack trims the dither patches a little to fit, the same
+  way it fits 64 MiB. `-CartMiB 512` keeps all 64 patches a view.
+* Time on the 3080: about 4x the pool room's bake, so ~18-22 min. The
+  walkable grid (lattice, CPU) adds ~5 min on the first run. The ROM write
+  is ~10 s.
 * The grid is 286 x 177 cells: the runtime keeps grid x/y in 16 bits
   (up to 65,535 cells).
 
