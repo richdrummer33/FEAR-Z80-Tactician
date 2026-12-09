@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+"""Perspective free-roam bake for any textured glTF level.
+
+The fixed-tile-set perspective cart (docs/FREEROAM_PERSP.md, branch
+amazing-faraday) was built around the Doomguy statue chamber and its
+hand-designed palette. This driver feeds it from the panorama tracer instead
+(tools/panobake/pano_trace.c, -planar mode), so a level mesh with textures,
+sun shadows, AO and fog goes into the same runtime: a lattice of nodes, 64
+true-perspective 160 x 144 views a node, every view drawn from one fixed set
+of <= 384 tiles with an A/B temporal-dither name table pair.
+
+  lattice  SOUP CFG OUT            walkable nodes in the config's region
+  sample   SOUP CFG OUT [--nodes N]  trace a spread of nodes, keep the truth
+  palette  OUT                     two 16-colour GG palettes from the sample
+  train    OUT [--k 384]           the fixed tile set, from A and B phases
+  bake     SOUP CFG OUT            stream every view: trace -> pair-snap,
+                                   keeping only the two name tables
+  preview  OUT VIEW...             PNGs: truth (if sampled), A, B, A+B average
+
+Conventions (match src/main_fr_persp_gg.c): the lattice frame is the world
+with y flipped (lattice y = -world y), so the runtime's "right = toward
+increasing yaw" is a right turn; heading h looks along 2*pi*h/H clockwise
+from +X (world), which is the tracer's convention. View v = node * H + h.
+
+Everything a run makes lives in OUT: lattice.json, nodes.txt, map.png,
+sample.npy, palettes.json, vocab.npy, layouts.npy, layouts_b.npy, report
+json files and previews.
+"""
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+
+import numpy as np
+from PIL import Image
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
+sys.path.insert(0, os.path.join(HERE, "..", "freeroam"))
+sys.path.insert(0, os.path.join(HERE, "..", "panobake"))
+import vocab_probe as vp  # noqa: E402
+import pack_pano as pp  # noqa: E402
+
+W, H = 160, 144
+VIEW = W * H * 3
+LUMA = np.array([0.299, 0.587, 0.114], np.float32)
+
+
+# --------------------------------------------------------------------------
+# geometry (numpy ray casts against the soup, for the lattice only)
+
+def read_soup(path):
+    b = open(path, "rb").read()
+    assert b[:6] == b"PSOUP1"
+    nmat, ntri = np.frombuffer(b, "<u4", 2, 8)
+    off = 16
+    for _ in range(nmat):
+        _, _, w, h = np.frombuffer(b, "<u4", 4, off)
+        off += 16 + int(w) * int(h) * 3
+    t = np.frombuffer(b, np.dtype([("p", "<f4", 9), ("uv", "<f4", 6), ("m", "<u4")]), int(ntri), off)
+    return t["p"].reshape(-1, 3, 3).astype(np.float64)
+
+
+class Caster:
+    def __init__(self, tris):
+        self.A = tris[:, 0]
+        self.E1 = tris[:, 1] - tris[:, 0]
+        self.E2 = tris[:, 2] - tris[:, 0]
+        n = np.cross(self.E1, self.E2)
+        self.N = n / (np.linalg.norm(n, axis=1, keepdims=True) + 1e-12)
+
+    def hit(self, o, d, tmax):
+        """o (n,3), d (n,3) unit -> nearest t (inf if none within tmax), tri."""
+        ts = np.full(len(o), np.inf)
+        tri = np.full(len(o), -1)
+        for a in range(0, len(o), 128):
+            oo, dd = o[a:a + 128, None, :], d[a:a + 128, None, :]
+            pv = np.cross(dd, self.E2[None])
+            det = (self.E1[None] * pv).sum(2)
+            ok = np.abs(det) > 1e-9
+            inv = np.where(ok, 1.0 / np.where(ok, det, 1.0), 0.0)
+            tv = oo - self.A[None]
+            u = (tv * pv).sum(2) * inv
+            qv = np.cross(tv, self.E1[None])
+            v = (qv * dd).sum(2) * inv
+            t = (qv * self.E2[None]).sum(2) * inv
+            good = ok & (u >= 0) & (u <= 1) & (v >= 0) & (u + v <= 1) & (t > 1e-3) & (t < tmax)
+            t = np.where(good, t, np.inf)
+            k = t.argmin(1)
+            ts[a:a + 128] = t[np.arange(len(k)), k]
+            tri[a:a + 128] = np.where(np.isfinite(ts[a:a + 128]), k, -1)
+        return ts, tri
+
+
+def lattice(o):
+    cfg = load_cfg(o.cfg)
+    tris = read_soup(o.soup)
+    c = Caster(tris)
+    x0, y0, x1, y1 = cfg["region"]
+    sp = cfg["spacing"]
+    sx, sy = cfg["start"][:2]
+    # grid through the start point
+    xs = sx + sp * np.arange(math.ceil((x0 - sx) / sp), math.floor((x1 - sx) / sp) + 1)
+    ys = sy + sp * np.arange(math.floor((y1 - sy) / sp), math.ceil((y0 - sy) / sp) - 1, -1)  # top first
+    nx, ny = len(xs), len(ys)
+    X, Y = np.meshgrid(xs, ys)
+    pts = np.stack([X.ravel(), Y.ravel()], 1)
+    m = len(pts)
+    # floor: straight down from probe_z
+    o_ = np.column_stack([pts, np.full(m, float(cfg["probe_z"]))])
+    t, tri = c.hit(o_, np.tile([0.0, 0.0, -1.0], (m, 1)), 1000.0)
+    ok = np.isfinite(t) & (tri >= 0)
+    ok &= np.abs(c.N[np.maximum(tri, 0), 2]) > 0.7
+    fz = cfg["probe_z"] - np.where(ok, t, 0)
+    # headroom
+    up, _ = c.hit(np.column_stack([pts, fz + 1]), np.tile([0.0, 0.0, 1.0], (m, 1)), 1000.0)
+    ok &= up > cfg["eye"] + 6
+    # clearance: 16 horizontal rays at knee and eye height
+    marg = cfg["margin"]
+    for zoff in (20.0, float(cfg["eye"])):
+        for k in range(16):
+            a = 2 * math.pi * k / 16
+            d = np.tile([math.cos(a), math.sin(a), 0.0], (m, 1))
+            th, _ = c.hit(np.column_stack([pts, fz + zoff]), d, marg)
+            ok &= ~np.isfinite(th)
+    ok = ok.reshape(ny, nx)
+    fz = fz.reshape(ny, nx)
+    # connected to the start, steps <= max_step, nothing between neighbours
+    gi = int(round((sx - xs[0]) / sp))
+    gj = int(round((ys[0] - sy) / sp))
+    assert ok[gj, gi], "start position is not walkable"
+    seen = np.zeros_like(ok)
+    seen[gj, gi] = True
+    stack = [(gj, gi)]
+    while stack:
+        j, i = stack.pop()
+        for dj, di in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+            jj, ii = j + dj, i + di
+            if not (0 <= jj < ny and 0 <= ii < nx) or seen[jj, ii] or not ok[jj, ii]:
+                continue
+            if abs(fz[jj, ii] - fz[j, i]) > cfg["max_step"]:
+                continue
+            z = max(fz[jj, ii], fz[j, i]) + 20
+            d = np.array([[xs[ii] - xs[i], ys[jj] - ys[j], 0.0]]) / sp
+            th, _ = c.hit(np.array([[xs[i], ys[j], z]]), d, sp)
+            if np.isfinite(th[0]):
+                continue
+            seen[jj, ii] = True
+            stack.append((jj, ii))
+    grid = np.full((ny, nx), -1, int)
+    nodes = []
+    for j in range(ny):
+        for i in range(nx):
+            if seen[j, i]:
+                grid[j, i] = len(nodes)
+                nodes.append((xs[i], ys[j], fz[j, i] + cfg["eye"]))
+    os.makedirs(o.out, exist_ok=True)
+    lat = {"origin": [float(xs[0]), float(-ys[0])], "spacing": sp, "nx": nx, "ny": ny,
+           "nodes": len(nodes), "grid": grid.tolist(), "headings": cfg["headings"],
+           "frame": "lattice y = -world y", "start_node": int(grid[gj, gi])}
+    json.dump(lat, open(os.path.join(o.out, "lattice.json"), "w"))
+    with open(os.path.join(o.out, "nodes.txt"), "w") as f:
+        for k, (x, y, z) in enumerate(nodes):
+            f.write("%d %.3f %.3f %.3f\n" % (k, x, y, z))
+    img = np.zeros((ny, nx, 3), np.uint8)
+    img[ok] = (60, 60, 60)
+    zz = fz[seen]
+    img[seen] = np.stack([np.clip(140 + 3 * zz, 0, 255), np.full(len(zz), 200), np.full(len(zz), 120)], 1)
+    img[gj, gi] = (255, 0, 0)
+    Image.fromarray(img).resize((nx * 6, ny * 6), Image.NEAREST).save(os.path.join(o.out, "map.png"))
+    rep = {"nodes": len(nodes), "grid": [nx, ny], "views": len(nodes) * cfg["headings"],
+           "start_node": lat["start_node"]}
+    print(json.dumps(rep))
+
+
+# --------------------------------------------------------------------------
+# tracer stream
+
+def tracer_bin():
+    b = os.environ.get("PANO_TRACE")
+    if b:
+        return b
+    out = os.path.join(ROOT, "build", "meshbake", "pano_trace")
+    src = os.path.join(ROOT, "tools", "panobake", "pano_trace.c")
+    if not os.path.exists(out) or os.path.getmtime(out) < os.path.getmtime(src):
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        subprocess.check_call(["gcc", "-std=c99", "-O3", "-march=native", "-fopenmp", "-o", out, src, "-lm"])
+    return out
+
+
+def sky_args(cfg, soup):
+    """The config's sky image (next to the config, any PIL format) as a PPM
+    beside the soup, for the tracer's -sky."""
+    if not cfg.get("sky_image"):
+        return []
+    src = os.path.join(os.path.dirname(os.path.abspath(cfg["_path"])), cfg["sky_image"])
+    dst = os.path.splitext(soup)[0] + ".sky.ppm"
+    if not os.path.exists(dst) or os.path.getmtime(dst) < os.path.getmtime(src):
+        Image.open(src).convert("RGB").save(dst)
+    return ["-sky", dst]
+
+
+def load_cfg(path):
+    c = json.load(open(path))
+    c["_path"] = path
+    return c
+
+
+def stream_views(soup, cfg, nodes, tmp, extra=()):
+    """nodes: [(id, x, y, z)] -> yields (node id, heading, (H,W,3) uint8)."""
+    with open(tmp, "w") as f:
+        for k, x, y, z in nodes:
+            f.write("%d %.3f %.3f %.3f\n" % (k, x, y, z))
+    hd = cfg["headings"]
+    cmd = [tracer_bin(), soup, tmp, "-", "-planar", str(cfg["focal"]), "-headings", str(hd),
+           "-w", str(W), "-h", str(H)] + cfg["trace"] + sky_args(cfg, soup) + list(extra)
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=VIEW * 8)
+    try:
+        for k, *_ in nodes:
+            for h in range(hd):
+                buf = p.stdout.read(VIEW)
+                assert len(buf) == VIEW, "tracer ended early"
+                yield k, h, np.frombuffer(buf, np.uint8).reshape(H, W, 3)
+    finally:
+        p.stdout.close()
+        p.wait()
+
+
+def load_nodes(out):
+    return [(int(a), float(b), float(c), float(d))
+            for a, b, c, d in (l.split() for l in open(os.path.join(out, "nodes.txt")))]
+
+
+def sample(o):
+    cfg = load_cfg(o.cfg)
+    nodes = load_nodes(o.out)
+    pick = np.unique(np.linspace(0, len(nodes) - 1, min(o.nodes, len(nodes))).round().astype(int))
+    sel = [nodes[i] for i in pick]
+    hd = cfg["headings"]
+    arr = np.zeros((len(sel) * hd, H, W, 3), np.uint8)
+    ids = np.zeros(len(sel) * hd, np.int64)
+    t0 = time.time()
+    for n, (k, h, img) in enumerate(stream_views(o.soup, cfg, sel, os.path.join(o.out, "sample_nodes.txt"))):
+        arr[n] = img
+        ids[n] = k * hd + h
+    np.save(os.path.join(o.out, "sample.npy"), arr)
+    np.save(os.path.join(o.out, "sample_ids.npy"), ids)
+    print(json.dumps({"sample_nodes": len(sel), "views": len(arr), "seconds": round(time.time() - t0, 1)}))
+
+
+# --------------------------------------------------------------------------
+# palettes, phases, features
+
+def set_palettes(out):
+    pal = json.load(open(os.path.join(out, "palettes.json")))
+    vp.PRGB = np.array(pal["rgb15"], np.float32)          # (2, 16, 3) GG levels
+
+
+def palette(o):
+    arr = np.load(os.path.join(o.out, "sample.npy"), mmap_mode="r")
+    rng = np.random.default_rng(1)
+    pick = rng.choice(len(arr), min(len(arr), 600), replace=False)
+    imgs = arr[np.sort(pick)].astype(np.float32) * (15.0 / 255.0)
+    cells = imgs.reshape(len(imgs), 18, 8, 20, 8, 3).transpose(0, 1, 3, 2, 4, 5).reshape(-1, 64, 3)
+    lab = pp.to_lab(cells.astype(np.float64)).astype(np.float32)
+    pals = pp.solve_palettes(lab, 6, rng)
+    rgb = [pp.snap_rgb(p).astype(int) for p in pals]
+    # darkest first in each palette (entry 0 is also the backdrop colour)
+    rgb = [r[np.argsort(r @ np.array([0.299, 0.587, 0.114]))] for r in rgb]
+    cram = [int((b << 8) | (g << 4) | r) for p in rgb for r, g, b in p]
+    json.dump({"rgb15": [r.tolist() for r in rgb], "cram": cram},
+              open(os.path.join(o.out, "palettes.json"), "w"), indent=1)
+    print("palettes:", [[tuple(c) for c in r] for r in rgb])
+
+
+def truth_features(imgs):
+    """(n, H, W, 3) uint8 -> (n*360, 192) float32 vp features, cell-major."""
+    n = len(imgs)
+    rgb = imgs.reshape(n, 18, 8, 20, 8, 3).transpose(0, 1, 3, 2, 4, 5).reshape(n * 360, 64, 3)
+    rgb = rgb.astype(np.float32) * (1.0 / 17.0)
+    y = rgb @ LUMA
+    return np.stack([y, 0.5 * (rgb[..., 0] - y), 0.5 * (rgb[..., 2] - y)], 2).reshape(n * 360, 192)
+
+
+def pal_features():
+    """(2, 16, 3) feature vector of each palette entry."""
+    rgb = vp.PRGB
+    y = rgb @ LUMA
+    return np.stack([y, 0.5 * (rgb[..., 0] - y), 0.5 * (rgb[..., 2] - y)], -1)
+
+
+def phases(T):
+    """Truth features (m,192) -> A and B keys (m,65) each: per cell the
+    palette whose nearest-entry error is least; A = nearest entry per pixel,
+    B = the entry whose average with A is nearest the truth."""
+    PF = pal_features()
+    t = T.reshape(-1, 64, 1, 3)
+    keys = []
+    best = None
+    for p in range(2):
+        d = ((t - PF[p][None, None]) ** 2).sum(-1)              # m 64 16
+        a = d.argmin(-1)
+        ea = d.min(-1).sum(-1)
+        mix = (PF[p][a][:, :, None, :] + PF[p][None, None]) * 0.5
+        b = ((mix - t) ** 2).sum(-1).argmin(-1)
+        if best is None:
+            best = (ea, np.zeros(len(T), np.uint8), a, b)
+        else:
+            w = ea < best[0]
+            best = (np.where(w, ea, best[0]), np.where(w, 1, best[1]).astype(np.uint8),
+                    np.where(w[:, None], a, best[2]), np.where(w[:, None], b, best[3]))
+    _, p, a, b = best
+    for e in (a, b):
+        keys.append(np.concatenate([p[:, None], e.astype(np.uint8)], 1))
+    return keys
+
+
+def train(o):
+    set_palettes(o.out)
+    arr = np.load(os.path.join(o.out, "sample.npy"), mmap_mode="r")
+    rng = np.random.default_rng(2)
+    pick = np.sort(rng.choice(len(arr), min(len(arr), o.views), replace=False))
+    keys = []
+    for a in range(0, len(pick), 200):
+        ka, kb = phases(truth_features(arr[pick[a:a + 200]]))
+        keys += [ka, kb]
+    key = np.concatenate(keys)
+    uniq, cnt = np.unique(key, axis=0, return_counts=True)
+    flat = (uniq[:, 1:] == uniq[:, 1:2]).all(1)
+    rgb = vp.PRGB[uniq[:, 0], uniq[:, 1]]
+    seen, keep = set(), []
+    for i in np.nonzero(flat)[0][np.argsort(-cnt[flat])]:
+        c = tuple(rgb[i])
+        if c not in seen:
+            seen.add(c)
+            keep.append(i)
+    keep = keep[:o.max_flat]
+    rest = np.nonzero(~flat)[0]
+    F = vp.features(uniq[rest, 0], uniq[rest, 1:])
+    w = cnt[rest].astype(np.float64)
+    if len(rest) > o.max_train:              # weighted subsample for speed
+        s = rng.choice(len(rest), o.max_train, replace=False, p=w / w.sum())
+        rest, F, w = rest[s], F[s], np.ones(len(s))
+    med, _ = vp.train(F, w, o.k - len(keep), o.iters, np.random.default_rng(1))
+    vocab = np.unique(np.concatenate([uniq[keep], uniq[rest[med]]]), axis=0)
+    np.save(os.path.join(o.out, "vocab.npy"), vocab)
+    rep = {"views": len(pick), "cells": int(len(key)), "distinct_tiles": int(len(uniq)),
+           "flat_tiles": len(keep), "k": int(len(vocab))}
+    json.dump(rep, open(os.path.join(o.out, "vocab.json"), "w"), indent=1)
+    print(json.dumps(rep))
+
+
+# --------------------------------------------------------------------------
+# streamed pair-snap
+
+class PairSnap:
+    def __init__(self, out, gain, max_b):
+        set_palettes(out)
+        self.vocab = np.load(os.path.join(out, "vocab.npy"))
+        self.K = len(self.vocab)
+        assert self.K <= 384, "dither needs VRAM 0x3000 for the B table"
+        VF = vp.features(self.vocab[:, 0], self.vocab[:, 1:])
+        self.cand = np.concatenate([vp.flip(VF, f) for f in range(4)]).astype(np.float32)
+        self.gain, self.max_b = gain, max_b
+
+    def word(self, ci):
+        slot, f = ci % self.K, ci // self.K
+        return (slot | ((f & 1) << 9) | ((f >> 1) << 10) |
+                (self.vocab[slot, 0].astype(np.int64) << 11)).astype(np.uint16)
+
+    def run(self, imgs):
+        """(n,H,W,3) uint8 -> A words (n,360), B words, single err, pair err."""
+        n = len(imgs)
+        T = truth_features(imgs)
+        cand = self.cand
+        s1, d1 = vp.nearest(T, cand)
+        a, _ = vp.nearest(2 * T - cand[s1], cand)
+        b = a
+        a, _ = vp.nearest(2 * T - cand[b], cand)
+        b, _ = vp.nearest(2 * T - cand[a], cand)
+        dp = (((cand[a] + cand[b]) * 0.5 - T) ** 2).sum(1)
+        e1 = (d1 / 64.0).reshape(n, 360)
+        ep = (dp / 64.0).reshape(n, 360)
+        gain = e1 - ep
+        use = gain >= self.gain
+        for k in range(n):
+            idx = np.nonzero(use[k])[0]
+            if len(idx) > self.max_b:
+                use[k, idx[np.argsort(gain[k, idx])[:len(idx) - self.max_b]]] = False
+        wa = np.where(use, self.word(a).reshape(n, 360), self.word(s1).reshape(n, 360))
+        wb = np.where(use, self.word(b).reshape(n, 360), wa)
+        return wa, wb, e1.mean(1), np.where(use, ep, e1).mean(1), use.sum(1)
+
+
+def bake(o):
+    cfg = load_cfg(o.cfg)
+    nodes = load_nodes(o.out)
+    hd = cfg["headings"]
+    nv = len(nodes) * hd
+    ps = PairSnap(o.out, o.gain, o.max_b)
+    pa, pb = os.path.join(o.out, "layouts.npy"), os.path.join(o.out, "layouts_b.npy")
+    prog = os.path.join(o.out, "bake_progress.json")
+    done = 0
+    if os.path.exists(prog) and os.path.exists(pa):
+        done = json.load(open(prog))["nodes_done"]
+        LA = np.lib.format.open_memmap(pa, mode="r+")
+        LB = np.lib.format.open_memmap(pb, mode="r+")
+        ST = np.load(os.path.join(o.out, "bake_stats.npy"))
+    else:
+        LA = np.lib.format.open_memmap(pa, mode="w+", dtype=np.uint16, shape=(nv, 360))
+        LB = np.lib.format.open_memmap(pb, mode="w+", dtype=np.uint16, shape=(nv, 360))
+        ST = np.zeros((nv, 3), np.float32)
+    todo = nodes[done:]
+    if o.limit:
+        todo = todo[:o.limit]
+    keep_truth = set(o.keep_truth or [])
+    tdir = os.path.join(o.out, "truth")
+    os.makedirs(tdir, exist_ok=True)
+    t0 = time.time()
+    batch, bid = [], []
+    nd = done
+
+    def flush():
+        nonlocal batch, bid
+        if not batch:
+            return
+        wa, wb, e1, ep, nb = ps.run(np.stack(batch))
+        ids = np.array(bid)
+        LA[ids], LB[ids] = wa, wb
+        ST[ids] = np.stack([e1, ep, nb], 1)
+        batch, bid = [], []
+
+    for k, h, img in stream_views(o.soup, cfg, todo, os.path.join(o.out, "bake_nodes.txt")):
+        v = k * hd + h
+        if v in keep_truth:
+            Image.fromarray(img).save(os.path.join(tdir, "view-%07d.png" % v))
+        batch.append(img)
+        bid.append(v)
+        if len(batch) >= o.batch:
+            flush()
+        if h == hd - 1:
+            nd += 1
+            if nd % 25 == 0 or nd == len(nodes):
+                flush()
+                LA.flush()
+                LB.flush()
+                np.save(os.path.join(o.out, "bake_stats.npy"), ST)
+                json.dump({"nodes_done": nd}, open(prog, "w"))
+                el = time.time() - t0
+                rate = (nd - done) * hd / max(el, 1e-6)
+                print("node %d / %d  %.1f views/s  eta %.1f min" % (
+                    nd, len(nodes), rate, (len(nodes) - nd) * hd / max(rate, 1e-6) / 60), flush=True)
+    flush()
+    LA.flush()
+    LB.flush()
+    np.save(os.path.join(o.out, "bake_stats.npy"), ST)
+    json.dump({"nodes_done": nd}, open(prog, "w"))
+    if nd == len(nodes):
+        rep = {"views": nv, "k": ps.K, "gain": o.gain, "max_b": o.max_b,
+               "single_err_per_px": float(ST[:, 0].mean()), "dither_err_per_px": float(ST[:, 1].mean()),
+               "b_cells": {"mean": float(ST[:, 2].mean()), "p95": int(np.percentile(ST[:, 2], 95)),
+                           "max": int(ST[:, 2].max())},
+               "bake_seconds": round(time.time() - t0, 1)}
+        json.dump(rep, open(os.path.join(o.out, "pairsnap.json"), "w"), indent=1)
+        print(json.dumps(rep))
+
+
+# --------------------------------------------------------------------------
+# previews
+
+def render_words(words, vocab, prgb):
+    """360 name words -> (H,W,3) uint8 as the GG shows them."""
+    out = np.zeros((18, 20, 8, 8, 3), np.uint8)
+    for c, w in enumerate(words):
+        w = int(w)
+        t = vocab[w & 511]
+        img = prgb[(w >> 11) & 1][t[1:]].reshape(8, 8, 3)
+        if w & (1 << 9):
+            img = img[:, ::-1]
+        if w & (1 << 10):
+            img = img[::-1]
+        out[c // 20, c % 20] = (img * 17).astype(np.uint8)
+    return out.transpose(0, 2, 1, 3, 4).reshape(H, W, 3)
+
+
+def preview(o):
+    pal = json.load(open(os.path.join(o.out, "palettes.json")))
+    prgb = np.array(pal["rgb15"], np.float32)
+    vocab = np.load(os.path.join(o.out, "vocab.npy"))
+    LA = np.load(os.path.join(o.out, "layouts.npy"), mmap_mode="r")
+    LB = np.load(os.path.join(o.out, "layouts_b.npy"), mmap_mode="r")
+    pdir = os.path.join(o.out, "preview")
+    os.makedirs(pdir, exist_ok=True)
+    rows = []
+    for v in o.views:
+        a = render_words(LA[v], vocab, prgb)
+        b = render_words(LB[v], vocab, prgb)
+        avg = ((a.astype(np.uint16) + b) // 2).astype(np.uint8)
+        tp = os.path.join(o.out, "truth", "view-%07d.png" % v)
+        truth = np.asarray(Image.open(tp)) if os.path.exists(tp) else np.zeros_like(a)
+        row = np.concatenate([truth, a, b, avg], 1)
+        rows.append(row)
+        Image.fromarray(row).resize((row.shape[1] * 2, H * 2), Image.NEAREST).save(
+            os.path.join(pdir, "view-%07d.png" % v))
+    sheet = np.concatenate(rows, 0)
+    Image.fromarray(sheet).resize((sheet.shape[1] * 2, sheet.shape[0] * 2), Image.NEAREST).save(
+        os.path.join(pdir, o.name))
+    print(os.path.join(pdir, o.name))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("lattice"); s.add_argument("soup"); s.add_argument("cfg"); s.add_argument("out")
+    s = sub.add_parser("sample"); s.add_argument("soup"); s.add_argument("cfg"); s.add_argument("out")
+    s.add_argument("--nodes", type=int, default=48)
+    s = sub.add_parser("palette"); s.add_argument("out")
+    s = sub.add_parser("train"); s.add_argument("out")
+    s.add_argument("--k", type=int, default=384)
+    s.add_argument("--views", type=int, default=1500)
+    s.add_argument("--iters", type=int, default=12)
+    s.add_argument("--max-flat", type=int, default=24)
+    s.add_argument("--max-train", type=int, default=200000)
+    s = sub.add_parser("bake"); s.add_argument("soup"); s.add_argument("cfg"); s.add_argument("out")
+    s.add_argument("--gain", type=float, default=0.05)
+    s.add_argument("--max-b", type=int, default=128)
+    s.add_argument("--batch", type=int, default=64)
+    s.add_argument("--limit", type=int, default=0, help="nodes this run (0 = all left)")
+    s.add_argument("--keep-truth", type=int, nargs="*", help="view ids whose truth PNG to keep")
+    s = sub.add_parser("preview"); s.add_argument("out"); s.add_argument("views", type=int, nargs="+")
+    s.add_argument("--name", default="sheet.png")
+    o = ap.parse_args()
+    {"lattice": lattice, "sample": sample, "palette": palette, "train": train,
+     "bake": bake, "preview": preview}[o.cmd](o)
+
+
+if __name__ == "__main__":
+    main()

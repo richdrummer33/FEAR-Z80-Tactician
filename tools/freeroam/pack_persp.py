@@ -31,6 +31,9 @@ Data, all read through slot 2 (0x8000) with 16-bit banks:
                0) and the word, little-endian. B = A with the patches. A gap
                over 255 takes a filler patch that rewrites A's own word.
 
+DESIGN_JSON "-" takes LOCK_JSON as a palettes.json with a "cram" list (32
+words), as tools/meshbake/meshbake.py fits for a textured level.
+
 Usage: pack_persp.py DESIGN_JSON LOCK_JSON LATTICE_DIR TILES_DIR OUT_DIR
            [--data-bank 16] [--start X Y DEG] [--walk 8] [--strafe 6]
            [--turn 2] [--ramp 10] [--sprint 2]
@@ -158,7 +161,11 @@ def main():
     if layb is not None:
         assert len(vocab) <= 384, "dither needs VRAM 0x3000 for the B name table"
     assert len(lay) == nnodes * H, (len(lay), nnodes * H)
-    pal = pt.Palettes(a.design, a.lock)
+    if a.design == "-":           # fitted palettes (tools/meshbake): LOCK is palettes.json
+        _cram = json.load(open(a.lock))["cram"]
+        pal = type("FittedPalettes", (), {"cram": lambda self: _cram})()
+    else:
+        pal = pt.Palettes(a.design, a.lock)
 
     # Ops, then the 64 most common literals become the short table.
     allops = [parse(e) for e in lay]
