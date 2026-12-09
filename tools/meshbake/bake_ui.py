@@ -563,8 +563,9 @@ def main():
                 if os.path.exists(p):
                     os.remove(p)
         L = json.load(open(lat))
-        if L["nx"] * L["ny"] >= 65536:
-            raise RuntimeError("walkable grid %d x %d is over the runtime's 65535 cells" % (L["nx"], L["ny"]))
+        # grids over 65535 cells use the runtime's 32-bit cell index (FR_CELLS32, set by the pack)
+        if L["nx"] * L["ny"] >= 1 << 24 or L["nx"] >= 32768 or L["ny"] >= 32768:
+            raise RuntimeError("walkable grid %d x %d is over the runtime's cell index" % (L["nx"], L["ny"]))
         nnodes = L.get("nodes") or sum(v >= 0 for row in L["grid"] for v in row)
         start = L["start_node"] * 64
         S["bake"].title = "Bake: trace + tile-fit %s views" % format(nnodes * 64, ",")
