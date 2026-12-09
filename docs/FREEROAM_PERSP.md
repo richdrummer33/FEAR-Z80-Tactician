@@ -39,14 +39,16 @@ Every speed eases in and out over about 10 frames (sprint over 20).
 
 ## Runtime (`src/main_fr_persp_gg.c`)
 
-* Display on (lines 0x14-0xA8): input, movement, and when the node or the
+* Display on (lines 0x10-0xA8): input, movement, and when the node or the
   nearest baked heading changes, the new view's stream is decoded (asm) to
   720 bytes of RAM.
-* Blank (display off, 0xA8-0x14): the decoded view is written to the name
+* Blank (display off, 0xA8-0x10): the decoded view is written to the name
   table, 18 rows x 22 map columns (the edge columns repeated either side
   for the scroll), ~55 lines of OUTI; then the scroll. A frame whose work
-  ran late keeps the write for the next blank, so a write never spills into
-  the LCD window.
+  ran late, or a blank that starts after 0xC0, keeps the write for the next
+  blank. Writes measured end by 0xFD; the display comes back on at 0x10, 8
+  lines before the first LCD line (0x18), which absorbs the emulator's
+  occasional late step (at 0x14 one frame in ~1,500 lost its top row).
 * Turning: 64 baked headings, 5.6 degrees apart; between them the hardware
   scroll moves the nearest one by the remainder (one 1/512 step is ~0.98 px).
   The scroll is exact at the centre and off by up to ~4 px at the screen
@@ -58,6 +60,15 @@ Every speed eases in and out over about 10 frames (sprint over 20).
 * MesenCE native, 1,000-frame walk / turn / strafe / sprint script:
   0 of 969 checked frames differ from the pack.
 * The view is current on 79% of frames and at most 2 frames behind on 98%.
+
+## Front of the room (1,534 nodes, 98,176 views)
+
+* Region x 52..100, y -26..14 (the statue and the walls around it); bake
+  ~34 ms/view on 4 jobs, run in resumable 6,000-view chunks.
+* Snap to the same 410 tiles: mean squared error 0.43, 56.6% of cells exact.
+* Views average 180 bytes (p95 385, max 557); 17.7 MiB, in a 32 MiB cart.
+* MesenCE native, 1,500-frame script (walk to the statue, turn, strafe both
+  ways, sprint, back up): 0 of 1,469 checked frames differ, on 5 seeds.
 
 ## Known limits
 

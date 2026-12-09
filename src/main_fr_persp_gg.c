@@ -24,7 +24,7 @@
  * 255 at boot and shows an error screen if the mapper is not GG-X.
  *
  * Frame: the display is off from line 0xA8 (below the LCD window) to line
- * 0x14 (above it); that blank carries the name writes and the scroll.
+ * 0x10 (above it); that blank carries the name writes and the scroll.
  */
 #include <stdint.h>
 #include <string.h>
@@ -35,7 +35,8 @@
 __sfr __at 0x7E VDP_VCOUNT;
 
 #define BLANK_LINE 0xA8u
-#define SHOW_LINE 0x14u
+#define SHOW_LINE 0x10u
+#define WRITE_LAST 0xC0u  /* latest start that still ends before line 0x18 */
 #define NT_ROW0 3u
 #define NONE 0xFFFFu
 #define HEAD_MASK (FR_HEADINGS - 1u)
@@ -57,6 +58,7 @@ volatile uint8_t g_fr_vline;     /* V counter when the frame's work ended */
 volatile uint8_t g_fr_late;      /* frames whose work ran into the blank */
 volatile int32_t g_fr_px, g_fr_py;  /* position, 16.16 lattice units */
 volatile uint16_t g_fr_yaw;      /* heading, 1/128 of a 1/512 turn */
+volatile uint8_t g_fr_wend;      /* V counter after the last name write */
 volatile uint8_t g_fr_t[4];      /* V counter: work start, after move, after decode */
 
 /* --- view decode ---------------------------------------------------------- */
@@ -435,8 +437,10 @@ void main(void){
         /* Only with room for the whole write (~55 lines) before the LCD
          * window: a frame whose work ran late keeps it for the next blank. */
         s=VDP_VCOUNT;
-        if(ready&&s>=BLANK_LINE&&s<0xC8u){
+        if(ready&&s>=BLANK_LINE&&s<WRITE_LAST){
+            g_fr_t[3]=s;
             fr_write();
+            g_fr_wend=VDP_VCOUNT;
             disp_node=pend_node;disp_head=pend_head;ready=0u;
             ++g_fr_swaps;
         }
