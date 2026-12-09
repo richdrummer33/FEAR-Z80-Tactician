@@ -150,6 +150,10 @@ def main():
     ap.add_argument("--turn", type=float, default=2.0, help="1/512 turns / frame")
     ap.add_argument("--ramp", type=int, default=10, help="frames to full speed")
     ap.add_argument("--sprint", type=float, default=2.0, help="speed factor with Start held")
+    ap.add_argument("--step-px", type=float, default=0.5,
+                    help="steps: screen px the content moves per world unit of eye height")
+    ap.add_argument("--step-subf", type=int, default=3,
+                    help="steps: frames per sub-height per 8 world units")
     a = ap.parse_args()
     lat = json.load(open(os.path.join(a.lattice, "lattice.json")))
     H = lat["headings"]
@@ -250,8 +254,20 @@ def main():
            "#define FR_SIG_BANK %du" % sig_bank,
            "#define FR_END_BANK %du" % end_bank,
            "#define FR_CRAM {%s}" % ",".join("0x%04X" % w for w in cram),
-           "#define FR_SHORT {%s}" % ",".join("0x%04X" % w for w in table),
-           "#endif", ""]
+           "#define FR_SHORT {%s}" % ",".join("0x%04X" % w for w in table)]
+    floor = lat.get("node_floor")
+    if floor is not None and layb is not None and len(set(round(z / 2) for z in floor)) > 1:
+        zq = [round(z / 2) for z in floor]
+        zq = [z - min(zq) for z in zq]
+        assert max(zq) < 256, "floor range over 510 units"
+        hdr += ["/* steps: floor height per node, 2 world units a count; content shift"
+                " FR_STEP_PX_X16 / 16 px per world unit of eye height; FR_STEP_SUBF"
+                " frames per sub-height per 8 units */",
+                "#define FR_STEPS 1",
+                "#define FR_STEP_PX_X16 %du" % round(a.step_px * 16),
+                "#define FR_STEP_SUBF %du" % a.step_subf,
+                "static const uint8_t fr_zq[%d]={%s};" % (len(zq), ",".join(map(str, zq)))]
+    hdr += ["#endif", ""]
     open(os.path.join(a.out, "fr_data.h"), "w").write("\n".join(hdr))
 
     sx, sy, deg = a.start

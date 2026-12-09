@@ -32,6 +32,22 @@
  * the eye, and the slow LCD, see their average. A new view takes two
  * blanks: A is written (and shown), the RAM copy is patched into B while the
  * display is on, and B is written (and shown) in the next blank.
+ *
+ * Steps (FR_STEPS, with FR_DITHER): every node has a floor height
+ * (fr_zq, 2 world units a count). Moving onto a node at another height
+ * stops the player: lateral and turn speed drop to zero and the eye goes
+ * up or down instead, through four sub-heights, without any baked view
+ * between the two nodes. The content shift of the whole height change is
+ * d pixels (FR_STEP_PX_X16 per world unit, a mid-depth average); with
+ * the vertical scroll register and the two name tables:
+ *   1/4  the old view, scrolled by d/4
+ *   1/2  old view in table A scrolled by d/2, new view in table B scrolled
+ *        by -d/2, the tables flipping every frame: a 50/50 cross-fade
+ *   3/4  the new view (A layout in both tables), scrolled by -d/4
+ *   1    the new view, A and B, at rest
+ * each held FR_STEP_SUBF frames per 8 world units of height. The scroll
+ * shows up to d/2 lines of the map rows above and below the window (the
+ * fill tile) at the screen's top or bottom edge during the step.
  */
 #include <stdint.h>
 #include <string.h>
@@ -68,6 +84,8 @@ volatile uint16_t g_fr_yaw;      /* heading, 1/128 of a 1/512 turn */
 volatile uint8_t g_fr_wend;      /* V counter after the last name write */
 volatile uint8_t g_fr_t[4];      /* V counter: work start, after move, after decode */
 volatile uint8_t g_fr_phase;     /* dither: name table on screen, 0 = A, 1 = B */
+volatile uint8_t g_fr_step;      /* step: 0 none, else sub-height 1..4 */
+volatile uint8_t g_fr_vscroll;   /* vertical scroll register on screen */
 
 /* --- view decode ---------------------------------------------------------- */
 /* Decoded view: 360 name words, row-major 18 x 20, at a fixed address. */
@@ -302,6 +320,12 @@ static void set_r2(uint8_t v){
     VDP_CTRL=v;
     VDP_CTRL=VDP_R2;
 }
+#ifndef FR_STEPS
+#define FR_STEPS 0
+#endif
+#if FR_STEPS && !FR_DITHER
+#error "steps use the dither's second name table"
+#endif
 #if FR_DITHER && FR_TILES > 384
 #error "dither: the B name table at 0x3000 leaves room for 384 tiles"
 #endif
@@ -328,6 +352,16 @@ static void locate(uint16_t node,uint8_t head){
 #include "fr_motion.h"
 
 static int32_t g_px,g_py;
+#if FR_STEPS
+static uint8_t g_step_ok;    /* main loop idle: a step may start */
+static uint8_t g_step_req;   /* move() entered a node at another height */
+static uint8_t g_step_busy;  /* step in progress: input ignored */
+static void set_vscroll(int8_t v){
+    VDP_CTRL=(uint8_t)(v<0?224+v:v);
+    VDP_CTRL=VDP_R9;
+    g_fr_vscroll=(uint8_t)(v<0?224+v:v);
+}
+#endif
 static uint16_t g_yaw;
 static int16_t g_vf,g_vs,g_vw;      /* forward, strafe, turn speeds */
 static uint8_t g_gx,g_gy;
@@ -356,10 +390,13 @@ static void move(uint8_t keys){
         fmax=(int16_t)((FR_FWD*FR_SPRINT_X16)>>4);
         smax=(int16_t)((FR_STRAFE*FR_SPRINT_X16)>>4);
     }
+#if FR_STEPS
+    if(g_step_busy)return;          /* the eye is moving vertically */
+#endif
     if(!(keys&(J_UP|J_DOWN|J_LEFT|J_RIGHT|J_A|J_B))&&!g_vf&&!g_vs&&!g_vw)return;
     {
     int8_t c,s;
-    int32_t dx,dy,nx,ny;
+    int32_t dx,dy,nx,ny,opx=g_px,opy=g_py;
     uint8_t gx,gy;
     uint16_t n,st;
     g_vf=ease(g_vf,(keys&J_UP)?1:(keys&J_DOWN)?-1:0,fmax,FR_FWD_ACC);
@@ -377,8 +414,21 @@ static void move(uint8_t keys){
         if((n=walkable(nx,ny,&gx,&gy))!=NONE){g_px=nx;g_py=ny;}
         else if((n=walkable(nx,g_py,&gx,&gy))!=NONE){g_px=nx;}
         else if((n=walkable(g_px,ny,&gx,&gy))!=NONE){g_py=ny;}
-        if(n!=NONE&&(gx!=g_gx||gy!=g_gy)){g_gx=gx;g_gy=gy;g_want=n;}
+        if(n!=NONE&&(gx!=g_gx||gy!=g_gy)){
+#if FR_STEPS
+            if(fr_zq[n]!=fr_zq[g_want]){
+                /* a step: only from rest (no swap in flight); the
+                 * lateral and turn speed become the vertical move */
+                if(!g_step_ok){g_px=opx;g_py=opy;g_vf=g_vs=0;goto moved;}
+                g_step_req=1u;g_step_busy=1u;g_vf=g_vs=g_vw=0;
+            }
+#endif
+            g_gx=gx;g_gy=gy;g_want=n;
+        }
     }
+#if FR_STEPS
+moved:
+#endif
     g_fr_px=g_px;g_fr_py=g_py;g_fr_yaw=g_yaw;
     }
 }
@@ -489,6 +539,11 @@ void main(void){
     {
     uint16_t ta_node,tb_node,pend_node;
     uint8_t ta_head,tb_head,pend_head,stage,phase;
+#if FR_STEPS
+    uint8_t st_k=0u,st_f=0u,st_len=1u,st_need=0u,st_patched=0u;
+    int8_t st_d=0;
+    g_step_ok=1u;
+#endif
     ta_node=tb_node=pend_node=g_want;ta_head=tb_head=pend_head=heading_now();
     locate(pend_node,pend_head);fr_decode();
     g_wtab=TAB_A;fr_write();
@@ -510,6 +565,36 @@ void main(void){
         /* blank: a pending table write (A, then B a blank later), else the
          * other table; then the register flip and the scroll */
         s=VDP_VCOUNT;
+#if FR_STEPS
+        if(st_k){
+            /* a step: sub-height st_k (1..4), its first blank writes */
+            uint8_t ok=(uint8_t)(s>=BLANK_LINE&&s<WRITE_LAST);
+            if(st_need){
+                if(ok){g_wtab=st_need;fr_write();g_fr_wend=VDP_VCOUNT;st_need=0u;}
+            }
+            if(!st_need){
+                if(st_k==4u){                 /* at rest on the new node */
+                    ta_node=tb_node=pend_node;ta_head=tb_head=pend_head;
+                    st_k=0u;phase=0u;g_step_busy=0u;g_fr_step=0u;set_vscroll(0);
+                    ++g_fr_swaps;
+                    goto step_shown;
+                }
+                phase^=1u;
+                if(st_k==1u)set_vscroll((int8_t)(st_d/4));
+                else if(st_k==2u)set_vscroll((int8_t)(phase?-(st_d/2):st_d/2));
+                else set_vscroll((int8_t)-(st_d/4));
+                if(++st_f>=st_len){
+                    st_f=0u;++st_k;
+                    st_need=st_k==3u?TAB_A:TAB_B;   /* 2: new A -> B; 3: -> A; 4: new B -> B */
+                }
+            }
+            set_r2(phase?R2_B:R2_A);
+            if(st_k==2u&&phase){sh_node=pend_node;}else if(st_k>=3u){sh_node=pend_node;}else sh_node=ta_node;
+            sh_head=ta_head;
+            g_fr_step=st_k;
+            goto step_blank_done;
+        }
+#endif
         if(stage==1u&&s>=BLANK_LINE&&s<WRITE_LAST){
             g_wtab=TAB_A;g_fr_t[3]=s;fr_write();g_fr_wend=VDP_VCOUNT;
             ta_node=pend_node;ta_head=pend_head;phase=0u;stage=2u;
@@ -518,8 +603,14 @@ void main(void){
             g_wtab=TAB_B;g_fr_t[3]=s;fr_write();g_fr_wend=VDP_VCOUNT;
             tb_node=pend_node;tb_head=pend_head;phase=1u;stage=0u;
         }else phase^=1u;
+#if FR_STEPS
+step_shown:
+#endif
         set_r2(phase?R2_B:R2_A);
         if(phase){sh_node=tb_node;sh_head=tb_head;}else{sh_node=ta_node;sh_head=ta_head;}
+#if FR_STEPS
+step_blank_done:
+#endif
         s=scroll_for(sh_head);
         set_scroll(s);
         ++g_fr_frames;
@@ -532,6 +623,26 @@ void main(void){
         move(keys);
         g_fr_t[1]=VDP_VCOUNT;
         want_head=heading_now();
+#if FR_STEPS
+        if(st_k){
+            /* the new view: decoded in sub-height 1, patched into B once
+             * table A holds it (sub-height 3) */
+            if(st_k==1u&&st_f==1u){locate(pend_node,pend_head);fr_decode();}
+            else if(st_k==3u&&!st_need&&!st_patched){map2(g_vbank);fr_patch();st_patched=1u;}
+            goto work_done;
+        }
+        if(g_step_req&&stage==0u&&ta_node==tb_node&&ta_head==tb_head){
+            int16_t dz=(int16_t)fr_zq[g_want]-(int16_t)fr_zq[ta_node];   /* 2 units a count */
+            uint8_t az=(uint8_t)(dz<0?-dz:dz);
+            g_step_req=0u;
+            pend_node=g_want;pend_head=ta_head;
+            /* eye goes down (dz < 0): the content moves up, + scroll */
+            st_d=(int8_t)(((int16_t)-dz*2*FR_STEP_PX_X16+(dz<0?8:-8))/16);
+            st_len=(uint8_t)((az*2u*FR_STEP_SUBF+7u)/8u);if(st_len<2u)st_len=2u;
+            st_k=1u;st_f=0u;st_need=0u;st_patched=0u;
+            goto work_done;
+        }
+#endif
         if(stage==2u){
             map2(g_vbank);
             fr_patch();
@@ -542,6 +653,10 @@ void main(void){
             fr_decode();
             stage=1u;
         }
+#if FR_STEPS
+work_done:
+        g_step_ok=(uint8_t)(stage==0u&&!st_k&&!g_step_req);
+#endif
         g_fr_t[2]=VDP_VCOUNT;
         g_fr_vline=VDP_VCOUNT;
         if(!on_window(g_fr_vline))++g_fr_late;

@@ -160,7 +160,8 @@ def lattice(o):
     os.makedirs(o.out, exist_ok=True)
     lat = {"origin": [float(xs[0]), float(-ys[0])], "spacing": sp, "nx": nx, "ny": ny,
            "nodes": len(nodes), "grid": grid.tolist(), "headings": cfg["headings"],
-           "frame": "lattice y = -world y", "start_node": int(grid[gj, gi])}
+           "frame": "lattice y = -world y", "start_node": int(grid[gj, gi]),
+           "node_floor": [round(float(z) - cfg["eye"], 2) for _, _, z in nodes]}
     json.dump(lat, open(os.path.join(o.out, "lattice.json"), "w"))
     with open(os.path.join(o.out, "nodes.txt"), "w") as f:
         for k, (x, y, z) in enumerate(nodes):
@@ -268,6 +269,23 @@ def palette(o):
     lab = pp.to_lab(cells.astype(np.float64)).astype(np.float32)
     pals = pp.solve_palettes(lab, 6, rng)
     rgb = [pp.snap_rgb(p).astype(int) for p in pals]
+    # Highlights neutral, and a white for the sun disc: the sky and the sun
+    # are a few cells of the sample, so k-means otherwise tints them (a pink
+    # sky) or drops the white. The three lightest entries of each palette
+    # whose channels are within 3 levels become grey; the lightest entry of
+    # the lighter palette becomes white.
+    for r in rgb:
+        for i in np.argsort(-(r @ np.array([0.299, 0.587, 0.114])))[:3]:
+            if r[i].max() - r[i].min() <= 3:
+                r[i] = int(round(r[i].mean()))
+    hi = max(range(2), key=lambda q: rgb[q].sum(1).max())
+    rgb[hi][rgb[hi].sum(1).argmax()] = 15
+    for r in rgb:                      # keep entries distinct
+        seen = set()
+        for i in range(len(r)):
+            while tuple(r[i]) in seen:
+                r[i] = np.maximum(r[i] - 1, 0)
+            seen.add(tuple(r[i]))
     # darkest first in each palette (entry 0 is also the backdrop colour)
     rgb = [r[np.argsort(r @ np.array([0.299, 0.587, 0.114]))] for r in rgb]
     cram = [int((b << 8) | (g << 4) | r) for p in rgb for r, g, b in p]

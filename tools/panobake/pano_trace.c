@@ -40,6 +40,8 @@
  *   -sky FILE.ppm          skybox image; -skyv v0,span_deg -skyyaw deg -skyk k
  *   -sunsize deg,glow      sun disc and glow drawn in the sky
  *   -fogsky 1              fog toward the skybox colour along the ray
+ *   -linfog d0,d1,max      linear haze toward -linfogcol: 0 at d0, max at d1
+ *   -sat s                 saturation of lit surfaces (1 = as is)
  *   -mip BIAS              mipmapped textures (footprint-matched level)
  *   -lcache TEXEL          precompute light per triangle on a TEXEL grid
  *   -lcfocus x,y,r         ... TEXEL out to r from (x, y), growing with
@@ -216,6 +218,7 @@ static uint8_t *g_sky; static int g_skyw, g_skyh;
 static float g_sky_v0 = 0.5f, g_sky_span = 180, g_sky_yaw = 0, g_sky_k = 1.0f;
 static float g_sun_size = 1.6f, g_sun_glow = 0.6f;
 static int g_fog_sky = 0;
+static float g_sat = 1, g_lf0 = 0, g_lf1 = 0, g_lfmax = 0, g_lfcol[3] = {0.62f, 0.50f, 0.38f};
 static void sky_img(v3 d, float *c) {
     float az = atan2f(-d.y, d.x); if (az < 0) az += 2 * (float)M_PI;
     float el = asinf(d.z < -1 ? -1 : d.z > 1 ? 1 : d.z) * 180 / (float)M_PI;
@@ -413,6 +416,15 @@ static void shade(v3 o, v3 d, float *c) {
         if (x > 1) x = 1;
         c[k] = x + (fogc[k] - x) * f;
     }
+    if (g_lfmax > 0) {   /* linear haze: tints with distance, never hides */
+        float lf = (h.t - g_lf0) / (g_lf1 - g_lf0);
+        lf = (lf < 0 ? 0 : lf > 1 ? 1 : lf) * g_lfmax;
+        for (int k = 0; k < 3; ++k) c[k] += (g_lfcol[k] - c[k]) * lf;
+    }
+    if (g_sat != 1) {
+        float y = 0.299f * c[0] + 0.587f * c[1] + 0.114f * c[2];
+        for (int k = 0; k < 3; ++k) c[k] = y + (c[k] - y) * g_sat;
+    }
 }
 
 static void parse3(const char *s, float *o) { if (sscanf(s, "%f,%f,%f", &o[0], &o[1], &o[2]) != 3) die("bad triple"); }
@@ -436,6 +448,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(o, "-skyyaw")) g_sky_yaw = (float)atof(v);
         else if (!strcmp(o, "-skyk")) g_sky_k = (float)atof(v);
         else if (!strcmp(o, "-sunsize")) { if (sscanf(v, "%f,%f", &g_sun_size, &g_sun_glow) != 2) die("-sunsize"); }
+        else if (!strcmp(o, "-sat")) g_sat = (float)atof(v);
+        else if (!strcmp(o, "-linfog")) { if (sscanf(v, "%f,%f,%f", &g_lf0, &g_lf1, &g_lfmax) != 3) die("-linfog"); }
+        else if (!strcmp(o, "-linfogcol")) parse3(v, g_lfcol);
         else if (!strcmp(o, "-fogsky")) { g_fog_sky = atoi(v); }
         else if (!strcmp(o, "-mip")) { g_mip = 1; g_mip_bias = (float)atof(v); }
         else if (!strcmp(o, "-sunrange")) g_sun_range = (float)atof(v);
