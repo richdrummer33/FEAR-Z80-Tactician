@@ -60,6 +60,15 @@
  * Momentum (FR_MOMENTUM): speed in world space (g_mx, g_my); each frame
  * friction takes 1/2^FR_FRIC_SHIFT of it and thrust pushes where the player
  * faces, so the top speed is the walk speed. Into a wall: slide along it.
+ * The thrust itself builds up over a few frames (FR_FWD_TACC), so a tap
+ * nudges a few cm; a step keeps the momentum.
+ *
+ * Frame budget (no blend): a new view is decoded in the frame's spare time,
+ * display and blank alike (dec_run stops on the V counter), into one of two
+ * buffers while the other goes out to VRAM, so the loop never misses a
+ * blank: movement runs every frame and the two name tables alternate every
+ * frame (a new view goes into the table that was not on screen). The turn
+ * never runs more than the scroll's 8 steps past the heading on screen.
  *
  * Bob (FR_BOB_PX16): a fixed-rate sine on the vertical scroll, its size
  * growing with speed (Doom's). The name writes then also fill map rows 2
@@ -92,6 +101,12 @@ __sfr __at 0x7E VDP_VCOUNT;
 #endif
 #ifndef FR_BOB_PX16
 #define FR_BOB_PX16 0
+#endif
+#ifndef FR_FWD_TACC
+#define FR_FWD_TACC FR_FWD       /* full thrust at once */
+#endif
+#ifndef FR_STRAFE_TACC
+#define FR_STRAFE_TACC FR_STRAFE
 #endif
 #define FR_EDGE_ROWS (FR_BOB_PX16 > 0)  /* map rows 2 and 21 repeat the view's edge rows */
 
@@ -129,24 +144,69 @@ const uint8_t *g_bsrc;     /* after the decode: the view's B patch list */
 uint16_t g_vbank;          /* the view's bank */
 uint8_t g_wtab=0x78u;      /* fr_write's table: VDP write command high byte */
 
-/* Op stream at g_dsrc (slot 2 mapped) -> 720 bytes at LAY. */
-void fr_decode(void) __naked {
+/* Op stream at g_dsrc (slot 2 mapped) -> 720 bytes at LAY, resumable:
+ * dec_run() decodes from g_dsrc to g_ddst until the view is done (g_dec_done
+ * = 1, g_bsrc = the B patch list) or the V counter says its time is up, and
+ * then leaves g_dsrc/g_ddst where it stopped. g_dec_mode: 0 = with the
+ * display on (stop near the blank), 1 = in the blank (stop near the window),
+ * 2 = no limit. So a view is decoded in the frame's spare time, display and
+ * blank alike, and the frame loop never misses a blank: the dither keeps
+ * flipping and the player keeps moving while a new view is on its way. */
+uint8_t *g_ddst;
+uint8_t g_dec_mode;
+uint8_t g_dec_done;
+uint8_t g_dend_hi=0xDAu;   /* decode buffer end, high byte (start + 720) */
+uint8_t g_wbuf_hi=0xD8u;   /* fr_write / fr_patch buffer, high byte */
+/* Two decode buffers, 0xD800 and 0xDB00 (720 bytes each, ending at xxD0):
+ * the next view decodes into one while the other goes out to VRAM. */
+#define BUF0 0xD8u
+#define BUF1 0xDBu
+void dec_run(void) __naked {
     __asm
     ld hl,(_g_dsrc)
-    ld de,#0xD800
+    ld de,(_g_ddst)
+    exx                     ; b' counts ops to the next clock check
+    ld b,#1                 ; (interrupts are off: the shadow set is ours)
+    exx
 00001$:
     ld a,e
     cp #0xD0
     jr nz,00002$
-    ld a,d
-    cp #0xDA
+    ld a,(_g_dend_hi)
+    cp d
     jr z,00099$
 00002$:
+    exx
+    dec b
+    exx
+    jr nz,00005$
+    exx
+    ld b,#8                 ; the clock every 8 literals, and after each copy
+    exx
+    ld a,(_g_dec_mode)
+    or a
+    jr z,00003$
+    dec a
+    jr nz,00005$
+    in a,(0x7E)             ; blank: stop once lines 0x0C..0x9F come round
+    cp #0x0C
+    jr c,00005$
+    cp #0xA0
+    jr c,00098$
+    jr 00005$
+00003$:
+    in a,(0x7E)             ; display on: stop from line 0xA0 (blank at 0xA8; a copy runs <= 6 lines)
+    cp #0xA0
+    jr nc,00098$
+00005$:
     ld a,(hl)
     inc hl
     bit 7,a
     jr nz,00010$
-    ; copy: 0TTLLLLL
+    ; copy: 0TTLLLLL (up to 64 bytes: check the clock after it)
+    exx
+    ld b,#1
+    exx
     push hl
     ld c,a
     and #31
@@ -202,11 +262,33 @@ void fr_decode(void) __naked {
     ldi
     pop hl
     jr 00001$
+00098$:
+    ld (_g_dsrc),hl
+    ld (_g_ddst),de
+    ret
 00099$:
     ld (_g_bsrc),hl
+    ld a,#1
+    ld (_g_dec_done),a
     ret
     __endasm;
 }
+static uint16_t g_dvbank;  /* the bank of the view being decoded */
+static void dec_begin_at(uint8_t buf){
+    g_ddst=(uint8_t *)((uint16_t)buf<<8);g_dend_hi=(uint8_t)(buf+2u);g_dec_done=0u;g_dvbank=g_vbank;
+}
+static void dec_begin(void){dec_begin_at(BUF0);g_wbuf_hi=BUF0;}
+/* The view pipeline (no blend): a decoder and a writer, one buffer each.
+ * q_*: the decoder's view (g_dq 1 decoding, 2 decoded, waiting for the
+ * writer); w_*: the writer's (stage 1 A out, 2 patch, 3 B out); l_*: the
+ * newest view asked for. */
+static uint8_t g_dq,q_buf,w_buf=BUF0,q_head,l_head;
+static uint16_t q_node,l_node,q_vbank,w_vbank;
+static const uint8_t *q_bsrc,*w_bsrc;
+/* the whole view now (boot, steps) */
+static void fr_decode(void){dec_begin();g_dec_mode=2u;dec_run();}
+/* some of it, in the time left (mode 0 display on, 1 blank) */
+static void dec_some(uint8_t mode){map2(g_dvbank);g_dec_mode=mode;dec_run();}
 
 /* Dither: B's patches (count, then gap / word lo / word hi) onto the
  * decoded view in RAM; the view's bank must be in slot 2. */
@@ -218,7 +300,9 @@ void fr_patch(void) __naked {
     or a
     ret z
     ld b,a
-    ld de,#0xD800
+    ld a,(_g_wbuf_hi)
+    ld d,a
+    ld e,#0
 00001$:
     ld a,(hl)               ; gap in words
     inc hl
@@ -247,7 +331,9 @@ void fr_patch(void) __naked {
  * 5..26, the edge columns repeated into 5 and 26 for the scroll. */
 void fr_write(void) __naked {
     __asm
-    ld hl,#0xD800
+    ld a,(_g_wbuf_hi)
+    ld h,a
+    ld l,#0
     ld a,(_g_wtab)           ; write | table (0x3800 or 0x3000)
     ld d,a
 #if FR_EDGE_ROWS
@@ -462,7 +548,7 @@ static void move(uint8_t keys){
     if(g_step_busy)return;          /* the eye is moving vertically */
 #endif
 #if FR_MOMENTUM
-    if(!(keys&(J_UP|J_DOWN|J_LEFT|J_RIGHT|J_A|J_B))&&!g_mx&&!g_my&&!g_vw)return;
+    if(!(keys&(J_UP|J_DOWN|J_LEFT|J_RIGHT|J_A|J_B))&&!g_mx&&!g_my&&!g_vw&&!g_vf&&!g_vs)return;
 #else
     if(!(keys&(J_UP|J_DOWN|J_LEFT|J_RIGHT|J_A|J_B))&&!g_vf&&!g_vs&&!g_vw)return;
 #endif
@@ -472,14 +558,29 @@ static void move(uint8_t keys){
     uint16_t gx,gy;
     uint16_t n,st;
 #if FR_MOMENTUM
-    int16_t tf=(keys&J_UP)?fmax:(keys&J_DOWN)?-fmax:0;
-    int16_t ts=(keys&J_A)?smax:(keys&J_B)?-smax:0;
+    /* thrust eases in over FR_*_TACC (a tap gives a nudge, a hold the
+     * full push) */
+    int16_t tf,ts;
+    g_vf=ease(g_vf,(keys&J_UP)?1:(keys&J_DOWN)?-1:0,fmax,FR_FWD_TACC);
+    g_vs=ease(g_vs,(keys&J_A)?1:(keys&J_B)?-1:0,smax,FR_STRAFE_TACC);
+    tf=g_vf;ts=g_vs;
 #else
     g_vf=ease(g_vf,(keys&J_UP)?1:(keys&J_DOWN)?-1:0,fmax,FR_FWD_ACC);
     g_vs=ease(g_vs,(keys&J_A)?1:(keys&J_B)?-1:0,smax,FR_STRAFE_ACC);
 #endif
     g_vw=ease(g_vw,(keys&J_RIGHT)?1:(keys&J_LEFT)?-1:0,tmax,FR_TURN_ACC);
     g_yaw+=(uint16_t)g_vw;
+    {
+        /* Never turn past what the scroll can show from the baked heading
+         * on screen (+-8 steps): while a new heading's view is on its way
+         * the turn waits for it, instead of the picture lagging and then
+         * jumping. */
+        uint16_t base=(uint16_t)g_fr_head<<FR_HEADING_SHIFT;
+        int16_t d=(int16_t)((((g_yaw>>7)&511u)-base)&511u);
+        if(d>=256)d-=512;
+        if(d>8)g_yaw=(uint16_t)(((base+8u)&511u)<<7);
+        else if(d<-8)g_yaw=(uint16_t)(((base-8u)&511u)<<7);
+    }
     st=(uint16_t)(g_yaw>>7)&511u;
     c=fr_sin[(st+128u)&511u];s=fr_sin[st];
     /* forward (cos, sin); right = toward increasing yaw: (-sin, cos).
@@ -520,11 +621,15 @@ static void move(uint8_t keys){
                 /* a step: only from rest (no swap in flight); the
                  * lateral and turn speed become the vertical move */
 #if FR_MOMENTUM
-                if(!g_step_ok){g_px=opx;g_py=opy;g_mx=g_my=0;goto moved;}
-                g_mx=g_my=0;
+                /* momentum is kept: you carry on at speed after the step */
+                if(!g_step_ok){g_px=opx;g_py=opy;goto moved;}
 #endif
                 if(!g_step_ok){g_px=opx;g_py=opy;g_vf=g_vs=0;goto moved;}
+#if FR_MOMENTUM
+                g_step_req=1u;g_step_busy=1u;g_vw=0;
+#else
                 g_step_req=1u;g_step_busy=1u;g_vf=g_vs=g_vw=0;
+#endif
             }
 #endif
             g_gx=gx;g_gy=gy;g_want=n;
@@ -710,6 +815,7 @@ void main(void){
     g_step_ok=1u;
 #endif
     ta_node=tb_node=pend_node=g_want;ta_head=tb_head=pend_head=heading_now();
+    l_node=ta_node;l_head=ta_head;
     locate(pend_node,pend_head);fr_decode();
     g_wtab=TAB_A;fr_write();
     map2(g_vbank);fr_patch();
@@ -740,7 +846,7 @@ void main(void){
             if(!st_need){
                 if(st_k==4u){                 /* at rest on the new node */
                     ta_node=tb_node=pend_node;ta_head=tb_head=pend_head;
-                    st_k=0u;phase=0u;g_step_busy=0u;g_fr_step=0u;set_vscroll(0);
+                    st_k=0u;phase^=1u;g_step_busy=0u;g_fr_step=0u;set_vscroll(0);   /* both tables hold it: keep alternating */
                     ++g_fr_swaps;
                     goto step_shown;
                 }
@@ -748,7 +854,8 @@ void main(void){
                 if(st_k==1u)set_vscroll((int8_t)(st_d/4));
                 else if(st_k==2u)set_vscroll((int8_t)(phase?-(st_d/2):st_d/2));
                 else set_vscroll((int8_t)-(st_d/4));
-                if(++st_f>=st_len){
+                if(st_k==1u&&!g_dec_done&&st_f+1u>=st_len){}   /* new view still decoding */
+                else if(++st_f>=st_len){
                     st_f=0u;++st_k;
                     st_need=st_k==3u?TAB_A:TAB_B;   /* 2: new A -> B; 3: -> A; 4: new B -> B */
                 }
@@ -760,19 +867,29 @@ void main(void){
             goto step_blank_done;
         }
 #endif
+#if FR_BLEND
         if(stage==1u&&s>=BLANK_LINE&&s<WRITE_LAST){
             g_wtab=TAB_A;g_fr_t[3]=s;fr_write();g_fr_wend=VDP_VCOUNT;
             ta_node=pend_node;ta_head=pend_head;phase=0u;
-#if FR_BLEND
             stage=0u;                 /* B only if the scheduler wants it there */
-#else
-            stage=2u;
-#endif
             ++g_fr_swaps;
         }else if(stage==3u&&s>=BLANK_LINE&&s<WRITE_LAST){
             g_wtab=TAB_B;g_fr_t[3]=s;fr_write();g_fr_wend=VDP_VCOUNT;
             tb_node=pend_node;tb_head=pend_head;phase=1u;stage=0u;
         }else phase^=1u;
+#else
+        /* A new view goes into the table that was not on screen last frame
+         * (the A layout, then the B layout into the other one a blank
+         * later), so the tables keep alternating every frame: the dither
+         * never shows one layout twice in a row. */
+        if((stage==1u||stage==3u)&&s>=BLANK_LINE&&s<WRITE_LAST){
+            g_fr_t[3]=s;
+            if(phase){g_wtab=TAB_A;fr_write();ta_node=pend_node;ta_head=pend_head;phase=0u;}
+            else{g_wtab=TAB_B;fr_write();tb_node=pend_node;tb_head=pend_head;phase=1u;}
+            g_fr_wend=VDP_VCOUNT;
+            if(stage==1u){stage=2u;++g_fr_swaps;}else stage=0u;
+        }else phase^=1u;
+#endif
 #if FR_STEPS
 step_shown:
 #endif
@@ -790,6 +907,17 @@ step_blank_done:
         set_vscroll(g_bob_v);
 #endif
         ++g_fr_frames;
+#if !FR_BLEND
+        /* the rest of the blank: decode */
+#if FR_STEPS
+        if(st_k){if(!g_dec_done)dec_some(1u);}else
+#endif
+        if(g_dq==1u){dec_some(1u);if(g_dec_done){g_dq=2u;q_bsrc=g_bsrc;}}
+        if(stage==0u&&g_dq==2u){
+            pend_node=q_node;pend_head=q_head;w_buf=q_buf;w_vbank=q_vbank;w_bsrc=q_bsrc;
+            g_wbuf_hi=w_buf;g_dq=0u;stage=1u;
+        }
+#endif
         while(!on_window(VDP_VCOUNT)){}
         display(1u);
         g_fr_node=sh_node;g_fr_head=sh_head;g_fr_scroll=s;g_fr_phase=phase;
@@ -809,7 +937,7 @@ step_blank_done:
         if(st_k){
             /* the new view: decoded in sub-height 1, patched into B once
              * table A holds it (sub-height 3) */
-            if(st_k==1u&&st_f==1u){locate(pend_node,pend_head);fr_decode();}
+            if(!g_dec_done)dec_some(0u);
             else if(st_k==3u&&!st_need&&!st_patched){map2(g_vbank);fr_patch();st_patched=1u;}
             goto work_done;
         }
@@ -822,6 +950,7 @@ step_blank_done:
             st_d=(int8_t)(((int16_t)-dz*2*FR_STEP_PX_X16+(dz<0?8:-8))/16);
             st_len=(uint8_t)((az*2u*FR_STEP_SUBF+7u)/8u);if(st_len<2u)st_len=2u;
             st_k=1u;st_f=0u;st_need=0u;st_patched=0u;
+            locate(pend_node,pend_head);dec_begin();w_buf=BUF0;l_node=pend_node;l_head=pend_head;
 #if FR_BLEND
             ram_ok=0u;
 #endif
@@ -867,14 +996,28 @@ step_blank_done:
         }
 #else
         if(stage==2u){
-            map2(g_vbank);
+            map2(w_vbank);g_bsrc=w_bsrc;g_wbuf_hi=w_buf;
             fr_patch();
             stage=3u;
-        }else if(stage==0u&&(g_want!=ta_node||want_head!=ta_head)){
-            pend_node=g_want;pend_head=want_head;
-            locate(pend_node,pend_head);
-            fr_decode();
-            stage=1u;
+        }
+        if(stage==0u&&g_dq==2u){            /* the writer takes the decoded view */
+            pend_node=q_node;pend_head=q_head;w_buf=q_buf;w_vbank=q_vbank;w_bsrc=q_bsrc;
+            g_wbuf_hi=w_buf;g_dq=0u;stage=1u;
+        }
+        if(g_dq==0u&&(g_want!=l_node||want_head!=l_head)
+#if FR_STEPS
+           &&!g_step_req
+#endif
+           ){
+            q_node=l_node=g_want;q_head=l_head=want_head;
+            q_buf=(uint8_t)(w_buf^(BUF0^BUF1));   /* not the writer's */
+            locate(q_node,q_head);
+            dec_begin_at(q_buf);q_vbank=g_dvbank;
+            g_dq=1u;
+        }
+        if(g_dq==1u){
+            dec_some(0u);
+            if(g_dec_done){g_dq=2u;q_bsrc=g_bsrc;}
         }
 #endif
 #if FR_STEPS
@@ -882,7 +1025,7 @@ work_done:
 #if FR_BLEND
         g_step_ok=(uint8_t)(stage==0u&&!st_k&&!g_step_req&&ta_node==tb_node&&ta_head==tb_head);
 #else
-        g_step_ok=(uint8_t)(stage==0u&&!st_k&&!g_step_req);
+        g_step_ok=(uint8_t)(stage==0u&&!st_k&&!g_step_req&&!g_dq);
 #endif
 #endif
         g_fr_t[2]=VDP_VCOUNT;

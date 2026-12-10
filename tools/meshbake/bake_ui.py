@@ -48,11 +48,12 @@ SCENES = {
 }
 MOTION = {   # pack_persp.py motion options
     "classic": [],
-    "doom": ["--momentum", "--bob", "2"],
+    # thrust builds over 9 frames (a tap nudges a few cm), steps take 2 frames a sub-height
+    "doom": ["--momentum", "--bob", "2", "--thrust-ramp", "9", "--step-subf", "2"],
     # Blend shows two spots on alternate frames. On a sharp 60 Hz screen
     # (emulators, phones) the eye sees edges jumping left/right, not a
     # half-way picture; kept for trying on a real Game Gear's slow LCD.
-    "doom-blend": ["--blend", "--momentum", "--bob", "2"],
+    "doom-blend": ["--blend", "--momentum", "--bob", "2", "--thrust-ramp", "9", "--step-subf", "2"],
 }
 SOUP = CFG = ROM = None                     # set from --scene in main()
 MB = [sys.executable, "-u", "tools/meshbake/meshbake.py"]

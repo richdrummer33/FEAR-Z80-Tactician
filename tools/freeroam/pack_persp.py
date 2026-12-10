@@ -176,6 +176,8 @@ def main():
                     help="between two spots show both, one a frame (a 50/50 mix): half-spot steps on screen")
     ap.add_argument("--momentum", action="store_true",
                     help="Doom-style movement: world-space momentum, thrust where you face, friction")
+    ap.add_argument("--thrust-ramp", type=float, default=0.0,
+                    help="momentum: frames for the thrust to build up (0 = full at once); a short tap then nudges")
     ap.add_argument("--fric-shift", type=int, default=4,
                     help="momentum: friction keeps 1 - 1/2^N of the speed a frame (4: ~0.26 s to settle)")
     ap.add_argument("--bob", type=float, default=0.0, help="view bob at full walk speed, pixels (0 = off)")
@@ -359,6 +361,8 @@ def main():
            " bob: FR_BOB_PX16 / 16 px at full walk, FR_BOB_RATE / 512 of a cycle a frame */",
            "#define FR_BLEND %d" % a.blend, "#define FR_MOMENTUM %d" % a.momentum,
            "#define FR_FRIC_SHIFT %d" % a.fric_shift,
+           "#define FR_FWD_TACC %d" % (max(1, round(fwd / a.thrust_ramp)) if a.thrust_ramp > 0 else fwd),
+           "#define FR_STRAFE_TACC %d" % (max(1, round(stf / a.thrust_ramp)) if a.thrust_ramp > 0 else stf),
            "#define FR_BOB_PX16 %d" % round(a.bob * 16),
            "#define FR_BOB_RATE %d" % max(1, round(512 / (a.bob_period * 60))),
            "#define FR_START_X %dL" % round(gx * 65536), "#define FR_START_Y %dL" % round(gy * 65536),
