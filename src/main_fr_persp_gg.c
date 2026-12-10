@@ -165,7 +165,7 @@ void dec_run(void) __naked {
     __asm
     ld hl,(_g_dsrc)
     ld de,(_g_ddst)
-    exx                     ; b' counts ops to the next clock check
+    exx                     ; B (shadow) counts ops to the next clock check
     ld b,#1                 ; (interrupts are off: the shadow set is ours)
     exx
 00001$:
