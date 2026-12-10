@@ -35,10 +35,11 @@ param(
   # time) or route12 (the route on a 12-unit grid, Doom-style motion; 512 MiB,
   # ~7x the bake time).
   [ValidateSet('pool','route','route12')][string]$Scene = 'pool',
-  # Movement: doom (blend between spots, momentum, view bob), classic (snap to
-  # the nearest spot), auto (route12 doom, the others classic). Changing it
-  # on a finished bake only redoes the pack and the ROM.
-  [ValidateSet('auto','classic','doom')][string]$Motion = 'auto',
+  # Movement: doom (momentum, view bob), classic (eased speeds), doom-blend
+  # (doom plus two spots on alternate frames between spots: jitters on sharp
+  # screens), auto (route12 doom, the others classic). Changing it on a
+  # finished bake only redoes the pack and the ROM.
+  [ValidateSet('auto','classic','doom','doom-blend')][string]$Motion = 'auto',
   # Cart size in MiB; 0 = the scene's own (pool 64, route 256, route12 512). Over 64 needs an
   # emulator build that takes big GG-X carts.
   [ValidateSet(0,64,128,256,512,1024)][int]$CartMiB = 0,

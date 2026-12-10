@@ -46,7 +46,7 @@ Options (`bake.bat -Help` lists them all):
 | option | default | what |
 |---|---|---|
 | `-Scene pool/route/route12` | pool | `route` = the whole main route; `route12` = the route on a 12-unit grid with Doom-style motion (see below); `bake_route.bat` / `bake_route12.bat` do the same |
-| `-Motion auto/classic/doom` | auto | doom = blend between spots, momentum, view bob; auto = doom for route12, classic otherwise |
+| `-Motion auto/classic/doom/doom-blend` | auto | doom = momentum + view bob; doom-blend adds blend (see below); auto = doom for route12, classic otherwise |
 | `-CartMiB N` | per scene | cart size: pool 64, route 256, route12 512 (64-1024) |
 | `-Fresh` | off | also re-fit sample views, palettes and the tile set |
 | `-RestartBake` | off | throw away a half-done bake instead of resuming |
@@ -171,39 +171,41 @@ ROM's boot check catches that and shows its error screen instead of garbage.
 
 ## Finer movement: `bake_route12.bat` (or `-Scene route12`)
 
-The same route on a 12-unit grid with Doom-style motion. The pack writes
-these as flags for the ROM (`pack_persp.py --blend --momentum --bob 2`):
+The same route on a 12-unit grid (a new view every ~10.7 units of a straight
+walk, against ~14 on the 16-unit grid) with Doom-style motion. The pack writes
+these as flags for the ROM (`pack_persp.py --momentum --bob 2`):
 
-* **Blend between spots.** Between two spots the ROM shows both, one a
-  frame: table A holds one view's A layout and table B the other's B layout,
-  so the colour dither carries on. The eye reads the mix as the picture half
-  way between them. The ROM picks the half-spot point nearest you: a side
-  neighbour, or a corner one when you are moving diagonally. It only uses
-  real baked views, at your real position: no lag, nothing made up.
 * **Momentum.** Speed lives in world space. Friction takes 1/16 of it a
   frame, then thrust pushes where you face, so top speed is the walk speed.
   You slide to a stop in about 0.25 s (Doom's friction is 0.906 a tic).
   Turning doesn't swing your momentum round with the view. Into a wall you
-  slide along it.
+  slide along it. `--fric-shift 3` in the pack makes it snappier.
 * **View bob.** Doom's: a 0.57 s sine that grows with speed, up to +-2 px at
-  full walk, through the vertical scroll. The ROM now also writes map rows 2
-  and 21 (the view's top and bottom rows again), so the pixels the bob
-  uncovers are the view's own.
-
-A Python model of the main loop (scheduler, momentum, blend, bob, steps),
-driven over the real grid, measured how far you travel per new picture
-while walking straight:
-
-| | walk | sprint |
-|---|---|---|
-| 16-unit route, nearest spot (classic) | 14.0 units | 15.0 |
-| 16-unit route + blend | 6.2 | 7.0 |
-| **12-unit route + blend** | **4.8** | **5.7** |
+  full walk, through the vertical scroll. The ROM also writes map rows 2 and
+  21 (the view's top and bottom rows again), so the pixels the bob uncovers
+  are the view's own.
 
 * About 11,000 spots, ~702,000 views, ~445 MiB: a **512 MiB** cart.
 * The bake is about 1.8x the 16-unit route's, so 35-45 min on the 3080. The
-  walkable grid now uses every CPU core.
+  walkable grid uses every CPU core.
 * The grid is 382 x 235 cells, over 65,535, so the pack switches the ROM to
   a 32-bit cell index (`FR_CELLS32`).
 * `-Scene route -Motion doom` puts the same motion on the 16-unit route with
   no new bake: only the pack and the ROM run again (a few minutes).
+
+### Why blend is off (`-Motion doom-blend` to try it)
+
+Blend (`--blend`) shows the two nearest spots on alternate frames when you
+are between them, meant to read as the picture half way between. On a sharp
+60 Hz screen it doesn't: the eye sees every edge jumping between two places.
+Momentum lets you stop anywhere, so it also kept going at rest and while
+turning. Rendering every frame from real pool-room views, left/right
+reversals of the picture in 1.5 s:
+
+| | classic | doom-blend | doom |
+|---|---|---|---|
+| walking 30 deg to the grid | 5 | 48 | 5 |
+| walking along the grid | 2 | 15 | 3 |
+| turning in place | 0 | 35 | 0 |
+
+It may still suit a real Game Gear, whose slow LCD smears the alternation.

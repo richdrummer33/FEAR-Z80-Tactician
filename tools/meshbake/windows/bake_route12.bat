@@ -1,6 +1,6 @@
 @echo off
-rem E1M1 main route on a 12-unit grid with Doom-style motion (blend between
-rem spots, momentum, view bob): bake + 512 MiB ROM on this PC's GPU (through
+rem E1M1 main route on a 12-unit grid with Doom-style motion (momentum,
+rem view bob): bake + 512 MiB ROM on this PC's GPU (through
 rem WSL2). Same options as bake.bat (bake.bat -Help).
 setlocal
 chcp 65001 >nul

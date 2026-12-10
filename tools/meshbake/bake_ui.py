@@ -11,10 +11,8 @@ it needs a 256 MiB cart (--cart-mib), which the emulator must accept.
 
 --scene route12 is the same route on a 12-unit grid (about 11,000 spots /
 702,000 views, a 512 MiB cart) with the Doom-style motion (--motion doom):
-two neighbouring views mixed one a frame between spots, so the screen
-changes ~3x as often per distance as the 16-unit route; momentum in world
-space with friction; a view bob. --motion doom on the 16-unit route gets the
-same motion with no new bake (pack and ROM only).
+momentum in world space with friction, and a view bob. --motion doom on the
+16-unit route gets the same motion with no new bake (pack and ROM only).
 
 Runs the whole chain: environment check, tracer build, sample, palettes,
 tile set, bake, previews, pack, ROM (and an optional copy to Windows). The
@@ -50,7 +48,11 @@ SCENES = {
 }
 MOTION = {   # pack_persp.py motion options
     "classic": [],
-    "doom": ["--blend", "--momentum", "--bob", "2"],
+    "doom": ["--momentum", "--bob", "2"],
+    # Blend shows two spots on alternate frames. On a sharp 60 Hz screen
+    # (emulators, phones) the eye sees edges jumping left/right, not a
+    # half-way picture; kept for trying on a real Game Gear's slow LCD.
+    "doom-blend": ["--blend", "--momentum", "--bob", "2"],
 }
 SOUP = CFG = ROM = None                     # set from --scene in main()
 MB = [sys.executable, "-u", "tools/meshbake/meshbake.py"]
@@ -439,9 +441,10 @@ def main():
     ap.add_argument("--scene", choices=sorted(SCENES), default="pool",
                     help="pool: the start room; route: start room to exit, main doors open; "
                          "route12: the route on a 12-unit grid with Doom-style motion")
-    ap.add_argument("--motion", choices=["auto", "classic", "doom"], default="auto",
-                    help="doom: blend between spots, momentum, view bob; classic: snap to the nearest spot, "
-                         "eased speeds; auto: the scene's (route12 doom, else classic)")
+    ap.add_argument("--motion", choices=["auto", "classic", "doom", "doom-blend"], default="auto",
+                    help="doom: momentum and view bob; classic: eased speeds; doom-blend: doom plus two spots "
+                         "on alternate frames between spots (jitters on sharp screens); auto: the scene's "
+                         "(route12 doom, else classic)")
     ap.add_argument("--out", default="", help="bake folder, resumes if a bake is there (default: per scene)")
     ap.add_argument("--cart-mib", type=int, default=0, choices=[0, 64, 128, 256, 512, 1024],
                     help="cart size; 0 = the scene's (pool 64, route 256). Over 64 needs an emulator that takes it")
