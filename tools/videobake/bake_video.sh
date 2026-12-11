@@ -4,7 +4,8 @@
 #   fit: if the bake is over the cart, drop frames from the start until it
 #   fits (END is kept, ~2 MiB left free)
 #   e.g. bake_video.sh "360° Video - half (1st half, one life).webm" 7 40 15 7 256 hl2_train_look
-# Work folder ~/videobake/NAME; the ROM and a zip go to tools/videobake/out.
+# Work folder ~/videobake/NAME; the ROM and a zip go to tools/videobake/out,
+# and the ROM to a USB-connected phone's Download folder (push_phone.sh).
 set -euo pipefail
 VIDEO=$1; [ "$VIDEO" = auto ] && VIDEO=$(ls -1 *.webm | head -1); S=$2; E=$3; FPS=${4:-15}; NP=${5:-7}; CART=${6:-256}; NAME=${7:-video_look}; FIT=${8:-}
 O=~/videobake/$NAME
@@ -27,3 +28,4 @@ mkdir -p tools/videobake/out
 cp "$O/$NAME.gg" "$O/$NAME.noi" tools/videobake/out/
 ( cd tools/videobake/out && rm -f "$NAME.zip" && python3 -c "import zipfile,sys;z=zipfile.ZipFile(sys.argv[1]+'.zip','w',zipfile.ZIP_DEFLATED,compresslevel=9);z.write(sys.argv[1]+'.gg');z.close()" "$NAME" )
 say "done: tools/videobake/out/$NAME.gg (+ .zip)  ·  $(python3 -c "import json,sys;v=json.load(open(sys.argv[1]));print('%.2f s to %.2f s, %d frames' % (v['start'], v['end'], v['frames']))" "$O/video.json")  ·  $(python3 -c "import json,sys;r=json.load(open(sys.argv[1]));print('%.1f of %d MiB' % (r['image_used_mib'], r['cart_mib']))" "$O/pack/fr_pack.json")"
+bash tools/videobake/push_phone.sh "tools/videobake/out/$NAME.gg"
