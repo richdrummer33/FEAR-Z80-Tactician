@@ -45,6 +45,7 @@ W, H = 160, 144
 EW, EH = 1280, 720          # equirect frames as stored (2x the view's angular resolution)
 HEADINGS = 64
 SS = 2                      # supersampling per axis
+BANK = 16384
 
 
 def frames(o):
@@ -80,7 +81,8 @@ def lattice(o):
     fj = json.load(open(os.path.join(o.out, "frames.json")))
     T, NP = fj["frames"], o.pitches
     vj = {"frames": T, "pitches": NP, "headings": HEADINGS, "focal": o.focal,
-          "pitch_step_deg": math.degrees(math.atan(16.0 / o.focal)), "fps": fj["fps"]}
+          "pitch_step_deg": math.degrees(math.atan(16.0 / o.focal)), "fps": fj["fps"],
+          "start": fj["start"], "end": fj["end"]}
     json.dump(vj, open(os.path.join(o.out, "video.json"), "w"), indent=1)
     lat = {"headings": HEADINGS, "nodes": T * NP, "nx": NP, "ny": T, "origin": [0.0, 0.0], "spacing": 1.0,
            "grid": [[t * NP + p for p in range(NP)] for t in range(T)], "start_node": (NP // 2)}
@@ -208,6 +210,76 @@ def bake(o):
     print(json.dumps(rep))
 
 
+def fit_start(out, pdir, vj, margin_mib):
+    """The pack ran over the cart: drop baked frames from the START (the end
+    stays where it is) until the data fits with margin_mib to spare. Sizes
+    from the pack's own A streams (fit_a_lens.npy) plus each view's B patch
+    list; banks laid out as pack_persp lays them. The full bake is kept as
+    layouts_full.npy / layouts_b_full.npy."""
+    f = json.load(open(os.path.join(pdir, "fit.json")))
+    alen = np.load(os.path.join(pdir, "fit_a_lens.npy")).astype(np.int64)
+    pa, pb = os.path.join(out, "layouts.npy"), os.path.join(out, "layouts_b.npy")
+    LA, LB = np.load(pa, mmap_mode="r"), np.load(pb, mmap_mode="r")
+    step("B patch sizes")
+    blen = np.empty(len(LA), np.int64)
+    for a in range(0, len(LA), 8192):
+        d = np.asarray(LA[a:a + 8192]) != np.asarray(LB[a:a + 8192])
+        n = d.sum(1)
+        # gaps over 255 words take filler patches
+        fill = np.zeros(len(d), np.int64)
+        for i in np.nonzero(n)[0]:
+            idx = np.nonzero(d[i])[0]
+            g = np.diff(np.concatenate([[0], idx]))
+            fill[i] = int((np.maximum(g - 1, 0) // 255).sum())
+        blen[a:a + 8192] = 1 + 3 * (n + fill)
+    size = alen + blen
+    per = vj["pitches"] * HEADINGS
+    T = len(size) // per
+    nbanks = f["cart_mib"] * 2 ** 20 // BANK - int(margin_mib * 2 ** 20 // BANK)
+
+    def fits(s):
+        t = T - s
+        nv = t * per
+        vb = 16 + -(-(t * vj["pitches"] * 2) // BANK) + 1 + -(-(nv * 4) // BANK)
+        n, cur = 0, 0
+        for L in size[s * per:]:
+            if cur + L > BANK:
+                n += 1
+                cur = 0
+            cur += int(L)
+        n += cur > 0
+        return max(vb + n, 256) + 1 <= nbanks
+    step("finding the first frame that fits %d MiB less %g MiB" % (f["cart_mib"], margin_mib))
+    lo, hi = 0, T - 1                    # smallest s that fits
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if fits(mid):
+            hi = mid
+        else:
+            lo = mid + 1
+    s = lo
+    full_a, full_b = os.path.join(out, "layouts_full.npy"), os.path.join(out, "layouts_b_full.npy")
+    if not os.path.exists(full_a):
+        os.replace(pa, full_a)
+        os.replace(pb, full_b)
+        json.dump(vj, open(os.path.join(out, "video_full.json"), "w"), indent=1)
+    FA, FB = np.load(full_a, mmap_mode="r"), np.load(full_b, mmap_mode="r")
+    vfull = json.load(open(os.path.join(out, "video_full.json")))
+    # s counts from the current layouts; turn it into frames from the full bake
+    s_full = s + (vfull["frames"] - T)
+    np.save(pa, np.asarray(FA[s_full * per:]))
+    np.save(pb, np.asarray(FB[s_full * per:]))
+    t = vfull["frames"] - s_full
+    vj = dict(vfull, frames=t, start=vfull.get("start", 0) + s_full / vfull["fps"])
+    json.dump(vj, open(os.path.join(out, "video.json"), "w"), indent=1)
+    lat = {"headings": HEADINGS, "nodes": t * vj["pitches"], "nx": vj["pitches"], "ny": t,
+           "origin": [0.0, 0.0], "spacing": 1.0,
+           "grid": [[k * vj["pitches"] + q for q in range(vj["pitches"])] for k in range(t)],
+           "start_node": vj["pitches"] // 2}
+    json.dump(lat, open(os.path.join(out, "lattice.json"), "w"))
+    return s_full
+
+
 def pack(o):
     """pack_persp.py on the video lattice, then fr_video.h for the runtime."""
     vj = json.load(open(os.path.join(o.out, "video.json")))
@@ -215,7 +287,19 @@ def pack(o):
     cmd = [sys.executable, "-u", os.path.join(HERE, "..", "freeroam", "pack_persp.py"), "-",
            os.path.join(o.out, "palettes.json"), o.out, o.out, pdir, "--cart-mib", str(o.cart_mib),
            "--start", str(vj["pitches"] // 2), "0", str(o.start_deg), "--turn", str(o.turn)]
-    subprocess.check_call(cmd)
+    margin = o.margin_mib
+    for attempt in range(4):
+        r = subprocess.call(cmd)
+        if r == 0:
+            break
+        fit = os.path.join(pdir, "fit.json")
+        if not o.fit or attempt == 3 or not os.path.exists(fit):
+            sys.exit("pack failed" + ("" if o.fit else " (over the cart? --fit trims the start to fit)"))
+        cut = fit_start(o.out, pdir, vj, margin)
+        os.remove(fit)
+        vj = json.load(open(os.path.join(o.out, "video.json")))
+        print("fit: dropped the first %d baked frames; the cart now starts at %.2f s" % (cut, vj["start"]), flush=True)
+        margin += 2                     # the repack's short table can differ a little: more slack next time
     tpf = 60.0 / vj["fps"]
     assert abs(tpf - round(tpf)) < 1e-6, "fps must divide 60"
     pitch = round(o.turn * 16)                      # 1/16 px a frame, as fast as the turn
@@ -251,6 +335,9 @@ def main():
     s.add_argument("--turn", type=float, default=2.6, help="1/512 turns a frame (~px a frame)")
     s.add_argument("--seek", type=int, default=4, help="fast forward / rewind speed")
     s.add_argument("--start-deg", type=float, default=0.0)
+    s.add_argument("--fit", action="store_true",
+                   help="over the cart: drop frames from the start until it fits (the end is kept)")
+    s.add_argument("--margin-mib", type=float, default=2.0, help="--fit: room left free at the end of the cart")
     o = ap.parse_args()
     {"frames": frames, "lattice": lattice, "sample": sample, "bake": bake, "pack": pack}[o.cmd](o)
 
