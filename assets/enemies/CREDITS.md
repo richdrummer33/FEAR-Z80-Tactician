@@ -7,6 +7,11 @@ here only to test the enemy-sprite path of the free-roam ROM.
 
 ## Building the ROM with the enemy
 
+One step: `tools\freeroam\build_enemy_rom.bat` (or `bash tools/freeroam/build_enemy_rom.sh`
+in WSL) packs, builds `tools/freeroam/out/e1m1_route12_enemy.gg` and copies
+it to a USB-connected Android phone's Download folder if one is attached.
+By hand:
+
 The enemy is packed onto an existing route pack (it needs the bake's
 lattice, the soup for its depth table, and the pack's tile bank, whose three
 least used palette-1 colours it takes over):

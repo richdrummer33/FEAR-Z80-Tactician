@@ -87,3 +87,6 @@ __pycache__/
 
 # Toolchains fetched by CI and by local reproduction steps; never committed.
 .toolchain/
+
+# enemy ROM builds (build_enemy_rom.sh)
+tools/freeroam/out/
