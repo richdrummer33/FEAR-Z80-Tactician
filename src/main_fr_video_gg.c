@@ -8,7 +8,8 @@
  * writer and pipeline as the perspective free roam (main_fr_persp_gg.c);
  * only the input differs: node = t * FR_VP + pitch level.
  *
- * Looking: LEFT/RIGHT turn (continuous; the nearest heading plus the
+ * Looking (a weighted gimbal: speed eases in and out on an S curve):
+ * LEFT/RIGHT turn (continuous; the nearest heading plus the
  * horizontal scroll, +-8 px), UP/DOWN pitch (continuous; the nearest level,
  * ~16 px apart at the centre, plus the vertical scroll, +-8 px: map rows 2
  * and 21 repeat the view's edge rows). Pitch is clamped to the baked levels.
@@ -407,7 +408,14 @@ static void set_vscroll(int8_t v){
 }
 static uint16_t g_yaw;
 static int16_t g_pitch;            /* 1/16 px up from the middle level's centre */
-static int16_t g_vw,g_vp;          /* turn and pitch speeds */
+static int16_t g_vw,g_vp;          /* turn and pitch speeds, x16 */
+static int16_t g_aw,g_ap;          /* the gimbal's drive: speeds the camera is easing toward, x16 */
+#ifndef FR_LOOK_TURN
+#define FR_LOOK_TURN (FR_TURN*13/16) /* the view pipeline's pace with time running */
+#endif
+#ifndef FR_LOOK_SHIFT
+#define FR_LOOK_SHIFT 3            /* each stage closes 1/8 of the gap a frame */
+#endif
 static uint16_t g_t;               /* baked frame */
 static uint8_t g_tf;               /* GG frames into it */
 static uint8_t g_pause,g_start_was;
@@ -419,10 +427,13 @@ volatile uint8_t g_fr_pause;
 
 #define PITCH_LIM ((int16_t)(((FR_VP-1)/2)*16+8)*16)   /* the last level + the scroll's 8 px */
 
-static int16_t ease(int16_t v,int8_t dir,int16_t vmax,int16_t acc){
-    int16_t t=dir>0?vmax:dir<0?-vmax:0;
-    if(v<t){v+=acc;if(v>t)v=t;}else if(v>t){v-=acc;if(v<t)v=t;}
-    return v;
+/* A weighted gimbal: two first-order lags in a row. The drive eases toward
+ * the stick's speed, the camera's speed eases toward the drive, so a turn
+ * starts and stops on an S curve (no jerk), settling in ~0.6 s. */
+static int16_t lag(int16_t v,int16_t t){
+    int16_t d=(int16_t)((t-v)>>FR_LOOK_SHIFT);
+    if(!d&&t!=v)d=t>v?1:-1;
+    return (int16_t)(v+d);
 }
 /* Pitch level for a pitch, and the vertical scroll that moves it the rest
  * of the way (looking further up moves the content down: a negative
@@ -440,6 +451,12 @@ static int8_t vscroll_for(uint8_t level){
     return (int8_t)-d;
 }
 static uint8_t g_sh_level;         /* pitch level on screen */
+/* The newest view written (its A layout): the turn and pitch may run up to
+ * the scroll's 8 px past it. (The table on screen alternates between it and
+ * the one before for a frame, so a limit from that one jerked back and
+ * forth.) */
+static uint8_t g_lk_head,g_lk_level;
+static int16_t lead(int16_t v,int16_t lim);
 static void look(uint8_t keys){
     /* time on rails: one baked frame every FR_TPF GG frames; START pauses,
      * button 1 (J_B) holds fast forward, button 2 (J_A) rewind */
@@ -458,34 +475,51 @@ static void look(uint8_t keys){
     }
     g_fr_pause=g_pause;
     /* look: left/right yaw, up/down pitch; both ease in and out */
-    g_vw=ease(g_vw,(keys&J_RIGHT)?1:(keys&J_LEFT)?-1:0,FR_TURN,FR_TURN_ACC);
-    g_vp=ease(g_vp,(keys&J_UP)?1:(keys&J_DOWN)?-1:0,FR_PITCH,FR_PITCH_ACC);
-    g_yaw+=(uint16_t)g_vw;
+    g_aw=lag(g_aw,(keys&J_RIGHT)?FR_LOOK_TURN*16:(keys&J_LEFT)?-FR_LOOK_TURN*16:0);
+    g_ap=lag(g_ap,(keys&J_UP)?FR_PITCH*16:(keys&J_DOWN)?-FR_PITCH*16:0);
+    g_vw=lag(g_vw,g_aw);
+    g_vp=lag(g_vp,g_ap);
     {
-        /* never past what the scroll can show from the view on screen */
-        uint16_t base=(uint16_t)g_fr_head<<FR_HEADING_SHIFT;
-        int16_t d=(int16_t)((((g_yaw>>7)&511u)-base)&511u);
+        /* never past what the scroll can show from the newest view, and
+         * never pulled back: out of reach, the camera holds still (its
+         * speed kept) until the view it needs is on screen */
+        uint16_t base=(uint16_t)g_lk_head<<FR_HEADING_SHIFT;
+        uint16_t ny=(uint16_t)(g_yaw+(uint16_t)(int16_t)(g_vw>>4));
+        int16_t d=(int16_t)((((ny>>7)&511u)-base)&511u),d0;
         if(d>=256)d-=512;
-        if(d>8)g_yaw=(uint16_t)(((base+8u)&511u)<<7);
-        else if(d<-8)g_yaw=(uint16_t)(((base-8u)&511u)<<7);
+        if(d>8||d<-8){
+            d0=(int16_t)((((g_yaw>>7)&511u)-base)&511u);
+            if(d0>=256)d0-=512;
+            if(d0<=8&&d0>=-8)ny=(uint16_t)((((d>0?base+8u:base-8u)&511u)<<7));
+            else if((d<0?-d:d)>=(d0<0?-d0:d0))ny=g_yaw;
+        }
+        g_yaw=ny;
     }
-    g_pitch+=g_vp;
-    if(g_pitch>PITCH_LIM){g_pitch=PITCH_LIM;g_vp=0;}
-    if(g_pitch<-PITCH_LIM){g_pitch=-PITCH_LIM;g_vp=0;}
     {
-        int16_t c=(int16_t)(((int16_t)g_sh_level-(int16_t)(FR_VP/2))*256);
+        int16_t c=(int16_t)(((int16_t)g_lk_level-(int16_t)(FR_VP/2))*256);
         /* levels are 16 px apart and the scroll reaches 8: a pitch just
          * past half way asks for the next level (the scroll is 1 px short
          * until it is on screen) */
-        if(g_pitch>c+144)g_pitch=c+144;
-        if(g_pitch<c-144)g_pitch=c-144;
+        int16_t np=(int16_t)(g_pitch+(g_vp>>4));
+        if(np>c+144)np=g_pitch>c+144?(np<g_pitch?np:g_pitch):c+144;
+        if(np<c-144)np=g_pitch<c-144?(np>g_pitch?np:g_pitch):c-144;
+        g_pitch=np;
+        if(g_pitch>PITCH_LIM){g_pitch=PITCH_LIM;if(g_vp>0)g_vp=g_ap=0;}
+        if(g_pitch<-PITCH_LIM){g_pitch=-PITCH_LIM;if(g_vp<0)g_vp=g_ap=0;}
     }
-    g_want=(uint16_t)(g_t*FR_VP+level_for(g_pitch));
+    g_want=(uint16_t)(g_t*FR_VP+level_for((int16_t)(g_pitch+lead(g_vp,128))));
     g_fr_t_now=g_t;g_fr_yaw=g_yaw;g_fr_pitch=g_pitch;
 }
 
+/* The view asked for leads the camera by ~3 frames of its turn (at most
+ * half a heading, so the scroll still reaches it): the next heading is on
+ * its way before the camera gets there, instead of the turn waiting for it. */
+static int16_t lead(int16_t v,int16_t lim){
+    int16_t l=(int16_t)((v>>4)*3);
+    return l>lim?lim:l<-lim?-lim:l;
+}
 static uint8_t heading_now(void){
-    uint16_t st=(uint16_t)(g_yaw>>7)&511u;
+    uint16_t st=(uint16_t)((uint16_t)(g_yaw+(uint16_t)lead(g_vw,512))>>7)&511u;
     return (uint8_t)(((st+(1u<<(FR_HEADING_SHIFT-1u)))>>FR_HEADING_SHIFT)&HEAD_MASK);
 }
 static uint8_t scroll_for(uint8_t head){
@@ -582,9 +616,10 @@ void main(void){
     vram_addr(0x3000u);
     for(i=0u;i<0x400u;++i){VDP_DATA=0u;VDP_DATA=0u;}
     g_yaw=FR_START_YAW;g_pitch=0;g_t=0u;g_tf=0u;
-    g_sh_level=FR_VP/2;
+    g_sh_level=g_lk_level=FR_VP/2;
     g_want=(uint16_t)(FR_VP/2);
     ta_node=tb_node=pend_node=g_want;ta_head=tb_head=pend_head=heading_now();
+    g_lk_head=ta_head;
     l_node=ta_node;l_head=ta_head;
     locate(pend_node,pend_head);fr_decode();
     g_wtab=TAB_A;fr_write();
@@ -612,7 +647,7 @@ void main(void){
             if(phase){g_wtab=TAB_A;fr_write();ta_node=pend_node;ta_head=pend_head;phase=0u;}
             else{g_wtab=TAB_B;fr_write();tb_node=pend_node;tb_head=pend_head;phase=1u;}
             g_fr_wend=VDP_VCOUNT;
-            if(stage==1u){stage=2u;++g_fr_swaps;}else stage=0u;
+            if(stage==1u){stage=2u;++g_fr_swaps;g_lk_head=pend_head;g_lk_level=(uint8_t)(pend_node%FR_VP);}else stage=0u;
         }else phase^=1u;
         set_r2(phase?R2_B:R2_A);
         if(phase){sh_node=tb_node;sh_head=tb_head;}else{sh_node=ta_node;sh_head=ta_head;}
