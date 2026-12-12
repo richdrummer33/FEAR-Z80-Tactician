@@ -16,6 +16,9 @@
  *
  * Time: one baked frame every FR_TPF frames (60 / fps), looping at the end.
  * START pauses, button 1 holds fast forward, button 2 rewind (x FR_SEEK).
+ *
+ * Sound (FR_AUDIO): the soundtrack as PSG register values, one tick a frame
+ * in step with the video, silent while paused or seeking.
  */
 #include <stdint.h>
 #include <string.h>
@@ -419,6 +422,7 @@ static int16_t g_aw,g_ap;          /* the gimbal's drive: speeds the camera is e
 static uint16_t g_t;               /* baked frame */
 static uint8_t g_tf;               /* GG frames into it */
 static uint8_t g_pause,g_start_was;
+static uint8_t g_mute=1u;          /* sound off (paused, seeking) */
 static uint16_t g_want;            /* node: g_t * FR_VP + pitch level */
 volatile uint16_t g_fr_t_now;      /* baked frame wanted */
 volatile uint8_t g_fr_level;       /* pitch level on screen */
@@ -474,6 +478,7 @@ static void look(uint8_t keys){
         else{if(g_t==0u)g_t=FR_VT-1u;else --g_t;}
     }
     g_fr_pause=g_pause;
+    g_mute=(uint8_t)(rate!=1u||dir<0);   /* paused or seeking: silence */
     /* look: left/right yaw, up/down pitch; both ease in and out */
     g_aw=lag(g_aw,(keys&J_RIGHT)?FR_LOOK_TURN*16:(keys&J_LEFT)?-FR_LOOK_TURN*16:0);
     g_ap=lag(g_ap,(keys&J_UP)?FR_PITCH*16:(keys&J_DOWN)?-FR_PITCH*16:0);
@@ -530,6 +535,42 @@ static uint8_t scroll_for(uint8_t head){
     if(d<-8)d=-8;
     return (uint8_t)(-d);
 }
+
+/* --- sound ---------------------------------------------------------------------- */
+#ifndef FR_AUDIO
+#define FR_AUDIO 0
+#endif
+#if FR_AUDIO
+/* The soundtrack, resynthesised for the PSG (tools/videobake/psg_audio.py):
+ * one tick of register values a frame, in step with the video (tick =
+ * t * FR_TPF + frames into it), written in the blank. 8 bytes a tick: three
+ * tones (divider | attenuation << 10) and the noise (control | attenuation
+ * << 4). The noise control is written only when it changes: a write
+ * restarts the noise shift register. */
+__sfr __at 0x7F PSG_PORT;
+static uint8_t g_nctl=0xFFu;
+static void psg_tick(void){
+    const uint8_t *p;
+    uint16_t a;
+    uint8_t c,lo,hi;
+    if(g_mute){
+        PSG_PORT=0x9Fu;PSG_PORT=0xBFu;PSG_PORT=0xDFu;PSG_PORT=0xFFu;
+        return;
+    }
+    a=(uint16_t)(g_t*FR_TPF+g_tf);
+    map2((uint16_t)(FR_AUDIO_BANK+(a>>11)));
+    p=(const uint8_t *)(0x8000u+((a&2047u)<<3));
+    for(c=0u;c<0x60u;c+=0x20u){
+        lo=p[0];hi=p[1];p+=2;
+        PSG_PORT=(uint8_t)(0x80u|c|(lo&15u));
+        PSG_PORT=(uint8_t)((lo>>4)|((hi&3u)<<4));
+        PSG_PORT=(uint8_t)(0x90u|c|(hi>>2));
+    }
+    c=p[0];
+    if((c&7u)!=g_nctl){g_nctl=(uint8_t)(c&7u);PSG_PORT=(uint8_t)(0xE0u|g_nctl);}
+    PSG_PORT=(uint8_t)(0xF0u|(c>>4));
+}
+#endif
 
 /* --- boot check / error screen --------------------------------------------- */
 static const uint8_t g_sig[16]={'G','G','X','1','-','F','R','E','E','R','O','A','M','-','O','K'};
@@ -657,6 +698,9 @@ void main(void){
         s=scroll_for(sh_head);
         set_scroll(s);
         set_vscroll(vscroll_for(g_sh_level));
+#if FR_AUDIO
+        psg_tick();
+#endif
         ++g_fr_frames;
         /* the rest of the blank: decode */
         if(g_dq==1u){dec_some(1u);if(g_dec_done){g_dq=2u;q_bsrc=g_bsrc;}}

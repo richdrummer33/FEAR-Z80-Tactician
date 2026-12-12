@@ -25,6 +25,8 @@ Data, all read through slot 2 (0x8000) with 16-bit banks:
                  11IIIIII         one word from the 64-word short table
                                   (FR_SHORT, in the ROM's header)
                From FR_VIEW_BANK.
+  audio        (--audio) a PSG register stream, 8 bytes a tick, 2048 ticks
+               a bank, from FR_AUDIO_BANK (tools/videobake/psg_audio.py).
                With temporal dither (TILES_DIR/layouts_b.npy, FR_DITHER) the
                A stream is followed by B's patches: a count byte, then per
                patch a gap byte (words on from the last patch, or from word
@@ -186,6 +188,8 @@ def main():
                     help="steps: screen px the content moves per world unit of eye height")
     ap.add_argument("--step-subf", type=int, default=3,
                     help="steps: frames per sub-height per 8 world units")
+    ap.add_argument("--audio", default="",
+                    help="a PSG register stream (tools/videobake/psg_audio.py: 8 bytes a tick) laid after the views")
     a = ap.parse_args()
     lat = json.load(open(os.path.join(a.lattice, "lattice.json")))
     H = lat["headings"]
@@ -276,7 +280,11 @@ def main():
         cur += s
     if cur:
         vbanks.append(bytes(cur) + b"\xff" * (BANK - len(cur)))
-    sig_bank = max(view_bank + len(vbanks), 256)
+    audio = open(a.audio, "rb").read() if a.audio else b""
+    assert len(audio) % 8 == 0
+    audio_bank = view_bank + len(vbanks)
+    abanks = -(-len(audio) // BANK)
+    sig_bank = max(audio_bank + abanks, 256)
     end_bank = sig_bank + 1
     nbanks = a.cart_mib * 2 ** 20 // BANK
     assert nbanks <= 65536, "the 16-bit bank register reaches 1024 MiB"
@@ -295,7 +303,8 @@ def main():
         f.write(bytes(index) + b"\xff" * (ibanks * BANK - len(index)))
         for b in vbanks:
             f.write(b)
-        f.write(b"\xff" * BANK * (sig_bank - view_bank - len(vbanks)))
+        f.write(audio + b"\xff" * (abanks * BANK - len(audio)))
+        f.write(b"\xff" * BANK * (sig_bank - audio_bank - abanks))
         sig = b"GGX1-FREEROAM-OK" + sig_bank.to_bytes(2, "little")
         f.write(sig + b"\xff" * (BANK - len(sig)))
 
@@ -319,6 +328,9 @@ def main():
            "#define FR_INDEX_BANK %du" % index_bank,
            "#define FR_VIEW_BANK %du" % view_bank,
            "#define FR_SIG_BANK %du" % sig_bank,
+           "#define FR_AUDIO %du" % (len(audio) > 0),
+           "#define FR_AUDIO_BANK %du" % audio_bank,
+           "#define FR_AUDIO_TICKS %du" % (len(audio) // 8),
            "#define FR_END_BANK %du" % end_bank,
            "#define FR_CRAM {%s}" % ",".join("0x%04X" % w for w in cram),
            "#define FR_SHORT {%s}" % ",".join("0x%04X" % w for w in table)]
@@ -377,7 +389,8 @@ def main():
            "stream_bytes": {"mean": round(float(sizes.mean()), 1),
                             "p95": int(np.percentile(sizes, 95)), "max": int(sizes.max())},
            "banks": {"table": table_bank, "tiles": tile_bank, "index": index_bank,
-                     "views": view_bank, "view_banks": len(vbanks), "end": end_bank},
+                     "views": view_bank, "view_banks": len(vbanks), "audio": audio_bank,
+                     "audio_banks": abanks, "end": end_bank},
            "image_used_mib": round(end_bank * BANK / 2 ** 20, 2), "cart_mib": a.cart_mib}
     if nbs:
         rep["b_patches"] = {"mean": round(float(np.mean(nbs)), 1),

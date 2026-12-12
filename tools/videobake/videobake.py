@@ -72,7 +72,7 @@ def frames(o):
     if k < n:                      # short read at the end: repeat the last frame
         for j in range(k, n):
             arr[j] = arr[k - 1]
-    json.dump({"video": os.path.basename(o.video), "start": o.start, "end": o.end, "fps": o.fps,
+    json.dump({"video": os.path.basename(o.video), "video_path": os.path.abspath(o.video), "start": o.start, "end": o.end, "fps": o.fps,
                "frames": n, "decoded": k}, open(os.path.join(o.out, "frames.json"), "w"), indent=1)
     print(json.dumps({"frames": n, "decoded": k}))
 
@@ -236,6 +236,8 @@ def fit_start(out, pdir, vj, margin_mib):
     per = vj["pitches"] * HEADINGS
     T = len(size) // per
     nbanks = f["cart_mib"] * 2 ** 20 // BANK - int(margin_mib * 2 ** 20 // BANK)
+    ap_ = os.path.join(out, "psg.bin")
+    abanks = -(-os.path.getsize(ap_) // BANK) if os.path.exists(ap_) else 0
 
     def fits(s):
         t = T - s
@@ -248,7 +250,7 @@ def fit_start(out, pdir, vj, margin_mib):
                 cur = 0
             cur += int(L)
         n += cur > 0
-        return max(vb + n, 256) + 1 <= nbanks
+        return max(vb + n + abanks, 256) + 1 <= nbanks
     step("finding the first frame that fits %d MiB less %g MiB" % (f["cart_mib"], margin_mib))
     lo, hi = 0, T - 1                    # smallest s that fits
     while lo < hi:
@@ -280,6 +282,23 @@ def fit_start(out, pdir, vj, margin_mib):
     return s_full
 
 
+def make_audio(out, vj):
+    """The soundtrack of the cart's stretch as a PSG stream (psg_audio.py),
+    exactly FR_VT * FR_TPF ticks (one a GG frame)."""
+    import psg_audio as pa
+    fj = json.load(open(os.path.join(out, "frames.json")))
+    ticks = vj["frames"] * round(60.0 / vj["fps"])
+    start = vj.get("start", fj["start"])
+    step("soundtrack -> PSG (%.2f s to %.2f s)" % (start, start + ticks / 60.0))
+    x = pa.load(fj.get("video_path", fj["video"]), start, start + ticks / 60.0 + 0.1)
+    st, rep = pa.build(*pa.analyse(x))
+    st = st[:ticks]
+    if len(st) < ticks:
+        st = np.concatenate([st, np.repeat(st[-1:], ticks - len(st), 0)])
+    open(os.path.join(out, "psg.bin"), "wb").write(st.tobytes())
+    print("audio:", json.dumps(rep), flush=True)
+
+
 def pack(o):
     """pack_persp.py on the video lattice, then fr_video.h for the runtime."""
     vj = json.load(open(os.path.join(o.out, "video.json")))
@@ -289,7 +308,12 @@ def pack(o):
            "--start", str(vj["pitches"] // 2), "0", str(o.start_deg), "--turn", str(o.turn)]
     margin = o.margin_mib
     for attempt in range(4):
-        r = subprocess.call(cmd)
+        if not o.no_audio:
+            make_audio(o.out, vj)
+            cmd_a = cmd + ["--audio", os.path.join(o.out, "psg.bin")]
+        else:
+            cmd_a = cmd
+        r = subprocess.call(cmd_a)
         if r == 0:
             break
         fit = os.path.join(pdir, "fit.json")
@@ -337,6 +361,7 @@ def main():
     s.add_argument("--start-deg", type=float, default=0.0)
     s.add_argument("--fit", action="store_true",
                    help="over the cart: drop frames from the start until it fits (the end is kept)")
+    s.add_argument("--no-audio", action="store_true", help="no soundtrack (psg_audio.py)")
     s.add_argument("--margin-mib", type=float, default=2.0, help="--fit: room left free at the end of the cart")
     o = ap.parse_args()
     {"frames": frames, "lattice": lattice, "sample": sample, "bake": bake, "pack": pack}[o.cmd](o)
