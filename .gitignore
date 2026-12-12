@@ -90,3 +90,9 @@ __pycache__/
 
 # enemy ROM builds (build_enemy_rom.sh)
 tools/freeroam/out/
+
+# Doom game data (WADs, the decompiled archive): read at build time, never committed
+*.wad
+*.WAD
+*.rar
+assets/Doom_Decompiled*/

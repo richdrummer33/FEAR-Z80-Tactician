@@ -75,22 +75,26 @@
  * and 21 with the view's first and last rows, so the bob uncovers the
  * view's own pixels.
  *
- * Enemy (FR_ENEMY, tools/freeroam/pack_enemy.py): one Zombie Sergeant on
- * the walkable grid, in real hardware sprites (8x16, colour 0 see-through)
+ * Enemies (FR_ENEMY, tools/freeroam/pack_enemy.py): a Doom map's monsters
+ * (E1M1's on the skill asked for, at their THINGS spots and angles) on the
+ * walkable grid, in real hardware sprites (8x16, colour 0 see-through)
  * whose patterns sit in VRAM the screen never shows (see pack_enemy.py).
- * It wanders, sees the player through the baked depth table, turns toward
- * them at a limited rate after a reaction delay, aims, fires and recovers
- * at about Doom's tic timings, then chases. It cannot be shot and does no
- * harm. Its frame is picked from its heading against the player's bearing
- * (8 rotations), its size from a ladder of pre-scaled heights (the top of
- * the ladder doubled by the sprite zoom up close), its place by projecting
- * it from the spot and heading on screen, so it stays put against the
- * background; each 8-pixel column behind a nearer wall is left out. The
- * 21 free pattern pairs make two sets of 10: a new frame uploads into the
- * set not shown, a few pairs a blank with no name write, and the SAT moves
- * to it once it is whole; the SAT is rebuilt every blank (en_sat, in
- * assembly: SDCC's C for it cost a quarter of the blank). The enemy's own
- * work runs in what the display phase leaves after the decode.
+ * They run Doom's own state tables and A_Look / A_Chase / attack logic at
+ * its tic rate (see "the enemies" below): they stand until they see the
+ * player through the baked depth table, then chase in Doom's 8 directions,
+ * fire (zombieman, sergeant) or claw and throw fireballs (imp). They cannot
+ * be shot and do no harm. A frame is picked from a monster's heading
+ * against the bearing (8 rotations), its size from a ladder of pre-scaled
+ * heights (the top of the ladder doubled by the sprite zoom up close), its
+ * place by projecting it from the spot and heading on screen, so it stays
+ * put against the background; each 8-pixel column behind a nearer wall is
+ * left out. The 21 free pattern pairs make two sets of 10, shared by the
+ * monsters on screen (nearest first; farther ones drop to smaller rungs to
+ * fit): a new composition uploads into the set not shown, a few pairs a
+ * blank with no name write, and the SAT moves to it once it is whole; the
+ * SAT is rebuilt every blank (en_sat, in assembly: SDCC's C for it cost a
+ * quarter of the blank). The monsters' own work is round-robin in what the
+ * display phase leaves after the decode.
  */
 #include <stdint.h>
 #include <string.h>
@@ -176,6 +180,11 @@ uint8_t g_wtab=0x78u;      /* fr_write's table: VDP write command high byte */
  * flipping and the player keeps moving while a new view is on its way. */
 uint8_t *g_ddst;
 uint8_t g_dec_mode;
+#if FR_ENEMY
+#define DEC_STOP 0x9C   /* the enemies' line check and a few lines of theirs fit after it */
+#else
+#define DEC_STOP 0xA0
+#endif
 uint8_t g_dec_done;
 uint8_t g_dend_hi=0xDAu;   /* decode buffer end, high byte (start + 720) */
 uint8_t g_wbuf_hi=0xD8u;   /* fr_write / fr_patch buffer, high byte */
@@ -217,8 +226,8 @@ void dec_run(void) __naked {
     jr c,00098$
     jr 00005$
 00003$:
-    in a,(0x7E)             ; display on: stop from line 0xA0 (blank at 0xA8; a copy runs <= 6 lines)
-    cp #0xA0
+    in a,(0x7E)             ; display on: stop from line DEC_STOP (blank at 0xA8; a copy runs <= 6 lines)
+    cp #DEC_STOP
     jr nc,00098$
 00005$:
     ld a,(hl)
@@ -557,6 +566,22 @@ static uint16_t walkable(int32_t x,int32_t y,uint16_t *gx,uint16_t *gy){
 
 static uint8_t g_sprint,g_start_was; /* START toggles sprint (on its press) */
 #define FR_TURN_SPRINT ((int16_t)(FR_TURN+(FR_TURN*5)/32))  /* +15.6% */
+#ifdef FR_EN_TEST
+/* Test builds only: the emulator puts the player somewhere (g_tp = 1 with
+ * g_tp_x, g_tp_y in 16.16 lattice units and g_tp_yaw in 1/512 turn). */
+volatile uint8_t g_tp;
+volatile int32_t g_tp_x,g_tp_y;
+volatile uint16_t g_tp_yaw;
+static void tp_apply(void){
+    uint16_t gx=(uint16_t)((g_tp_x+0x8000)>>16),gy=(uint16_t)((g_tp_y+0x8000)>>16),n=node_at(gx,gy);
+    g_tp=0u;
+    if(n==NONE)return;
+    g_px=g_tp_x;g_py=g_tp_y;g_gx=gx;g_gy=gy;g_want=n;g_yaw=(uint16_t)(g_tp_yaw<<7);
+#if FR_MOMENTUM
+    g_mx=g_my=0;
+#endif
+}
+#endif
 static void move(uint8_t keys){
     int16_t fmax=FR_FWD,smax=FR_STRAFE,tmax=FR_TURN;
     if((keys&J_START)&&!g_start_was)g_sprint^=1u;
@@ -738,43 +763,115 @@ static void bob(void){
 
 #if FR_ENEMY
 #if !FR_DITHER
-#error "the enemy is written for the dither runtime"
+#error "the enemies are written for the dither runtime"
 #endif
-/* --- the enemy -------------------------------------------------------------
- * Position in 1/64 of a lattice cell (12 world units), heading in 1/512 of
- * a turn (the player's convention: forward (cos, sin), lattice y). Timings
- * are Doom's tics (35 a second) at 60 frames a second. */
-#define EN_WANDER 0u
-#define EN_IDLE 1u
-#define EN_REACT 2u     /* has seen the player: the reaction time, frozen */
-#define EN_TURN 3u      /* turning toward the player */
-#define EN_AIM 4u       /* E, 10 tics */
-#define EN_FIRE 5u      /* F, 10 tics */
-#define EN_AIM2 6u      /* E, 10 tics */
-#define EN_CHASE 7u
-#define TIC10 9u        /* 10 tics in thinks (30 a second) */
-#define EN_WALK_FR 5u   /* thinks a walk frame (A..D, 6 tics each) */
-#define EN_WANDER_SH 4  /* speed sin >> this, 1/64 cell a think: 8, ~45 world units a second */
-#define EN_CHASE_SH 3   /* 16: ~90 units a second (Doom's 8 units a 3-tic step: 93) */
-#define EN_TURN_SPD 6   /* 1/512 turn a think (~127 degrees a second) */
-#define EN_NEAR 448     /* chase no closer: 7 cells, 84 world units */
-#define EN_SIGHT 5461u  /* sees no farther: 85 cells, 1024 world units */
+/* --- the enemies -------------------------------------------------------------
+ * FR_EN_N monsters (fr_enemy.h: Doom's THINGS of the map on the bake's
+ * route), then FR_EN_BALLS imp fireballs. Position in 1/64 of a lattice cell
+ * (12 world units: a world unit is 16/3 of these), heading in 1/512 of a turn
+ * (the player's convention: forward (cos, sin), lattice y; a Doom angle a is
+ * 180 - a here, the lattice being Doom mirrored).
+ *
+ * The AI is Doom's own (p_enemy.c), at its tic rate (35 a second, counted
+ * off the frames): each monster runs Doom's state table for its kind (the
+ * frame, the tics, the action at the state's entry, the next state):
+ * A_Look in the spawn states (sight, the half of the view in front unless
+ * the player is within melee range; an ambush monster only by sight),
+ * A_Chase in the run states (8 directions, Doom's P_NewChaseDir with its
+ * movecount and turnaround rules, 8 units a step, a 45 degree turn a step
+ * toward the way it goes; the reaction time; P_CheckMissileRange's chance;
+ * the imp's melee range), A_FaceTarget and the attack (the zombieman's and
+ * sergeant's fire frame; the imp's claw up close, else a fireball that flies
+ * at 10 units a tic until a wall or the player). Monsters are solid to each
+ * other and to the player (Doom's bounding boxes) and step at most 24 units.
+ * Nobody is hurt: the player takes no damage and cannot shoot.
+ * Approximations: sight is the baked depth table seen from the player's node
+ * (no REJECT, no height: a wall at eye height or 24 above blocks), to 2040
+ * units; sound, which in Doom comes from the player's gun, is instead "a
+ * monster has seen the player": its sound zone (sectors joined by open
+ * lines, fr_en_zone) is alerted, which wakes the zone's other monsters as
+ * Doom's noise would (an ambush one still needs sight, but all round).
+ *
+ * The work is round-robin in what the display phase leaves after the view's
+ * decode: a monster catches up all the tics since its last turn when its
+ * turn comes, so a far, dormant one costs one A_Look every 10 tics.
+ */
+#define EN_NO (FR_EN_N+FR_EN_BALLS)
 #ifndef EN_ROT_SIGN
-#define EN_ROT_SIGN 1   /* flips the rotation sense if the sheet runs the other way */
+#define EN_ROT_SIGN 1   /* flips the rotation sense */
 #endif
+#define K_POSS 0u
+#define K_SPOS 1u
+#define K_TROO 2u
+#define K_BALL 3u
+#define A_NONE 0u
+#define A_LOOK 1u
+#define A_CHASE 2u
+#define A_FACE 3u
+#define A_SHOOT 4u
+#define A_TROOP 5u
+#define S_NULL 0xFFu
+#define NOCHG 0xFEu
+#define F_AMBUSH 0x01u   /* as the packer writes it */
+#define F_JUST 0x02u     /* MF_JUSTATTACKED */
+#define F_AWAKE 0x04u
+#define F_ACTIVE 0x80u
+#define DI_NONE 8u
+#define EN_MELEE 341     /* MELEERANGE, 64 units, 1/64 cell */
+#define EN_SIGHT 10880u  /* 2040 units: the depth table's reach */
+/* Doom's states (info.c) for the zombieman, sergeant, imp and fireball:
+ * frame (A=0), tics, action, next. */
+static const uint8_t st_fr[44]={0,1,0,0,1,1,2,2,3,3,4,5,4, 0,1,0,0,1,1,2,2,3,3,4,5,4,
+    0,1,0,0,1,1,2,2,3,3,4,5,6, 0,1,2,3,4};
+static const uint8_t st_tics[44]={10,10,4,4,4,4,4,4,4,4,10,8,8, 10,10,3,3,3,3,3,3,3,3,10,10,10,
+    10,10,3,3,3,3,3,3,3,3,8,8,6, 4,4,6,6,6};
+static const uint8_t st_act[44]={1,1,2,2,2,2,2,2,2,2,3,4,0, 1,1,2,2,2,2,2,2,2,2,3,4,0,
+    1,1,2,2,2,2,2,2,2,2,3,3,5, 0,0,0,0,0};
+static const uint8_t st_next[44]={1,0,3,4,5,6,7,8,9,2,11,12,2, 14,13,16,17,18,19,20,21,22,15,24,25,15,
+    27,26,29,30,31,32,33,34,35,28,37,38,28, 40,39,42,43,S_NULL};
+/* mobjinfo: spawn, see, missile, melee state of each kind */
+static const uint8_t k_spawn[4]={0u,13u,26u,39u};
+static const uint8_t k_see[4]={2u,15u,28u,39u};
+static const uint8_t k_missile[4]={10u,23u,36u,S_NULL};
+static const uint8_t k_melee[4]={S_NULL,S_NULL,36u,S_NULL};
+/* a step of 8 units along each of Doom's 8 directions (east, north-east, ...
+ * in the lattice's frame), 1/64 cell */
+static const int8_t dir_dx[8]={43,31,0,-31,-43,-31,0,31};
+static const int8_t dir_dy[8]={0,31,43,31,0,-31,-43,-31};
+static const uint8_t dir_opp[9]={4u,5u,6u,7u,0u,1u,2u,3u,DI_NONE};
+static const uint8_t dir_diag[4]={3u,1u,5u,7u};   /* NW NE SW SE by (dy < 0) * 2 + (dx > 0) */
 
-volatile uint8_t g_en_state;     /* state (emulator reads these) */
-volatile int16_t g_en_x,g_en_y;  /* 1/64 cell */
-volatile uint16_t g_en_yaw;      /* 1/512 turn */
-volatile uint8_t g_en_rot,g_en_frame,g_en_lsel;   /* rotation 0..7, frame 0..5, lod | zoom << 7 */
-volatile uint8_t g_en_seen;      /* 1 while it has the player in sight */
-volatile uint8_t g_en_shown;     /* sprites in the SAT last blank */
-volatile uint8_t g_en_ups;       /* pattern uploads */
-volatile uint8_t g_en_defer;     /* blanks an upload was put off (name write, late) */
+typedef struct {
+    int16_t x,y;        /* 1/64 cell */
+    uint16_t yaw;       /* 1/512 turn */
+    uint16_t node;
+    uint8_t z;          /* floor, fr_zq's 2 units a count */
+    uint8_t type,kind;
+    uint8_t st,tics,last;   /* state, tics left in it, the tic it last ran */
+    uint8_t flags;
+    uint8_t movedir;
+    int8_t movecount;
+    uint8_t react;      /* reactiontime */
+    uint8_t zone;
+    int16_t vx,vy,left; /* fireball: speed a tic, flight left (1/64 cell) */
+    /* projection from the view last written */
+    uint8_t vis,unused,rot,h;   /* h: 56 units' height, px (0..127) */
+    int16_t sx,vyf;     /* feet: view x, view y (unscrolled) */
+    uint16_t len;       /* distance from the view's spot, 1/64 cell */
+    uint8_t cm[20];     /* view column c (8 px) seen: 1 */
+    uint8_t pad[9];     /* 64 bytes: an index is a shift */
+} en_t;
+en_t en[EN_NO];                    /* the emulator reads these */
+static uint8_t e_dirty[EN_NO];     /* projection out of date */
+uint8_t g_tic;                     /* Doom tics, mod 256 */
+static uint8_t g_tacc;
+uint8_t g_en_alert[FR_EN_ZONES];
+volatile uint8_t g_en_shown;       /* sprites in the SAT last blank */
+volatile uint8_t g_en_ups;         /* frames uploaded */
+volatile uint8_t g_en_defer;       /* blanks an upload was put off (name write, late) */
 volatile uint8_t g_en_tm[3];
-static uint8_t g_en_t,g_en_ac,g_en_af; /* state timer; animation clock and frame count */
-static void en_step(uint8_t per){if(++g_en_ac>=per){g_en_ac=0u;++g_en_af;}}
-static uint16_t g_en_node,g_en_want_yaw,g_en_gx,g_en_gy;
+volatile uint8_t g_en_wakes,g_en_shots,g_en_claws,g_en_balls,g_en_tasks;
+static int16_t g_ppx,g_ppy;        /* the player, 1/64 cell */
 static uint16_t g_rng=0xACE1u;
 static uint8_t rnd(void){
     g_rng^=g_rng<<7;g_rng^=g_rng>>9;g_rng^=g_rng<<8;
@@ -822,145 +919,256 @@ static void node_xy(uint16_t n,uint16_t *x,uint16_t *y){
     p=(const uint16_t *)(0x8000u+((n&4095u)<<2));
     *x=p[0];*y=p[1];
 }
-/* Can it stand at (x, y), 1/64 cell: a node at most a Doom step (24 units)
- * from where it is, and not on top of the player. */
-static uint16_t en_try(int16_t x,int16_t y,int16_t px,int16_t py){
-    uint16_t gx=(uint16_t)((x+32)>>6),gy=(uint16_t)((y+32)>>6),n;
-    int16_t dz;
-    if(x<0||y<0||gx>=FR_NX||gy>=FR_NY)return NONE;
-    if(alen(x-px,y-py)<EN_NEAR/2)return NONE;
-    if(gx==g_en_gx&&gy==g_en_gy)return g_en_node;
-    n=node_at(gx,gy);
-    if(n==NONE)return NONE;
-    dz=(int16_t)fr_zq[n]-(int16_t)fr_zq[g_en_node];
-    if(dz>12||dz<-12)return NONE;
-    return n;
+
+/* node_at for the enemies: the grid row's start from the packer's table
+ * (bank, index in it), no 32-bit multiply */
+static uint16_t en_node_at(uint16_t gx,uint16_t gy){
+    const uint16_t *r;
+    uint16_t bank,i;
+    map2((uint16_t)(FR_EN_ROW_BANK+(gy>>12)));
+    r=(const uint16_t *)(0x8000u+((gy&4095u)<<2));
+    bank=r[0];i=r[1]+gx;
+    bank+=i>>13;
+    map2((uint16_t)(FR_TABLE_BANK+bank));
+    return *(const uint16_t *)(0x8000u+((i&0x1FFFu)<<1));
 }
-/* Step along the heading; 0 if blocked. */
-static uint8_t en_walk(uint8_t sh,int16_t px,int16_t py){
-    uint16_t st=g_en_yaw&511u,n;
-    int16_t nx=g_en_x+(fr_sin[(st+128u)&511u]>>sh);
-    int16_t ny=g_en_y+(fr_sin[st]>>sh);
-    if((n=en_try(nx,ny,px,py))==NONE){
-        /* slide along a wall, as the player does */
-        if((n=en_try(nx,g_en_y,px,py))!=NONE)ny=g_en_y;
-        else if((n=en_try(g_en_x,ny,px,py))!=NONE)nx=g_en_x;
-        else return 0u;
+
+/* --- thinking --------------------------------------------------------------- */
+/* SDCC is slow through a struct pointer and with locals on the stack: the
+ * monster thinking is copied to E (its first EN_THINK_BYTES, the fields
+ * the AI uses) and back, and the hot functions keep their locals static. */
+#define EN_THINK_BYTES 25u
+static en_t E;
+static uint8_t e_cur;              /* its index */
+/* The monster thinking now, against the player: */
+static int16_t t_dx,t_dy;          /* player - monster */
+static uint16_t t_dist,t_bear;     /* distance, bearing to the player */
+static uint8_t t_los;              /* 2: not looked yet */
+/* P_CheckSight: the player's spot looking back along the bearing */
+static uint8_t en_sight(void){
+    static uint16_t dw;
+    static uint8_t dp;
+    if(t_los==2u){
+        t_los=0u;
+        if(t_dist<EN_SIGHT){
+            dw=(uint16_t)((t_dist>>3)+(t_dist>>4));             /* world units (3/16) */
+            dp=depth_at(g_want,(uint8_t)(((t_bear+256u)&511u)>>1));
+            t_los=(uint8_t)(dp==255u||(uint16_t)dp*8u+16u>=dw);
+        }
     }
-    g_en_x=nx;g_en_y=ny;g_en_node=n;
-    g_en_gx=(uint16_t)((nx+32)>>6);g_en_gy=(uint16_t)((ny+32)>>6);
-    en_step(EN_WALK_FR);
+    return t_los;
+}
+/* P_Move: a step along movedir, if the spot is walkable, at most a step up
+ * or down, and clear of the player and the other monsters (Doom's boxes:
+ * radii 16 + 20 and 20 + 20). */
+/* EN_THINK_BYTES from src to dst (GBDK's memcpy is a byte loop) */
+static void ecopy(void *dst,const void *src) __naked {
+    (void)dst;(void)src;
+    __asm
+    ex de,hl                ; dst in hl, src in de (sdcccall 1)
+    ld bc,#25
+    ldir
+    ret
+    __endasm;
+}
+static const uint8_t cell_bit[9]={0x20u,0x40u,0x80u,0x10u,0x00u,0x01u,0x08u,0x04u,0x02u};  /* (dy+1)*3+dx+1 */
+/* (v+32)>>6 for 0 <= v+32 < 0x8000, in byte shifts (SDCC loops a 16-bit >>6) */
+#define EN_CELL(v) ((uint16_t)((uint16_t)(uint8_t)((uint16_t)(v)>>8)<<2)|(uint8_t)((uint8_t)(v)>>6))
+static uint16_t e_ox,e_oy;              /* E's cell */
+static uint8_t en_move(void){
+    static uint8_t d,j,nb,b;
+    static int16_t nx,ny;
+    static uint16_t n,gx,gy;
+    static const en_t *q;
+    d=E.movedir;
+    if(d>=8u)return 0u;
+    nx=E.x+dir_dx[d];ny=E.y+dir_dy[d];
+    if(nx<0||ny<0)return 0u;
+    if((uint16_t)(nx-g_ppx+192)<384u&&(uint16_t)(ny-g_ppy+192)<384u)return 0u;
+    /* the cell it steps into: its own or a neighbour the packer found
+     * walkable (and within a step up or down) */
+    gx=EN_CELL(nx+32);gy=EN_CELL(ny+32);
+    b=cell_bit[(uint8_t)((uint8_t)(gy-e_oy+1u)*3u+(uint8_t)(gx-e_ox+1u))];
+    if(b){
+        map2((uint16_t)(FR_EN_NBR_BANK+(E.node>>14)));
+        nb=*(const uint8_t *)(0x8000u+(E.node&0x3FFFu));
+        if(!(nb&b))return 0u;
+    }
+    for(j=0u,q=en;j<FR_EN_N;++j,++q){
+        if(j==e_cur)continue;
+        if((uint16_t)(nx-q->x+213)<426u&&(uint16_t)(ny-q->y+213)<426u)return 0u;
+    }
+    if(b){
+        n=en_node_at(gx,gy);
+        E.node=n;E.z=fr_zq[n];e_ox=gx;e_oy=gy;
+    }
+    E.x=nx;E.y=ny;
     return 1u;
 }
-static void en_turn_to(uint16_t want,uint8_t spd){
-    int16_t d=angdiff(want,g_en_yaw);
-    if(d>(int16_t)spd)d=spd;else if(d<-(int16_t)spd)d=-(int16_t)spd;
-    g_en_yaw=(uint16_t)((g_en_yaw+d)&511u);
+static uint8_t en_trywalk(uint8_t d){
+    E.movedir=d;
+    if(!en_move())return 0u;
+    E.movecount=(int8_t)(rnd()&15u);
+    return 1u;
 }
-static void en_new_heading(void){
-    g_en_want_yaw=(uint16_t)(((uint16_t)(rnd()&7u)<<6)+(rnd()&31u)-16u)&511u;
+#define EN_THINK_STOP 0x80u     /* no new state past this line: the rest waits */
+static uint8_t late_line(void){
+    uint8_t v=VDP_VCOUNT;
+    return (uint8_t)(v>=EN_THINK_STOP&&v<BLANK_LINE);
+}
+/* P_NewChaseDir */
+static void en_newdir(void){
+    static uint8_t old,turn,d1,d2,t;
+    old=E.movedir;turn=dir_opp[old];
+    d1=t_dx>53?0u:t_dx<-53?4u:DI_NONE;             /* 10 units */
+    d2=t_dy<-53?6u:t_dy>53?2u:DI_NONE;
+    if(d1!=DI_NONE&&d2!=DI_NONE){
+        t=dir_diag[(t_dy<0?2u:0u)+(t_dx>0?1u:0u)];
+        if(t!=turn&&en_trywalk(t))return;
+    }
+    if(rnd()>200u||(t_dy<0?-t_dy:t_dy)>(t_dx<0?-t_dx:t_dx)){t=d1;d1=d2;d2=t;}
+    if(d1==turn)d1=DI_NONE;
+    if(d2==turn)d2=DI_NONE;
+    if(d1!=DI_NONE&&en_trywalk(d1))return;
+    if(d2!=DI_NONE&&en_trywalk(d2))return;
+    if(old!=DI_NONE&&en_trywalk(old))return;
+    if(late_line()){E.movedir=DI_NONE;return;}   /* no time for the search: next tic */
+    if(rnd()&1u){
+        for(t=0u;t<8u;++t)if(t!=turn&&en_trywalk(t))return;
+    }else{
+        for(t=7u;t!=0xFFu;--t)if(t!=turn&&en_trywalk(t))return;
+    }
+    if(turn!=DI_NONE&&en_trywalk(turn))return;
+    E.movedir=DI_NONE;
+}
+static uint8_t en_melee(void){                    /* P_CheckMeleeRange: 64 - 20 + 16 units */
+    return (uint8_t)(t_dist<320u&&en_sight());
+}
+static uint8_t en_missile_ok(void){               /* P_CheckMissileRange */
+    static int16_t du;
+    if(!en_sight()||E.react)return 0u;
+    du=(int16_t)((t_dist>>4)*3u)-64;                /* world units, less 64 */
+    if(k_melee[E.kind]==S_NULL)du-=128;
+    if(du>200)du=200;
+    return (uint8_t)!(du>0&&rnd()<(uint8_t)du);
+}
+static void en_fire(void){                        /* P_SpawnMissile (P_CheckMissileSpawn) */
+    static en_t *b;
+    static uint8_t j;
+    static int8_t c,s;
+    for(j=0u,b=en+FR_EN_N;j<FR_EN_BALLS;++j,++b)if(!(b->flags&F_ACTIVE))break;
+    if(j>=FR_EN_BALLS)return;
+    c=fr_sin[(t_bear+128u)&511u];s=fr_sin[t_bear&511u];
+    b->vx=(int16_t)(c*53)>>7;b->vy=(int16_t)(s*53)>>7;   /* 10 units a tic */
+    b->x=E.x+(b->vx>>1);b->y=E.y+(b->vy>>1);
+    b->left=(int16_t)depth_at(E.node,(uint8_t)(t_bear>>1))*43-26;
+    b->z=(uint8_t)(E.z+16u);b->node=E.node;b->yaw=t_bear;
+    b->flags=F_ACTIVE;b->st=39u;
+    b->tics=(uint8_t)(4u-(rnd()&3u));
+    b->last=g_tic;
+    e_dirty[FR_EN_N+j]=1u;
+    ++g_en_balls;
+}
+static uint8_t en_look(void){                     /* A_Look */
+    if(g_en_alert[E.zone]&&(!(E.flags&F_AMBUSH)||en_sight()))goto seeyou;
+    if(!en_sight())return NOCHG;
+    {
+        int16_t d=angdiff(t_bear,E.yaw);
+        if((d>128||d<-128)&&t_dist>EN_MELEE)return NOCHG;   /* behind, not close */
+    }
+seeyou:
+    E.flags|=F_AWAKE;g_en_alert[E.zone]=1u;++g_en_wakes;
+    return k_see[E.kind];
+}
+static uint8_t en_chase(void){                    /* A_Chase */
+    static uint8_t k;
+    k=E.kind;
+    if(E.react)--E.react;
+    if(E.movedir<8u){
+        uint16_t a=E.yaw&0x1C0u;
+        int16_t d=angdiff(a,(uint16_t)E.movedir<<6);
+        if(d>0)a-=64u;else if(d<0)a+=64u;
+        E.yaw=a&511u;
+    }
+    if(E.flags&F_JUST){E.flags&=(uint8_t)~F_JUST;en_newdir();return NOCHG;}
+    if(k_melee[k]!=S_NULL&&en_melee())return k_melee[k];
+    if(!E.movecount&&en_missile_ok()){E.flags|=F_JUST;return k_missile[k];}
+    --E.movecount;
+    if(E.movecount<0||!en_move())en_newdir();
+    return NOCHG;
+}
+static uint8_t en_act(uint8_t a){
+    switch(a){
+    case A_LOOK:return en_look();
+    case A_CHASE:return en_chase();
+    case A_FACE:E.flags&=(uint8_t)~F_AMBUSH;E.yaw=t_bear;break;
+    case A_SHOOT:E.flags&=(uint8_t)~F_AMBUSH;E.yaw=t_bear;++g_en_shots;break;   /* the hitscan: no harm */
+    case A_TROOP:if(en_melee())++g_en_claws;else en_fire();break;
+    }
+    return NOCHG;
+}
+/* P_SetMobjState: the state, its tics, its action (which may set another) */
+static void en_set(uint8_t s){
+    for(;;){
+        if(s==S_NULL){E.flags=0u;return;}
+        E.st=s;E.tics=st_tics[s];
+        s=en_act(st_act[s]);
+        if(s==NOCHG)return;
+    }
+}
+static void en_think(uint8_t i){
+    static en_t *o;
+    static uint8_t el,st,hit;
+    static int16_t x,y;
+    static uint16_t yaw;
+    o=en+i;
+    el=(uint8_t)(g_tic-o->last);
+    if(!el||!(o->flags&F_ACTIVE))return;
+    if(o->tics>el&&o->kind!=K_BALL){o->tics-=el;o->last=g_tic;return;}   /* nothing happens */
+    ecopy(&E,o);
+    e_cur=i;
+    e_ox=EN_CELL(E.x+32);e_oy=EN_CELL(E.y+32);
+    st=E.st;x=E.x;y=E.y;yaw=E.yaw;
+    t_dx=g_ppx-E.x;t_dy=g_ppy-E.y;
+    t_dist=alen(t_dx,t_dy);t_bear=atan2_512(t_dx,t_dy);t_los=2u;
+    if(E.kind==K_BALL){
+        do{
+            hit=0u;
+            if(E.st<41u){
+                E.x+=E.vx;E.y+=E.vy;E.left-=53;
+                hit=(uint8_t)(E.left<=0||((uint16_t)(g_ppx-E.x+117)<234u&&(uint16_t)(g_ppy-E.y+117)<234u));
+            }
+            if(hit)en_set(41u);                                   /* explodes (no harm) */
+            else{
+                --E.tics;
+                if(!E.tics)en_set(st_next[E.st]);
+            }
+            --el;
+        }while(el&&(E.flags&F_ACTIVE)&&!late_line());
+        E.last=(uint8_t)(g_tic-el);
+        e_dirty[i]=1u;
+    }else{
+        if(el>24u)el=24u;                  /* a dormant monster: its last look is enough */
+        while(el){
+            if(E.tics>el){E.tics-=el;el=0u;break;}
+            if(late_line())break;          /* out of time: the tics left wait for its next turn */
+            el-=E.tics;
+            en_set(st_next[E.st]);
+        }
+        E.last=(uint8_t)(g_tic-el);
+        if(E.st!=st||E.x!=x||E.y!=y||E.yaw!=yaw)e_dirty[i]=1u;
+    }
+    ecopy(o,&E);
 }
 
-/* What the next blank shows: wanted frame record, anchor, columns seen */
-static uint8_t e_vis;                /* 1: on screen */
-static uint16_t e_rec;               /* record index */
-static uint8_t e_zoom;
-static int16_t e_ax,e_ay;            /* anchor (feet), SMS pixels, in the blank */
-static int16_t e_vx;                 /* anchor x in the unscrolled view, px */
-static uint8_t e_c0,e_c1;
-static uint8_t e_cur_ok;             /* patterns of e_cur are in VRAM */
-static uint16_t e_cur;
-static uint8_t e_cur_zoom;
+/* --- drawing -------------------------------------------------------------- */
+/* Project from the view last written: anchor, size, rotation, the columns
+ * it is seen in. */
 static uint16_t g_en_vnode;          /* the view last written, the projection's frame */
-static uint16_t e_pnode=NONE;        /* the view of the last projection */
-static uint8_t e_phead,g_en_tog;     /* ... ; 1: think next */
-static uint8_t e_set;                /* first pair of the set on screen: 0 or EN_SET */
-static uint16_t e_up_rec=0xFFFFu;    /* the frame uploading into the other set */
-static uint8_t e_up_i,e_up_zoom;     /* its pairs uploaded; its zoom */
-static uint16_t e_up_off;            /* their bytes */
-static uint8_t e_flip;               /* 1: it is whole, to be shown */
-static int8_t e_ls[40];              /* the shown frame's sprites, 4 bytes each: x, y - 1
-                                      * from the feet (zoomed), pattern, x of its middle */
-static uint8_t e_ln,e_lh;            /* their count; their height, 16 or 32 */
-static uint8_t e_cm[20];             /* view column c (8 px) seen: 1 (0 outside c0..c1) */
-static int8_t e_cdir[20];            /* view column c's direction off the view, 1/256 turn */
-#define EN_SET 10u                   /* pairs a set (the packer's sprite limit) */
-#define EN_UP_CHUNK 2u               /* pairs a blank while the view decodes (~9 lines each) */
-#define EN_LAST_LINE 0x60u           /* think / project start no later (~40 lines each) */
 static uint8_t g_en_vhead;
-
-static void en_think(void){
-    int16_t px=(int16_t)((((uint16_t *)&g_px)[1]<<6)|(((uint8_t *)&g_px)[1]>>2));   /* 1/64 cell */
-    int16_t py=(int16_t)((((uint16_t *)&g_py)[1]<<6)|(((uint8_t *)&g_py)[1]>>2));
-    int16_t dx=px-g_en_x,dy=py-g_en_y;
-    uint16_t dist=alen(dx,dy),bear=atan2_512(dx,dy);
-    uint8_t los=0u,fr=0u;
-
-    /* sight: the player's spot looking back along the bearing */
-    if(dist<EN_SIGHT){
-        uint16_t dw=(uint16_t)((dist>>3)+(dist>>4));                 /* world units (3/16) */
-        uint8_t dp=depth_at(g_want,(uint8_t)(((bear+256u)&511u)>>1));
-        los=(uint8_t)((uint16_t)dp*8u+16u>=dw);
-    }
-    switch(g_en_state){
-    case EN_WANDER:
-    case EN_IDLE:
-        /* sees the player in front (a half turn of view) */
-        if(los&&(angdiff(bear,g_en_yaw)<96&&angdiff(bear,g_en_yaw)>-96)){
-            g_en_state=EN_REACT;g_en_t=7u;break;            /* 8 tics */
-        }
-        if(g_en_state==EN_IDLE){
-            fr=(uint8_t)(g_en_af&1u);en_step(TIC10);        /* A, B: 10 tics each */
-            if(!--g_en_t){g_en_state=EN_WANDER;g_en_t=(uint8_t)(45u+(rnd()&63u));en_new_heading();}
-            break;
-        }
-        en_turn_to(g_en_want_yaw,8u);
-        if(!en_walk(EN_WANDER_SH,px,py))en_new_heading();
-        fr=(uint8_t)(g_en_af&3u);
-        if(!--g_en_t){
-            if(rnd()<96u){g_en_state=EN_IDLE;g_en_t=(uint8_t)(30u+(rnd()&31u));}
-            else{g_en_t=(uint8_t)(45u+(rnd()&63u));en_new_heading();}
-        }
-        break;
-    case EN_REACT:
-        if(!--g_en_t){g_en_state=EN_TURN;g_en_t=0u;}
-        break;
-    case EN_TURN:
-    case EN_CHASE:
-        en_turn_to(bear,EN_TURN_SPD);
-        if(g_en_state==EN_CHASE&&dist>EN_NEAR)en_walk(EN_CHASE_SH,px,py);
-        else en_step(EN_WALK_FR);                           /* turning on the spot: walk frames */
-        fr=(uint8_t)(g_en_af&3u);
-        if(los)g_en_t=0u;
-        else if(++g_en_t>=120u){g_en_state=EN_WANDER;g_en_t=60u;en_new_heading();break;}
-        {
-            /* facing the player in sight: aim (from the chase, at a chance
-             * a frame, about Doom's missile check) */
-            int16_t d=angdiff(bear,g_en_yaw);
-            if(los&&d<12&&d>-12&&(g_en_state==EN_TURN||rnd()<12u)){g_en_state=EN_AIM;g_en_t=TIC10;}
-        }
-        break;
-    case EN_AIM:
-    case EN_FIRE:
-    case EN_AIM2:
-        en_turn_to(bear,EN_TURN_SPD);                      /* tracks, with the same lag */
-        fr=(uint8_t)(g_en_state==EN_FIRE?5u:4u);
-        if(!--g_en_t){
-            if(g_en_state==EN_AIM2){g_en_state=EN_CHASE;g_en_t=0u;}
-            else{++g_en_state;g_en_t=TIC10;}
-        }
-        break;
-    }
-    if(g_en_state==EN_REACT)fr=0u;
-    g_en_frame=fr;
-    g_en_seen=los;
-    /* rotation: its heading against the bearing to the player (Doom's) */
-    g_en_rot=(uint8_t)(((uint16_t)(EN_ROT_SIGN*angdiff(g_en_yaw,bear)+32+512)>>6)&7u);
-}
-
-/* Project from the view last written: anchor, size, the columns it is
- * seen in. Each view column's wall distance is read once per view. */
-static int16_t e_vyf;                /* feet, view px (unscrolled) */
+static uint16_t e_pnode=NONE;        /* the view of the last projections */
+static uint8_t e_phead;
+static int8_t e_cdir[20];            /* view column c's direction off the view, 1/256 turn */
 static int16_t qmul(int16_t a,int16_t b){              /* |a| + |b| < 512 */
     int16_t p=a+b,m=a-b;
     if(p<0)p=-p;
@@ -979,27 +1187,41 @@ static int16_t ratio128(int16_t r,int16_t f){
     }while(b);
     return r<0?-(int16_t)q:(int16_t)q;
 }
-static void en_project(void){
-    uint16_t gx,gy,hw;
-    int16_t rx,ry,f,r,x,h,ez,len,q;
-    uint8_t sh,c,lsel,th8;
-    int8_t cs,sn;
-    e_vis=0u;
-
-    node_xy(g_en_vnode,&gx,&gy);
-    rx=g_en_x-(int16_t)(gx<<6);ry=g_en_y-(int16_t)(gy<<6);
+/* view node's spot, read once per view */
+static uint16_t e_vgx,e_vgy;
+static int8_t e_vcs,e_vsn;
+static uint8_t e_vbase;
+static void en_view(void){
+    uint16_t th=(uint16_t)g_en_vhead<<FR_HEADING_SHIFT;
+    node_xy(g_en_vnode,&e_vgx,&e_vgy);
+    e_vcs=fr_sin[(th+128u)&511u];e_vsn=fr_sin[th&511u];
+    e_vbase=(uint8_t)(th>>1);
+}
+static void en_project(uint8_t i){
+    static en_t *o;
+    static uint16_t hw;
+    static int16_t rx,ry,f,r,x,h,ez,len,q,dw,c0,c1;
+    static uint8_t sh,c,dw8,any,sv,typ;
+    static const uint8_t *dp;
+    static uint8_t *cm;
+    static const int8_t *cd;
+    o=en+i;
+    o->vis=0u;
+    if(!(o->flags&F_ACTIVE))return;
+    rx=o->x-(int16_t)(e_vgx<<6);ry=o->y-(int16_t)(e_vgy<<6);
     len=(int16_t)alen(rx,ry);
+    o->len=(uint16_t)len;
     /* units 1/16, 1/8, 1/4 or 1/2 cell, so that |rx|, |ry| < 128: the
      * products below go by quarter squares */
     if(len<480){sh=2u;}else if(len<960){sh=3u;}else if(len<1920){sh=4u;}else if(len<3840){sh=5u;}else return;
+    typ=o->type;
+    /* rotation: its heading against the bearing from it to the view (Doom's) */
+    if(fr_en_tnrot[typ]>1u)
+        o->rot=(uint8_t)(((uint16_t)(EN_ROT_SIGN*angdiff(o->yaw,atan2_512(-rx,-ry))+32+512)>>6)&7u);
+    else o->rot=0u;
     rx>>=sh;ry>>=sh;
-    th8=g_en_vhead;
-    {
-        uint16_t th=(uint16_t)th8<<FR_HEADING_SHIFT;
-        cs=fr_sin[(th+128u)&511u];sn=fr_sin[th&511u];
-    }
-    f=(qmul(rx,cs)+qmul(ry,sn))>>7;
-    r=(qmul(ry,cs)-qmul(rx,sn))>>7;
+    f=(qmul(rx,e_vcs)+qmul(ry,e_vsn))>>7;
+    r=(qmul(ry,e_vcs)-qmul(rx,e_vsn))>>7;
     if(f<(sh==2u?3:1))return;                              /* behind, or at the eye */
     if(r>f+(f>>1)||r<-f-(f>>1))return;                     /* well off the side */
     q=ratio128(r,f);
@@ -1008,38 +1230,34 @@ static void en_project(void){
      * h ez / 56 below the horizon */
     hw=fr_en_ht[(uint8_t)f]>>(sh-2u);
     h=hw>255u?255:(int16_t)hw;
-    ez=(int16_t)41+2*((int16_t)fr_zq[g_en_vnode]-(int16_t)fr_zq[g_en_node]);
+    ez=(int16_t)41+2*((int16_t)fr_zq[g_en_vnode]-(int16_t)o->z);
     if(ez>255)ez=255;else if(ez<-255)ez=-255;
     {
         int16_t p=qmul(h,ez);
-        e_vyf=72+(p>>6)+(p>>9);                              /* / 56.9 */
+        o->vyf=72+(p>>6)+(p>>9);                             /* / 56.9 */
     }
     if(h>127)h=127;
-    lsel=fr_en_lodsel[h];
-    if(lsel==0xFFu)return;
-    g_en_lsel=lsel;
-    e_zoom=(uint8_t)(lsel>>7);
-    {
-        uint16_t v=((uint16_t)(lsel&127u)<<3)+g_en_rot;
-        e_rec=(uint16_t)((v<<2)+(v<<1)+g_en_frame);         /* v * 6 + frame */
-    }
-    e_vx=x;
+    o->h=(uint8_t)h;
+    if(fr_en_lodsel[((uint16_t)typ<<7)+(uint8_t)h]==0xFFu)return;
+    o->sx=x;
     /* columns: a wall nearer than the enemy hides it there */
-    {
-        int16_t dw=(int16_t)(((uint16_t)len>>3)+((uint16_t)len>>4))-24,c0,c1;   /* world units (3/16), less its girth */
-        uint8_t dw8=dw<=0?0u:dw>=2040?255u:(uint8_t)((uint16_t)dw>>3),base=(uint8_t)(((uint16_t)th8<<FR_HEADING_SHIFT)>>1);
-        const uint8_t *dp;
-        c0=(x-(h>>1)-4)>>3;c1=(x+(h>>1)+4)>>3;
-        if(c0<0)c0=0;
-        if(c1>19)c1=19;
-        if(c0>c1)return;
-        e_c0=(uint8_t)c0;e_c1=(uint8_t)c1;
-        map2((uint16_t)(FR_EN_DEPTH_BANK+(g_en_vnode>>6)));
-        dp=(const uint8_t *)(0x8000u+((g_en_vnode&63u)<<8));
-        memset(e_cm,0,sizeof e_cm);
-        for(c=e_c0;c<=e_c1;++c)e_cm[c]=(uint8_t)(dp[(uint8_t)(base+(uint8_t)e_cdir[c])]>=dw8);
+    dw=(int16_t)(((uint16_t)len>>3)+((uint16_t)len>>4))-(o->kind==K_BALL?6:24);   /* world units (3/16), less its girth */
+    dw8=dw<=0?0u:dw>=2040?255u:(uint8_t)((uint16_t)dw>>3);
+    c0=(x-(h>>1)-4)>>3;c1=(x+(h>>1)+4)>>3;
+    if(c0<0)c0=0;
+    if(c1>19)c1=19;
+    if(c0>c1)return;
+    map2((uint16_t)(FR_EN_DEPTH_BANK+(g_en_vnode>>6)));
+    dp=(const uint8_t *)(0x8000u+((g_en_vnode&63u)<<8));
+    cm=o->cm;
+    memset(cm,0,20u);
+    cm+=c0;cd=e_cdir+c0;any=0u;
+    for(c=(uint8_t)(c1-c0+1);c;--c){
+        sv=(uint8_t)(dp[(uint8_t)(e_vbase+(uint8_t)*cd++)]>=dw8);
+        *cm++=sv;any|=sv;
     }
-    e_vis=1u;
+    if(!any)return;                                        /* all behind walls */
+    o->vis=1u;
 }
 
 /* g_vo_n bytes from src to the VDP data port (display off: full speed) */
@@ -1066,34 +1284,121 @@ static const uint8_t *en_rec(uint16_t r){
     return (const uint8_t *)addr;
 }
 
-/* The SAT entries of the shown frame (e_ls) at the anchor in g_sat_*: a
- * sprite whose middle's view column is behind a wall (e_cm), off the
- * 0..255 x range or above or below the window is left out, as is a Y of
- * 0xD0 (the list's end). In: g_sat_vx (view x of the feet), g_sat_ax (SAT
- * x of the feet), g_sat_ay (y of the feet less the window's top cut-off),
- * g_sat_r (the y range kept), g_sat_off (back to SAT y). Out: g_sat_ys,
- * g_sat_xs, g_sat_k. C does this at ~600 cycles a sprite; this, ~200. */
+/* What is drawn: up to EN_DRAW monsters, nearest first, their frames'
+ * sprites together no more than a set (EN_SET = the packer's limit); a
+ * farther one takes a smaller rung of its ladder to fit, or is left out.
+ * The sprite zoom is the whole screen's: when the nearest one is zoomed,
+ * the others take rungs for half their height. A composition goes up into
+ * the set not on screen, then the SAT moves to it. */
+#define EN_SET 10u                   /* pairs a set (the packer's sprite limit) */
+#define EN_DRAW 5u
+#define EN_UP_CHUNK 2u               /* pairs a blank while the view decodes (~9 lines each) */
+#define EN_LAST_LINE 0x60u           /* a task starts no later (~40 lines each at most) */
+static uint8_t c_ns,c_zoom,c_obj[EN_DRAW],c_n[EN_DRAW];   /* the one wanted */
+static uint16_t c_rec[EN_DRAW];
+static uint8_t u_ns,u_zoom,u_obj[EN_DRAW];                 /* the one uploading */
+static uint16_t u_rec[EN_DRAW];
+static uint8_t u_on,u_s,u_i,u_k;     /* uploading: slot, its pair, pairs done */
+static uint8_t s_ns,s_zoom,s_obj[EN_DRAW],s_n[EN_DRAW],s_first[EN_DRAW];   /* the one shown */
+static uint16_t s_rec[EN_DRAW];
+static uint8_t e_set;                /* first pair of the set on screen: 0 or EN_SET */
+static uint8_t e_flip;               /* 1: the upload is whole, to be shown */
+static uint8_t e_cdirty;             /* a projection changed: compose again */
+static int8_t e_ls[4*EN_SET];        /* the shown sprites, 4 bytes each: x, y - 1
+                                      * from the feet (zoomed), pattern, x of its middle */
+static uint8_t e_lh;                 /* their height, 16 or 32 */
+static void en_compose(void){
+    static uint8_t ord[EN_NO],no,i,j,used,t,ls,lod,n,z;
+    static uint16_t rec,ol;
+    static const en_t *o;
+    no=0u;used=0u;z=0u;rec=0u;
+    for(i=0u,o=en;i<EN_NO;++i,++o){
+        if(!o->vis)continue;
+        ol=o->len;
+        for(j=no;j&&en[ord[j-1u]].len>ol;--j)ord[j]=ord[j-1u];
+        ord[j]=i;++no;
+    }
+    if(no){o=en+ord[0];z=(uint8_t)(fr_en_lodsel[((uint16_t)o->type<<7)+o->h]>>7);}
+    c_ns=0u;
+    for(j=0u;j<no&&c_ns<EN_DRAW;++j){
+        o=en+ord[j];t=o->type;
+        ls=fr_en_lodsel[((uint16_t)t<<7)+(z?(uint8_t)(o->h>>1):o->h)];
+        if(ls==0xFFu)continue;
+        lod=(ls&0x80u)?(uint8_t)(fr_en_tlods[t]-1u):ls;
+        for(;;){
+            rec=fr_en_tbase[t]+(uint16_t)((uint8_t)(lod*fr_en_tnrot[t]+o->rot))*fr_en_tnfr[t]+st_fr[o->st];
+            n=*en_rec(rec);
+            if(n>EN_SET)n=EN_SET;
+            if((uint8_t)(used+n)<=EN_SET)break;
+            if(!lod){n=0u;break;}
+            --lod;
+        }
+        if(!n)continue;
+        c_obj[c_ns]=ord[j];c_rec[c_ns]=rec;c_n[c_ns]=n;used+=n;++c_ns;
+    }
+    c_zoom=z;
+    /* the same frames as on screen: nothing to upload */
+    if(c_ns==s_ns&&(c_zoom==s_zoom||!c_ns)){
+        for(i=0u;i<c_ns;++i)if(c_obj[i]!=s_obj[i]||c_rec[i]!=s_rec[i])break;
+        if(i==c_ns)return;
+    }
+    if(!c_ns){s_ns=0u;return;}
+    u_ns=c_ns;u_zoom=c_zoom;
+    for(i=0u;i<c_ns;++i){u_obj[i]=c_obj[i];u_rec[i]=c_rec[i];}
+    u_on=1u;u_s=u_i=u_k=0u;
+}
+/* The uploaded composition goes on screen: its sprites' offsets for en_sat. */
+static void en_flip(void){
+    static const uint8_t *p,*pp;
+    static int8_t *q,dx,dy;
+    static uint8_t n,s,half;
+    q=e_ls;
+    e_set^=EN_SET;
+    s_ns=u_ns;s_zoom=u_zoom;
+    e_lh=s_zoom?32u:16u;
+    half=s_zoom?8u:4u;
+    pp=fr_en_pair+e_set;
+    for(s=0u;s<s_ns;++s){
+        s_obj[s]=u_obj[s];s_rec[s]=u_rec[s];
+        s_first[s]=(uint8_t)((uint8_t)(q-e_ls)>>2);
+        p=en_rec(s_rec[s]);
+        n=*p++;
+        if(n>EN_SET)n=EN_SET;
+        s_n[s]=n;
+        for(;n;--n,p+=2,q+=4){
+            dx=(int8_t)p[0];dy=(int8_t)p[1];
+            if(s_zoom){dx<<=1;dy<<=1;}
+            q[0]=dx;q[1]=(int8_t)(dy-1);q[2]=(int8_t)*pp++;q[3]=(int8_t)(dx+half);
+        }
+    }
+    u_on=0u;e_flip=0u;++g_en_ups;
+}
+
+/* The SAT entries of one shown monster (g_sat_n sprites at g_sat_ls) at
+ * its anchor, appended at g_sat_yp / g_sat_xp: a sprite whose middle's
+ * view column is behind a wall (g_sat_cm), off the 0..255 x range or above
+ * or below the window is left out, as is a Y of 0xD0 (the list's end). In:
+ * g_sat_vx (view x of the feet), g_sat_ax (SAT x of the feet), g_sat_ay (y
+ * of the feet less the window's top cut-off), g_sat_r (the y range kept),
+ * g_sat_off (back to SAT y). Counts in g_sat_k. C does this at ~600 cycles
+ * a sprite; this, ~200. */
 static int16_t g_sat_vx,g_sat_ax,g_sat_ay;
-static uint8_t g_sat_r,g_sat_off,g_sat_k;
-static uint8_t g_sat_ys[11],g_sat_xs[20];
+static uint8_t g_sat_r,g_sat_off,g_sat_k,g_sat_n;
+static uint8_t g_sat_ys[EN_SET+1u],g_sat_xs[2u*EN_SET];
 static uint8_t *g_sat_yp,*g_sat_xp;
+static const uint8_t *g_sat_cm;
+static const int8_t *g_sat_ls;
 static void en_sat(void) __naked {
     __asm
-    ld hl,#_g_sat_ys
-    ld (_g_sat_yp),hl
-    ld hl,#_g_sat_xs
-    ld (_g_sat_xp),hl
-    xor a
-    ld (_g_sat_k),a
-    ld a,(_e_ln)
+    ld a,(_g_sat_n)
     or a
     ret z
     ld b,a
-    ld hl,#_e_ls
+    ld hl,(_g_sat_ls)
 00001$:
     push bc
     push hl
-    ; the middle's view column, clamped to 0..159, seen?
+    ; the view column of the middle, clamped to 0..159, seen?
     inc hl
     inc hl
     inc hl
@@ -1125,7 +1430,7 @@ static void en_sat(void) __naked {
     and #0x1F
     ld e,a
     ld d,#0
-    ld hl,#_e_cm
+    ld hl,(_g_sat_cm)
     add hl,de
     ld a,(hl)
     or a
@@ -1195,83 +1500,140 @@ static void en_sat(void) __naked {
     __endasm;
 }
 
-/* In the blank: the patterns (when they changed and the blank has room),
+/* In the blank: the patterns (when an upload is on and the blank has room),
  * then the SAT. may_upload: no name write in this blank. */
 static void en_blank(uint8_t may_upload,uint8_t scroll,int8_t vscroll){
     const uint8_t *p;
-    uint8_t n,i,k,z,v;
-    if(!e_vis){
+    uint8_t n,k,z,v,s;
+    const en_t *o;
+    if(u_on&&!e_flip){
+        /* the composition goes into the set not on screen, EN_UP_CHUNK
+         * pairs a blank while the view decodes (all at once when it is
+         * idle); the next display phase moves the SAT to it once it is
+         * whole. One started is finished first, then the latest is taken. */
+        v=VDP_VCOUNT;
+        if(may_upload&&v>=BLANK_LINE&&v<0xC0u){
+            k=g_dq?EN_UP_CHUNK:EN_SET;
+            z=(uint8_t)(e_set^EN_SET);
+            while(k&&u_s<u_ns){
+                p=en_rec(u_rec[u_s]);
+                n=*p;
+                if(n>EN_SET)n=EN_SET;
+                p+=1u+(uint8_t)(n<<1)+((uint16_t)u_i<<6);
+                vram_addr((uint16_t)(0x2000u+((uint16_t)fr_en_pair[z+u_k]<<5)));
+                g_vo_n=64u;vdp_out(p);
+                ++u_k;--k;
+                ++u_i;
+                if(u_i>=n){u_i=0u;++u_s;}
+            }
+            if(u_s>=u_ns)e_flip=1u;
+        }else ++g_en_defer;
+    }
+    if(!s_ns){
         if(g_en_shown){vram_addr(0x3F00u);VDP_DATA=0xD0u;g_en_shown=0u;}
         return;
     }
-    if((!e_cur_ok||e_cur!=e_rec)&&!e_flip){
-        /* the frame goes into the set not on screen, EN_UP_CHUNK pairs a
-         * blank while the view decodes (all at once when it is idle); the
-         * next display phase moves the SAT to it once it is whole. A frame
-         * started is finished first, then the latest one is taken. */
-        if(e_up_rec==0xFFFFu){e_up_rec=e_rec;e_up_zoom=e_zoom;e_up_i=0u;e_up_off=0u;}
-        v=VDP_VCOUNT;
-        if(may_upload&&v>=BLANK_LINE&&v<0xC0u){
-            p=en_rec(e_up_rec);
-            n=*p;
-            if(n>EN_SET)n=EN_SET;
-            p+=e_up_off+1u+(uint8_t)(n<<1);
-            k=g_dq?(uint8_t)(e_up_i+EN_UP_CHUNK):n;
-            if(k>n)k=n;
-            z=(uint8_t)(e_set^EN_SET);                  /* the set not shown */
-            for(i=e_up_i;i<k;++i){
-                vram_addr((uint16_t)(0x2000u+((uint16_t)fr_en_pair[z+i]<<5)));
-                g_vo_n=64u;vdp_out(p);p+=64;
-            }
-            e_up_off+=(uint16_t)(k-e_up_i)<<6;
-            e_up_i=k;
-            if(k==n)e_flip=1u;
-        }else ++g_en_defer;
-    }
-    if(!e_cur_ok)return;
-    /* the SAT: the shown frame's sprites at this blank's anchor (en_sat) */
-    g_sat_vx=e_vx;
-    g_sat_ax=48+e_vx+(int8_t)scroll;
-    g_sat_ay=e_vyf-vscroll+(int16_t)e_lh;
+    /* the SAT: the shown sprites at this blank's anchors (en_sat), nearest
+     * first, so the 8-a-line limit drops a farther one's */
+    g_sat_yp=g_sat_ys;g_sat_xp=g_sat_xs;g_sat_k=0u;
     g_sat_r=(uint8_t)(143u+e_lh);
     g_sat_off=(uint8_t)(24u-e_lh);
-    en_sat();
+    for(s=0u;s<s_ns;++s){
+        o=en+s_obj[s];
+        if(!o->vis)continue;
+        g_sat_vx=o->sx;
+        g_sat_ax=48+o->sx+(int8_t)scroll;
+        g_sat_ay=o->vyf-vscroll+(int16_t)e_lh;
+        g_sat_cm=o->cm;
+        g_sat_ls=e_ls+((uint8_t)(s_first[s]<<2));
+        g_sat_n=s_n[s];
+        en_sat();
+    }
     k=g_sat_k;
     g_sat_ys[k]=0xD0u;
     vram_addr(0x3F00u);
     g_vo_n=(uint8_t)(k+1u);vdp_out(g_sat_ys);
     if(k){vram_addr(0x3F80u);g_vo_n=(uint8_t)(2u*k);vdp_out(g_sat_xs);}
-    if(e_cur_zoom)shadow_VDP_R1|=0x01u;else shadow_VDP_R1&=(uint8_t)~0x01u;
+    if(s_zoom)shadow_VDP_R1|=0x01u;else shadow_VDP_R1&=(uint8_t)~0x01u;
     g_en_shown=k;
 }
-/* The uploaded frame goes on screen: its sprites' offsets for en_sat. */
-static void en_flip(void){
-    const uint8_t *p,*pp;
-    int8_t *q=e_ls,dx,dy;
-    uint8_t n,half;
-    e_set^=EN_SET;e_cur=e_up_rec;e_cur_ok=1u;e_cur_zoom=e_up_zoom;
-    e_up_rec=0xFFFFu;e_flip=0u;++g_en_ups;
-    p=en_rec(e_cur);
-    n=*p++;
-    if(n>EN_SET)n=EN_SET;
-    e_ln=n;
-    e_lh=e_cur_zoom?32u:16u;
-    half=e_cur_zoom?8u:4u;
-    pp=fr_en_pair+e_set;
-    for(;n;--n,p+=2,q+=4){
-        dx=(int8_t)p[0];dy=(int8_t)p[1];
-        if(e_cur_zoom){dx<<=1;dy<<=1;}
-        q[0]=dx;q[1]=(int8_t)(dy-1);q[2]=(int8_t)*pp++;q[3]=(int8_t)(dx+half);
+
+/* The display phase's leftover: tasks while the line counter allows, at
+ * most 4 a frame: fireballs in flight (every frame), then alternately a
+ * monster's think (round robin) and the drawing's work (show an upload,
+ * project a changed monster, compose). */
+static uint8_t e_ti,e_pi,e_alt;
+#ifdef FR_EN_TEST
+volatile uint8_t g_en_tmax[5];       /* longest task, lines: ball, flip, project, compose, think */
+#define TASK_END(k) {uint8_t d=(uint8_t)(VDP_VCOUNT-v);if(d>g_en_tmax[k])g_en_tmax[k]=d;}
+#else
+#define TASK_END(k)
+#endif
+static void en_tasks(void){
+    static uint8_t n,v,i,was;
+    g_tacc+=35u;                       /* 35 tics in 60 frames */
+    if(g_tacc>=60u){g_tacc-=60u;++g_tic;}
+    v=VDP_VCOUNT;
+    if(!on_window(v)||v>=EN_LAST_LINE)return;   /* the view had it all: next frame */
+    g_ppx=(int16_t)((((uint16_t *)&g_px)[1]<<6)|(((uint8_t *)&g_px)[1]>>2));   /* 1/64 cell */
+    g_ppy=(int16_t)((((uint16_t *)&g_py)[1]<<6)|(((uint8_t *)&g_py)[1]>>2));
+    if(g_en_vnode!=e_pnode||g_en_vhead!=e_phead){
+        e_pnode=g_en_vnode;e_phead=g_en_vhead;
+        en_view();
+        memset(e_dirty,1,sizeof e_dirty);
+    }
+    for(n=0u;n<4u;++n){
+        v=VDP_VCOUNT;
+        if(!on_window(v)||v>=EN_LAST_LINE)break;
+        ++g_en_tasks;
+        if(!n&&FR_EN_BALLS){
+            was=0u;
+            for(i=FR_EN_N;i<EN_NO;++i)if(en[i].flags&F_ACTIVE){en_think(i);was=1u;}
+            if(was){TASK_END(0)continue;}
+        }
+        if(!e_alt){
+            if(e_flip){en_flip();e_cdirty=1u;e_alt=1u;TASK_END(1)continue;}
+            for(i=EN_NO;i;--i){
+                if(e_dirty[e_pi])break;
+                ++e_pi;
+                if(e_pi>=EN_NO)e_pi=0u;
+            }
+            if(i){
+                was=en[e_pi].vis;
+                e_dirty[e_pi]=0u;en_project(e_pi);
+                if(was|en[e_pi].vis)e_cdirty=1u;
+                TASK_END(2)
+                continue;                  /* projections first: they keep the sprites on the scenery */
+            }
+            if(e_cdirty&&!u_on){e_cdirty=0u;en_compose();e_alt=1u;TASK_END(3)continue;}
+        }
+        e_alt=0u;
+        i=e_ti;
+        ++e_ti;
+        if(e_ti>=FR_EN_N)e_ti=0u;
+        en_think(i);
+        TASK_END(4)
     }
 }
 static void en_init(void){
-    uint8_t c;
+    uint8_t c,i;
+    en_t *o;
     for(c=0u;c<20u;++c)e_cdir[c]=(int8_t)((fr_en_atan[(uint8_t)(c<<3)+4u]+1)>>1);
-    g_en_x=FR_EN_START_X;g_en_y=FR_EN_START_Y;
-    g_en_yaw=FR_EN_START_YAW;g_en_want_yaw=g_en_yaw;
-    g_en_gx=(uint16_t)((g_en_x+32)>>6);g_en_gy=(uint16_t)((g_en_y+32)>>6);
-    g_en_node=node_at(g_en_gx,g_en_gy);
-    g_en_state=EN_IDLE;g_en_t=60u;
+    for(i=0u,o=en;i<EN_NO;++i,++o){
+        memset(o,0,sizeof *o);
+        o->movedir=DI_NONE;
+        e_dirty[i]=1u;
+        if(i>=FR_EN_N){o->type=FR_EN_BALL_TYPE;o->kind=K_BALL;continue;}
+        o->type=fr_en_type[i];o->kind=fr_en_tkind[o->type];
+        o->x=fr_en_x0[i];o->y=fr_en_y0[i];o->yaw=fr_en_yaw0[i];
+        o->node=node_at((uint16_t)((o->x+32)>>6),(uint16_t)((o->y+32)>>6));
+        o->z=fr_zq[o->node];
+        o->flags=(uint8_t)(F_ACTIVE|fr_en_flags0[i]);
+        o->zone=fr_en_zone[i];
+        o->st=k_spawn[o->kind];
+        o->tics=(uint8_t)(1u+rnd()%st_tics[o->st]);   /* P_SpawnMapThing */
+        o->react=8u;                                     /* mobjinfo reactiontime */
+    }
 }
 #endif
 
@@ -1521,6 +1883,9 @@ step_blank_done:
         g_fr_node=sh_node;g_fr_head=sh_head;g_fr_scroll=s;g_fr_phase=phase;
         /* display on: input, movement; B's patches, or the next decode */
         g_fr_t[0]=VDP_VCOUNT;
+#ifdef FR_EN_TEST
+        if(g_tp)tp_apply();
+#endif
         keys=joypad();
         move(keys);
 #if FR_BLEND
@@ -1627,17 +1992,10 @@ work_done:
 #endif
 #endif
 #if FR_ENEMY
-        /* The enemy takes what the view leaves: it runs only with time left
-         * before the blank (the decode above had first call), one of think
-         * or project a frame, a changed view's projection first. Doom
-         * thinks at 35 Hz and moves in 3-tic steps; this is ~20-30 Hz. */
+        /* The enemies take what the view leaves: they run only with time
+         * left before the blank (the decode above had first call). */
         g_en_tm[0]=VDP_VCOUNT;
-        if(on_window(g_en_tm[0])&&g_en_tm[0]<EN_LAST_LINE){
-            if(e_flip)en_flip();
-            else if(g_en_vnode!=e_pnode||g_en_vhead!=e_phead||!g_en_tog){
-                en_project();e_pnode=g_en_vnode;e_phead=g_en_vhead;g_en_tog=1u;
-            }else{en_think();g_en_tog=0u;}
-        }
+        en_tasks();
         g_en_tm[1]=VDP_VCOUNT;
 #endif
         g_fr_t[2]=VDP_VCOUNT;

@@ -1,38 +1,52 @@
 #!/usr/bin/env python3
-"""One enemy for the perspective free-roam ROM (main_fr_persp_gg.c, FR_ENEMY).
+"""Enemies for the perspective free-roam ROM (main_fr_persp_gg.c, FR_ENEMY).
 
 Takes a finished pack (pack_persp.py: fr_data.bin, fr_data.h, fr_motion.h)
-and writes a new pack directory with the enemy's data appended after the
+and writes a new pack directory with the enemies' data appended after the
 view data, plus fr_enemy.h. Nothing in the bake is redone.
+
+Two sources of enemies:
+
+  --doom SOURCE  a Doom map's monsters (doom_place.py): every monster of the
+                 map on that skill (default E1M1, skill 3 "Hurt Me Plenty")
+                 that has a walkable node of the bake at its spot, facing
+                 its THINGS angle, ambush flag and all, with the sprites of
+                 each type ripped from the same WAD (or its taken-out lumps,
+                 see doom_wad.py) with Doom's offsets. An imp also brings its
+                 fireball. Nothing from the WAD goes into the repository.
+  --sheet PNG    one Zombie Sergeant from a magenta-keyed sheet (rotations
+                 1-5 by rows, frames A-F), ahead of the player's start: the
+                 first single-enemy build.
 
 What it adds:
 
   depth      for every node, the distance to the first wall along 256
              horizontal directions (1 byte, 8 world units a count), at the
              eye and 24 units above it (the farther of the two, so a stair
-             riser or a door lintel alone does not hide the enemy). The ROM
-             hides each 8-pixel column of the enemy that stands behind a
+             riser or a door lintel alone does not hide an enemy). The ROM
+             hides each 8-pixel column of an enemy that stands behind a
              nearer wall, and uses the same table for line of sight.
-  node xy    each node's grid x, y (the ROM projects the enemy from the
-             spot on screen, so it stays put against the background).
-  sprites    the sheet (magenta = transparent) cut into its rotations 1-5
-             and frames A-F (walk A-D, aim E, fire F), rotations 6-8 the
-             mirror of 4-2 (the VDP cannot flip a sprite), each pre-scaled
-             to a ladder of heights and cut into 8x16 hardware sprites.
-             The VDP's sprite zoom doubles the top rungs for close range.
+  node xy    each node's grid x, y (the ROM projects the enemies from the
+             spot on screen, so they stay put against the background).
+  sprites    each type's frames in its eight rotations (the VDP cannot flip
+             a sprite, so mirrored rotations are stored), each pre-scaled
+             to a ladder of heights and cut into 8x16 hardware sprites. The
+             VDP's sprite zoom doubles the top rungs for close range.
   palette    sprites draw from the second palette, which the scenery also
-             uses. A few of its entries that the scenery barely uses are
+             uses. A few of its entries that the scenery uses least are
              merged into their nearest neighbour in the tile set, and take
-             the enemy's own colours instead.
+             the enemies' own colours instead (all types share them).
+  table      the enemies: type, start spot, heading, ambush, sound zone.
 
 VRAM: the 384 scenery tiles fill 0x0000-0x2FFF; the two name tables use
 rows 2-21 only. The sprite patterns (register 6 -> 0x2000) go in the rows
 the screen never shows (0-1 and 22-27 of both tables), 0x3700-0x37FF and the
 SAT's unused 64 bytes: 21 pairs of tiles. They are used as two sets of 10
 (the runtime shows one set while the next frame uploads into the other, a few
-pairs a blank), so a frame here is held to SPR_MAX = 10 sprites.
+pairs a blank), so a frame here is held to SPR_MAX = 10 sprites, shared by
+all the enemies on screen.
 
-Usage: pack_enemy.py PACK_IN PACK_OUT --bake BAKE_DIR --soup SOUP --sheet PNG
+Usage: pack_enemy.py PACK_IN PACK_OUT --bake BAKE_DIR --soup SOUP (--doom SRC | --sheet PNG)
 """
 import argparse
 import json
@@ -40,9 +54,12 @@ import math
 import os
 import re
 import shutil
+import sys
 
 import numpy as np
 from PIL import Image
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 BANK = 16384
 # sprite pattern pairs (index of the top tile, sprite base 0x2000), in
@@ -50,11 +67,12 @@ BANK = 16384
 PAIRS = ([172 + 2 * i for i in range(10)] + [128, 130, 192, 194]
          + [236 + 2 * i for i in range(6)] + [250])
 SPR_MAX = 10            # 8x16 sprites a frame: one of two sets of 10 pairs
-FRAMES = 6              # A B C D (walk) E (aim) F (fire)
 EYE = 41.0              # Doom eye height over the floor
-EN_H = 56.0             # the sergeant's height, world units
-REF_PX = 55.0           # its standing frame's height on the sheet
+REF_H = 56.0            # the ladder's heights are those of 56 world units
 LADDER = [6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 25, 28, 32, 36, 40]
+# ROM type kinds (main_fr_persp_gg.c's AI tables): Doom sprite, frames
+KINDS = {"POSS": (0, "ABCDEF"), "SPOS": (1, "ABCDEF"), "TROO": (2, "ABCDEFG"), "BAL1": (3, "ABCDE")}
+AMBUSH, PERCH = 1, 2
 
 
 def defines(path):
@@ -64,12 +82,16 @@ def defines(path):
     return d
 
 
+def int_array(path, name):
+    m = re.search(r"%s\[\d+\]=\{([^}]*)\}" % name, open(path).read())
+    return np.array([int(v) for v in m.group(1).split(",")])
+
+
 # --------------------------------------------------------------------------
 # depth
 
 def bake_depth(soup, nodes, device):
     import torch
-    import sys
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "meshbake"))
     import meshbake
     dev = torch.device(device if (device != "cuda" or torch.cuda.is_available()) else "cpu")
@@ -115,7 +137,8 @@ def bake_depth(soup, nodes, device):
 # sprites
 
 def cut_sheet(path):
-    """-> [rot 0..4][frame 0..5] (rgb uint8 HxWx3, mask HxW, anchor x, anchor y)."""
+    """The sergeant sheet -> [rot 0..4][frame 0..5] (rgb uint8 HxWx3, mask
+    HxW, anchor x, anchor y), the anchor under the feet."""
     im = np.array(Image.open(path).convert("RGB")).astype(int)
     m = np.abs(im - [255, 0, 255]).sum(2) > 0
     m[:, 345:] = False            # the credit text
@@ -137,7 +160,7 @@ def cut_sheet(path):
             if not v and s is not None:
                 g.append((s, x))
                 s = None
-        assert len(g) == FRAMES, (y0, len(g))
+        assert len(g) == 6, (y0, len(g))
         row = []
         for x0, x1 in g:
             sub = m[y0:y1, x0:x1]
@@ -156,6 +179,41 @@ def cut_sheet(path):
     return out
 
 
+def sheet_type(path):
+    """-> rots[k 0..7][frame] for the sheet; 1 sheet px = 56/55 world units."""
+    cut = cut_sheet(path)
+    rots = []
+    for k in range(8):
+        r = k if k < 5 else 8 - k
+        row = []
+        for rgb, mk, ax, ay in cut[r]:
+            if k >= 5:
+                rgb, mk, ax = rgb[:, ::-1], mk[:, ::-1], mk.shape[1] - ax
+            row.append((rgb, mk, ax, ay))
+        rots.append(row)
+    return {"name": "SPOS", "kind": 1, "nrot": 8, "frames": "ABCDEF", "rots": rots, "px_unit": 55.0 / 56.0,
+            "bright": 0.85}
+
+
+def doom_type(wad, prefix):
+    """-> the type's frames from the WAD: rots[k][frame], Doom's offsets as
+    the anchor (1 px = 1 world unit). A rotation-0 sprite (the fireball) has
+    one rotation."""
+    kind, letters = KINDS[prefix]
+    fr = wad.frames(prefix, letters)
+    assert fr, "no %s sprites in %s" % (prefix, wad.path)
+    nrot = 1 if all(fr[(f, 1)][0] is fr[(f, 2)][0] for f in letters if (f, 2) in fr) else 8
+    rots = []
+    for k in range(nrot):
+        row = []
+        for f in letters:
+            rgb, mk, left, top = fr[(f, k + 1)]
+            row.append((rgb, mk, float(left), float(top)))
+        rots.append(row)
+    return {"name": prefix, "kind": kind, "nrot": nrot, "frames": letters, "rots": rots, "px_unit": 1.0,
+            "bright": 1.0}
+
+
 def scale_frame(rgb, mk, ax, ay, s):
     """Area-average to scale s about the anchor -> dict {(u, v): rgb} of the
     opaque target pixels; u, v from the anchor (v < 0 above the feet)."""
@@ -168,9 +226,9 @@ def scale_frame(rgb, mk, ax, ay, s):
     im[1:, 1:] = up_m.cumsum(0).cumsum(1)
     ic[1:, 1:] = up_c.cumsum(0).cumsum(1)
     u0, u1 = math.floor(-ax * s), math.ceil((w - ax) * s)
-    v0 = math.floor(-ay * s)
+    v0, v1 = math.floor(-ay * s), math.ceil((h - ay) * s)
     px = {}
-    for v in range(v0, 0):
+    for v in range(v0, v1):
         sy0 = int(round((ay + v / s) * S)); sy1 = int(round((ay + (v + 1) / s) * S))
         sy0, sy1 = max(0, sy0), min(h * S, sy1)
         if sy1 <= sy0:
@@ -189,12 +247,8 @@ def scale_frame(rgb, mk, ax, ay, s):
     return px
 
 
-def gg(c):
-    return np.clip(np.round(np.asarray(c, float) / 17.0), 0, 15)
-
-
 def fit_palette(pal1, free, pixels, iters=30):
-    """pal1 (16, 3) in 0..15; the free entries move to fit the sprite's
+    """pal1 (16, 3) in 0..15; the free entries move to fit the sprites'
     pixels (N, 3 in 0..15) with the rest held. -> new pal1."""
     pal = pal1.astype(float).copy()
     fixed = [i for i in range(1, 16) if i not in free]
@@ -213,6 +267,10 @@ def fit_palette(pal1, free, pixels, iters=30):
                 pal[i] = sel.mean(0)
     pal[free] = np.clip(np.round(pal[free]), 0, 15)
     return pal
+
+
+def fit_error(pal, pixels):
+    return float(np.sqrt(((pixels[:, None] - pal[1:][None]) ** 2).sum(2).min(1).mean()))
 
 
 def encode_tile(rows):
@@ -237,10 +295,10 @@ def pack_frame(px, pal):
     idx = ((cols[:, None] - pal[1:][None]) ** 2 * [3, 4, 2]).sum(2).argmin(1) + 1
     img = {tuple(k): int(i) for k, i in zip(keys, idx)}
     umin, umax = keys[:, 0].min(), keys[:, 0].max()
-    vmin = keys[:, 1].min()
+    vmin, vmax = keys[:, 1].min(), keys[:, 1].max()
     sprites = []
-    top = -16 * math.ceil(-vmin / 16)
-    for by in range(top, 0, 16):
+    top = -16 * math.ceil(-vmin / 16) if vmin < 0 else 16 * (vmin // 16)
+    for by in range(top, vmax + 1, 16):
         for bx in range(umin, umax + 1, 8):
             blk = [[img.get((bx + x, by + y), 0) for x in range(8)] for y in range(16)]
             if any(any(r) for r in blk):
@@ -248,45 +306,38 @@ def pack_frame(px, pal):
     return sprites
 
 
-def build_sprites(sheet, pal1, free, bright):
-    cut = cut_sheet(sheet)
-    # rotations 1..8 (index 0..7): 0-4 the rows, 5-7 rows 3, 2, 1 mirrored
-    rots = []
-    for k in range(8):
-        r = k if k < 5 else 8 - k
-        row = []
-        for rgb, mk, ax, ay in cut[r]:
-            if k >= 5:
-                rgb, mk, ax = rgb[:, ::-1], mk[:, ::-1], mk.shape[1] - ax
-            row.append((rgb, mk, ax, ay))
-        rots.append(row)
-    pixels = np.concatenate([(rgb[mk] * bright) / 17.0 for row in cut for rgb, mk, _, _ in row])
-    pixels = np.clip(pixels, 0, 15)
-    pal = fit_palette(pal1, free, pixels[::3])
+def type_pixels(t):
+    return np.concatenate([(rgb[mk] * t["bright"]) / 17.0 for row in t["rots"] for rgb, mk, _, _ in row])
+
+
+def build_type(t, pal):
+    """-> lods (heights), recs[lod][rot * nfr + frame] for a type."""
     lods, recs = [], []
+    nfr = len(t["frames"])
     for H in LADDER:
-        s = H / REF_PX
+        s = H / REF_H / t["px_unit"]
         lod = []
         ok = True
-        for k in range(8):
-            for f in range(FRAMES):
-                rgb, mk, ax, ay = rots[k][f]
+        for k in range(t["nrot"]):
+            for f in range(nfr):
+                rgb, mk, ax, ay = t["rots"][k][f]
                 px = scale_frame(rgb, mk, ax, ay, s)
-                px = {q: np.clip(c * bright / 17.0, 0, 15) for q, c in px.items()}
+                px = {q: np.clip(c * t["bright"] / 17.0, 0, 15) for q, c in px.items()}
                 spr = pack_frame(px, pal)
                 if len(spr) > SPR_MAX:
                     ok = False
                 lod.append(spr)
         if not ok:
-            print("sprites: height %d needs over %d sprites a frame: ladder ends at %d" % (H, SPR_MAX, lods[-1]))
+            print("sprites %s: height %d needs over %d sprites a frame: ladder ends at %d"
+                  % (t["name"], H, SPR_MAX, lods[-1]))
             break
         lods.append(H)
         recs.append(lod)
-    return lods, recs, pal
+    return lods, recs
 
 
 def lod_select(lods):
-    """desired height in px (0..127) -> lod | zoom << 7 (0xFF: too small)."""
+    """wanted height in px (0..127) -> lod | zoom << 7 (0xFF: too small)."""
     t = []
     top = lods[-1]
     for h in range(128):
@@ -303,6 +354,63 @@ def lod_select(lods):
     return t
 
 
+def pick_free(pal1, vocab, bake, n, rng_seed=0):
+    """The n second-palette entries whose loss costs the scenery least:
+    screen pixels using the entry (a sample of the views) times the
+    distance to the nearest entry kept."""
+    use = np.zeros(16)
+    w = np.ones(len(vocab))
+    try:
+        lay = np.load(os.path.join(bake, "layouts.npy"), mmap_mode="r")
+        idx = np.random.default_rng(rng_seed).choice(len(lay), min(3000, len(lay)), replace=False)
+        cnt = np.bincount((np.asarray(lay[np.sort(idx)]) & 0x1FF).ravel(), minlength=len(vocab))[:len(vocab)]
+        w = cnt.astype(float)
+    except (OSError, ValueError):
+        pass
+    for t, row in enumerate(vocab):
+        if row[0] == 1:
+            use += np.bincount(row[1:], minlength=16) * w[t]
+    chosen = []
+    for _ in range(n):
+        best = None
+        for i in range(1, 16):
+            if i in chosen:
+                continue
+            keep = [j for j in range(1, 16) if j not in chosen and j != i]
+            cost = use[i] * min(((pal1[j] - pal1[i]) ** 2).sum() for j in keep) ** 0.5
+            if best is None or cost < best[0]:
+                best = (cost, i)
+        chosen.append(best[1])
+    frac = use[chosen].sum() / max(use[1:].sum(), 1)
+    return sorted(chosen), frac
+
+
+# --------------------------------------------------------------------------
+# sound zones
+
+def sound_zones(m, sectors, open_sectors):
+    """Sectors joined by two-sided lines with an opening (a door shut in
+    the WAD but opened in the bake counts as open; a sound-blocking line is
+    a wall here) -> zone id per sector."""
+    se = m["sectors"]
+    par = list(range(len(se)))
+
+    def find(a):
+        while par[a] != a:
+            par[a] = par[par[a]]
+            a = par[a]
+        return a
+    for L in m["lines"]:
+        if L["left"] == 0xFFFF or L["right"] == 0xFFFF or (int(L["flags"]) & 0x40):
+            continue
+        a, b = int(m["sides"][L["right"]]["sector"]), int(m["sides"][L["left"]]["sector"])
+        gap = min(int(se[a]["ceil"]), int(se[b]["ceil"])) - max(int(se[a]["floor"]), int(se[b]["floor"]))
+        if gap > 0 or a in open_sectors or b in open_sectors:
+            par[find(a)] = find(b)
+    ids = {}
+    return [ids.setdefault(find(s), len(ids)) if s is not None else 0 for s in sectors]
+
+
 # --------------------------------------------------------------------------
 
 def main():
@@ -311,11 +419,18 @@ def main():
     ap.add_argument("pack_out")
     ap.add_argument("--bake", required=True, help="bake dir: lattice.json, nodes.txt, palettes.json, vocab.npy")
     ap.add_argument("--soup", required=True)
-    ap.add_argument("--sheet", required=True)
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--doom", help="Doom IWAD/PWAD, or a folder of its lumps (doom_wad.py)")
+    src.add_argument("--sheet", help="one sergeant from this magenta-keyed sheet")
+    ap.add_argument("--map", default="E1M1")
+    ap.add_argument("--skill", type=int, default=3, help="Doom skill 1-5 (3: Hurt Me Plenty)")
+    ap.add_argument("--open-doors", default="-1544,2496;-3008,4024;-3008,4640",
+                    help="soup x,y of the doors the bake opened (sound passes them)")
     ap.add_argument("--device", default="cuda")
-    ap.add_argument("--free", default="5,8,15", help="second-palette entries given to the enemy")
-    ap.add_argument("--bright", type=float, default=0.85, help="sprite brightness against the sheet")
-    ap.add_argument("--start-ahead", type=float, default=300, help="enemy start: world units ahead of the player")
+    ap.add_argument("--free", default="auto:4",
+                    help="second-palette entries given to the enemies: a list (5,8,15) or auto:N")
+    ap.add_argument("--start-ahead", type=float, default=300, help="--sheet: world units ahead of the player")
+    ap.add_argument("--png", help="top-down check picture (--doom)")
     a = ap.parse_args()
     D = defines(os.path.join(a.pack_in, "fr_data.h"))
     M = defines(os.path.join(a.pack_in, "fr_motion.h"))
@@ -327,6 +442,7 @@ def main():
     nxy[grid[gyx[:, 0], gyx[:, 1]]] = gyx[:, ::-1]
     nodes = np.loadtxt(os.path.join(a.bake, "nodes.txt"))[:, 1:4]
     assert len(nodes) == nn
+    zq = int_array(os.path.join(a.pack_in, "fr_data.h"), "fr_zq")
 
     os.makedirs(a.pack_out, exist_ok=True)
     dpath = os.path.join(a.pack_out, "depth.npy")
@@ -336,23 +452,75 @@ def main():
         depth = bake_depth(a.soup, nodes, a.device)
         np.save(dpath, depth)
     print("depth: median %.0f units, %.1f%% open past 2000" % (np.median(depth) * 8, 100 * (depth == 255).mean()))
+    sp = lat["spacing"]
 
-    # palette: the second palette's free entries go to the enemy
+    # ---- the enemies and their types
+    report = {}
+    if a.doom:
+        import doom_wad
+        import doom_place
+        wad = doom_wad.Wad(a.doom)
+        m, _, _, placed, dropped = doom_place.place(a.doom, a.bake, a.map, a.skill)
+        if a.png:
+            doom_place.render(m, lat, nxy, placed, dropped, doom_wad.player_start(m), a.png)
+        opened = []
+        for xy in a.open_doors.split(";"):
+            if xy:
+                x, y = (float(v) for v in xy.split(","))
+                opened.append(doom_place.sector_at(m, -x, -y))
+        zones = sound_zones(m, [d["sector"] for d in placed], set(opened))
+        prefixes = sorted({d["sprite"] for d in placed}, key=lambda p: KINDS[p][0])
+        if "TROO" in prefixes:
+            prefixes.append("BAL1")
+        types = [doom_type(wad, p) for p in prefixes]
+        tix = {t["name"]: i for i, t in enumerate(types)}
+        ents = [{"type": tix[d["sprite"]], "gx": d["node_x"], "gy": d["node_y"], "yaw": d["yaw512"],
+                 "flags": AMBUSH if d["ambush"] else 0, "zone": zones[i], "node": d["node"],
+                 "doom": d} for i, d in enumerate(placed)]
+        for e in ents:
+            d = e["doom"]
+            print("enemy: #%d %s doom (%d, %d) angle %d%s -> node %d (%d, %d), heading %d/512, zone %d"
+                  % (d["index"], d["name"], d["x"], d["y"], d["angle"], " ambush" if d["ambush"] else "",
+                     e["node"], e["gx"], e["gy"], e["yaw"], e["zone"]))
+        for d in dropped:
+            print("dropped: #%d %s doom (%d, %d): %s" % (d["index"], d["name"], d["x"], d["y"], d["why"]))
+        report["placed"] = [{k: e["doom"][k] for k in ("index", "name", "x", "y", "angle", "ambush", "node", "snap")}
+                            | {"zone": e["zone"]} for e in ents]
+        report["dropped"] = [{k: d[k] for k in ("index", "name", "x", "y", "angle", "why")} for d in dropped]
+    else:
+        types = [sheet_type(a.sheet)]
+        ents = []
+
+    # ---- palette: the second palette's free entries go to the enemies
     pals = json.load(open(os.path.join(a.bake, "palettes.json")))
     cram = list(pals["cram"])
     pal1 = np.array([[c & 15, (c >> 4) & 15, (c >> 8) & 15] for c in cram[16:32]], float)
-    free = [int(x) for x in a.free.split(",")]
     vocab = np.load(os.path.join(a.bake, "vocab.npy"))
+    if a.free.startswith("auto:"):
+        free, frac = pick_free(pal1, vocab, a.bake, int(a.free[5:]))
+    else:
+        free = [int(x) for x in a.free.split(",")]
+        frac = None
     keep = [i for i in range(1, 16) if i not in free]
     remap = list(range(16))
     for i in free:
         remap[i] = min(keep, key=lambda j: ((pal1[j] - pal1[i]) ** 2).sum())
-    lods, recs, pal = build_sprites(a.sheet, pal1, free, a.bright)
+    # each type weighs the same (the fireball's few bright pixels count as
+    # much as a monster's many)
+    rng = np.random.default_rng(0)
+    pixels = np.concatenate([px[rng.choice(len(px), 20000)] for px in
+                             (np.clip(type_pixels(t), 0, 15) for t in types)])
+    pal = fit_palette(pal1, free, pixels)
     for i in free:
         cram[16 + i] = int(pal[i][0]) | int(pal[i][1]) << 4 | int(pal[i][2]) << 8
-    print("palette: entries %s -> %s (scenery remapped to %s); colours %s" % (
-        free, [tuple(int(v) for v in pal[i]) for i in free], [remap[i] for i in free],
-        [tuple(int(v) for v in p) for p in pal[1:]]))
+    err0 = fit_error(np.where(np.isin(np.arange(16), free)[:, None], 0, pal1), pixels)
+    print("palette: entries %s -> %s (scenery remapped to %s%s); sprite colour error %.2f (%.2f with no entries"
+          " of their own); colours %s" % (
+              free, [tuple(int(v) for v in pal[i]) for i in free], [remap[i] for i in free],
+              ", %.1f%% of the second palette's screen pixels" % (100 * frac) if frac is not None else "",
+              fit_error(pal, pixels), err0, [tuple(int(v) for v in p) for p in pal[1:]]))
+    report["palette"] = {"free": free, "scenery_remapped_to": [remap[i] for i in free],
+                         "scenery_pixel_share": frac, "sprite_rms_error": fit_error(pal, pixels)}
 
     data = bytearray(open(os.path.join(a.pack_in, "fr_data.bin"), "rb").read())
     base = D["FR_DATA_BANK"]
@@ -367,8 +535,16 @@ def main():
             data[t0 + 32 * t:t0 + 32 * t + 32] = encode_tile([pix[8 * y:8 * y + 8] for y in range(8)])
             npal1 += 1
     print("tiles: %d of the second palette's changed" % npal1)
+    report["palette"]["tiles_changed"] = npal1
 
-    # banks after the pack's own
+    # ---- sprites of every type
+    built = []
+    for t in types:
+        lods, recs = build_type(t, pal)
+        built.append((lods, recs))
+        print("sprites %s: %d rotations x %d frames, ladder %s" % (t["name"], t["nrot"], len(t["frames"]), lods))
+
+    # ---- banks after the pack's own
     b0 = D["FR_END_BANK"]
     assert len(data) == (b0 - base) * BANK, (len(data), b0, base)
     extra = bytearray()
@@ -378,27 +554,54 @@ def main():
     xy_bank = b0 + len(extra) // BANK
     xyb = b"".join(int(x).to_bytes(2, "little") + int(y).to_bytes(2, "little") for x, y in nxy)
     extra += xyb + b"\xff" * (-len(xyb) % BANK)
+    # grid rows: (bank, index in the bank) of row y's first cell in the
+    # pack's node table (8192 two-byte entries a bank), so the ROM finds a
+    # node without a 32-bit multiply
+    row_bank = b0 + len(extra) // BANK
+    rowb = b"".join((y * lat["nx"] >> 13).to_bytes(2, "little") + (y * lat["nx"] & 0x1FFF).to_bytes(2, "little")
+                    for y in range(lat["ny"]))
+    extra += rowb + b"\xff" * (-len(rowb) % BANK)
+    # each node's walkable neighbours: bit k for the cell in Doom's direction
+    # k (east, north-east, ... in the lattice's frame), a step of at most 24
+    # units up or down away (the ROM's P_Move checks this, not the table)
+    nbr_bank = b0 + len(extra) // BANK
+    dcell = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
+    nbr = np.zeros(nn, np.uint8)
+    H, Wd = grid.shape
+    for k, (cx, cy) in enumerate(dcell):
+        x2, y2 = nxy[:, 0] + cx, nxy[:, 1] + cy
+        ok = (x2 >= 0) & (x2 < Wd) & (y2 >= 0) & (y2 < H)
+        m = np.full(nn, -1)
+        m[ok] = grid[y2[ok], x2[ok]]
+        good = m >= 0
+        good[good] &= np.abs(zq[m[good]].astype(int) - zq[good].astype(int)) <= 12
+        nbr |= (good.astype(np.uint8) << k)
+    nb = nbr.tobytes()
+    extra += nb + b"\xff" * (-len(nb) % BANK)
     idx_bank = b0 + len(extra) // BANK
-    nrec = len(lods) * 8 * FRAMES
     ibytes = bytearray()
     rbanks, cur = [], bytearray()
-    rec_bank0 = idx_bank + 1
-    assert nrec * 4 <= BANK
+    nrec = sum(len(l) * t["nrot"] * len(t["frames"]) for t, (l, _) in zip(types, built))
+    nidx = (nrec * 4 + BANK - 1) // BANK
+    rec_bank0 = idx_bank + nidx
     maxn = 0
-    for lod in recs:
-        for spr in lod:
-            maxn = max(maxn, len(spr))
-            r = bytes([len(spr)]) + b"".join(bytes([dx & 255, dy & 255]) for dx, dy, _ in spr) \
-                + b"".join(t for _, _, t in spr)
-            if len(cur) + len(r) > BANK:
-                rbanks.append(bytes(cur) + b"\xff" * (BANK - len(cur)))
-                cur = bytearray()
-            bk = rec_bank0 + len(rbanks)
-            ibytes += bytes((bk & 255, bk >> 8, (0x8000 + len(cur)) & 255, (0x8000 + len(cur)) >> 8))
-            cur += r
+    tbase = []
+    for t, (lods, recs) in zip(types, built):
+        tbase.append(len(ibytes) // 4)
+        for lod in recs:
+            for spr in lod:
+                maxn = max(maxn, len(spr))
+                r = bytes([len(spr)]) + b"".join(bytes([dx & 255, dy & 255]) for dx, dy, _ in spr) \
+                    + b"".join(tt for _, _, tt in spr)
+                if len(cur) + len(r) > BANK:
+                    rbanks.append(bytes(cur) + b"\xff" * (BANK - len(cur)))
+                    cur = bytearray()
+                bk = rec_bank0 + len(rbanks)
+                ibytes += bytes((bk & 255, bk >> 8, (0x8000 + len(cur)) & 255, (0x8000 + len(cur)) >> 8))
+                cur += r
     if cur:
         rbanks.append(bytes(cur) + b"\xff" * (BANK - len(cur)))
-    extra += bytes(ibytes) + b"\xff" * (BANK - len(ibytes))
+    extra += bytes(ibytes) + b"\xff" * (nidx * BANK - len(ibytes))
     for rb in rbanks:
         extra += rb
     end = b0 + len(extra) // BANK
@@ -408,35 +611,44 @@ def main():
     for f in ("fr_data.h", "fr_motion.h", "fr_pack.json"):
         shutil.copy(os.path.join(a.pack_in, f), os.path.join(a.pack_out, f))
 
-    # start: on the start node's line of sight, ahead, facing away
-    sx, sy, syaw = M["FR_START_X"] / 65536, M["FR_START_Y"] / 65536, (M["FR_START_YAW"] >> 7) & 511
-    sp = lat["spacing"]
-    ang = 2 * math.pi * syaw / 512
-    best = None
-    for k in range(nn):
-        gx, gy = nxy[k]
-        dx, dy = gx - sx, gy - sy
-        dist = math.hypot(dx, dy) * sp
-        if dist < 64:
-            continue
-        b = math.atan2(dy, dx)
-        off = abs((b - ang + math.pi) % (2 * math.pi) - math.pi)
-        if off > math.radians(30):
-            continue
+    if a.sheet:
+        # start: on the start node's line of sight, ahead, facing away
+        sx, sy, syaw = M["FR_START_X"] / 65536, M["FR_START_Y"] / 65536, (M["FR_START_YAW"] >> 7) & 511
+        ang = 2 * math.pi * syaw / 512
+        best = None
         sn = grid[int(round(sy)), int(round(sx))]
-        dk = int(round(b / (2 * math.pi) * 256)) % 256
-        if int(depth[sn, dk]) * 8 < dist:
-            continue
-        score = abs(dist - a.start_ahead) + 300 * off
-        if best is None or score < best[0]:
-            best = (score, k, gx, gy, dist)
-    assert best, "no start spot for the enemy in view of the player's start"
-    _, ek, egx, egy, edist = best
-    print("enemy start: node %d (%d, %d), %.0f units ahead" % (ek, egx, egy, edist))
+        for k in range(nn):
+            gx, gy = nxy[k]
+            dx, dy = gx - sx, gy - sy
+            dist = math.hypot(dx, dy) * sp
+            if dist < 64:
+                continue
+            b = math.atan2(dy, dx)
+            off = abs((b - ang + math.pi) % (2 * math.pi) - math.pi)
+            if off > math.radians(30):
+                continue
+            dk = int(round(b / (2 * math.pi) * 256)) % 256
+            if int(depth[sn, dk]) * 8 < dist:
+                continue
+            score = abs(dist - a.start_ahead) + 300 * off
+            if best is None or score < best[0]:
+                best = (score, k, gx, gy, dist)
+        assert best, "no start spot for the enemy in view of the player's start"
+        _, ek, egx, egy, edist = best
+        print("enemy start: node %d (%d, %d), %.0f units ahead" % (ek, egx, egy, edist))
+        ents = [{"type": 0, "gx": egx, "gy": egy, "yaw": syaw, "flags": 0, "zone": 0, "node": int(ek)}]
+        report["start_node"] = int(ek)
 
-    lsel = lod_select(lods)
+    # ---- fr_enemy.h
+    ball = next((i for i, t in enumerate(types) if t["name"] == "BAL1"), 255)
+    nball = min(2, sum(1 for e in ents if types[e["type"]]["name"] == "TROO"))   # fireballs in flight at once
+    lsel = [v for (lods, _) in built for v in lod_select(lods)]
     # atan of each view column's centre, 1/512 of a turn (focal 80, 160 px)
     atan = [round(math.atan(((x + 0.5) - 80) / 80) / (2 * math.pi) * 512) for x in range(160)]
+
+    def arr(ctype, name, vals):
+        return "static const %s %s[%d]={%s};" % (ctype, name, len(vals), ",".join(str(int(v)) for v in vals))
+    nz = max([e["zone"] for e in ents] + [0]) + 1
     h = ["/* GENERATED by tools/freeroam/pack_enemy.py -- do not edit. */",
          "#ifndef FR_ENEMY_H", "#define FR_ENEMY_H",
          "/* depth: node n, direction d (1/256 turn): bank FR_EN_DEPTH_BANK + n/64, byte"
@@ -444,45 +656,74 @@ def main():
          "#define FR_EN_DEPTH_BANK %du" % depth_bank,
          "/* node grid x, y: bank FR_EN_XY_BANK + n/4096, 4 bytes at (n%4096)*4 */",
          "#define FR_EN_XY_BANK %du" % xy_bank,
-         "/* frames: (lod * 8 + rotation) * 6 + frame -> bank lo hi, address lo hi */",
+         "/* grid row y: bank FR_EN_ROW_BANK + y/4096, 4 bytes at (y%4096)*4: node table bank, index */",
+         "#define FR_EN_ROW_BANK %du" % row_bank,
+         "/* node n's walkable neighbours (bit k: Doom direction k): bank FR_EN_NBR_BANK + n/16384 */",
+         "#define FR_EN_NBR_BANK %du" % nbr_bank,
+         "/* frame records: index r = fr_en_tbase[type] + (lod * nrot + rotation) * nfr + frame"
+         " -> bank lo hi, address lo hi at bank FR_EN_IDX_BANK + r/4096 */",
          "#define FR_EN_IDX_BANK %du" % idx_bank,
-         "#define FR_EN_LODS %du" % len(lods),
          "#define FR_EN_SPR_MAX %du" % maxn,
          "#define FR_EN_END_BANK %du" % end,
-         "#define FR_EN_START_X %d" % (egx * 64), "#define FR_EN_START_Y %d" % (egy * 64),
-         "#define FR_EN_START_YAW %du" % syaw,
+         "/* types: %s */" % ", ".join("%d %s" % (i, t["name"]) for i, t in enumerate(types)),
+         "#define FR_EN_TYPES %du" % len(types),
+         arr("uint16_t", "fr_en_tbase", tbase),
+         "/* Doom kind (the AI tables): 0 zombieman, 1 shotgun sergeant, 2 imp, 3 imp fireball */",
+         arr("uint8_t", "fr_en_tkind", [t["kind"] for t in types]),
+         arr("uint8_t", "fr_en_tnrot", [t["nrot"] for t in types]),
+         arr("uint8_t", "fr_en_tnfr", [len(t["frames"]) for t in types]),
+         arr("uint8_t", "fr_en_tlods", [len(l) for l, _ in built]),
+         "#define FR_EN_BALL_TYPE %du" % ball,
+         "/* the enemies, then FR_EN_BALLS fireball slots */",
+         "#define FR_EN_N %du" % len(ents),
+         "#define FR_EN_BALLS %du" % nball,
+         "#define FR_EN_ZONES %du" % nz,
+         arr("uint8_t", "fr_en_type", [e["type"] for e in ents]),
+         "/* start: 1/64 cell */",
+         arr("int16_t", "fr_en_x0", [e["gx"] * 64 for e in ents]),
+         arr("int16_t", "fr_en_y0", [e["gy"] * 64 for e in ents]),
+         "/* heading 1/512 turn (lattice: 180 - Doom angle) */",
+         arr("uint16_t", "fr_en_yaw0", [e["yaw"] for e in ents]),
+         "/* 1 ambush (Doom's deaf flag) */",
+         arr("uint8_t", "fr_en_flags0", [e["flags"] for e in ents]),
+         "/* sound zone (sectors joined by open two-sided lines) */",
+         arr("uint8_t", "fr_en_zone", [e["zone"] for e in ents]),
          "/* sprite pattern pairs (top tile, sprite base 0x2000) */",
-         "static const uint8_t fr_en_pair[%d]={%s};" % (len(PAIRS), ",".join(map(str, PAIRS))),
-         "/* wanted height in px -> lod | zoom << 7, 0xFF too small */",
-         "static const uint8_t fr_en_lodsel[128]={%s};" % ",".join(map(str, lsel)),
+         arr("uint8_t", "fr_en_pair", PAIRS),
+         "/* type t, wanted height in px h -> [t * 128 + h]: lod | zoom << 7, 0xFF too small */",
+         arr("uint8_t", "fr_en_lodsel", lsel),
          "/* view column -> angle off the view's heading, 1/512 turn */",
-         "static const int8_t fr_en_atan[160]={%s};" % ",".join(map(str, atan)),
+         arr("int8_t", "fr_en_atan", atan),
          "/* forward distance f in 1/16 cell -> height px (56 units at focal 80) */",
-         "static const uint16_t fr_en_ht[128]={%s};" % ",".join(str(min(65535, round(5973 / max(f, 1)))) for f in range(128)),
+         arr("uint16_t", "fr_en_ht", [min(65535, round(80 * REF_H / (f * sp / 16))) if f else 65535 for f in range(128)]),
          "/* quarter squares: a b = q[|a + b|] - q[|a - b|] for |a| + |b| < 512 */",
-         "static const uint16_t fr_en_qsq[512]={%s};" % ",".join(str(i * i // 4) for i in range(512)),
+         arr("uint16_t", "fr_en_qsq", [i * i // 4 for i in range(512)]),
          "#define FR_EN_CRAM {%s}" % ",".join("0x%04X" % c for c in cram),
          "#endif", ""]
     open(os.path.join(a.pack_out, "fr_enemy.h"), "w").write("\n".join(h))
-    rep = {"lods": lods, "max_sprites": maxn, "records": nrec, "banks": {"depth": depth_bank, "xy": xy_bank,
-           "index": idx_bank, "records": len(rbanks), "end": end}, "start_node": int(ek)}
-    json.dump(rep, open(os.path.join(a.pack_out, "fr_enemy.json"), "w"), indent=2)
-    print(json.dumps(rep))
-    # a preview of the ladder's top rung, all rotations x frames
-    prev = Image.new("RGB", (FRAMES * 64, 8 * 64), (255, 0, 255))
-    for k in range(8):
-        for f in range(FRAMES):
-            for dx, dy, t in recs[-1][k * FRAMES + f]:
-                for half in range(2):
-                    tb = t[32 * half:32 * half + 32]
-                    for y in range(8):
-                        for x in range(8):
-                            c = sum(((tb[4 * y + p] >> (7 - x)) & 1) << p for p in range(4))
-                            if c:
-                                col = tuple(int(v * 17) for v in pal[c])
-                                prev.putpixel((f * 64 + 32 + dx + x, k * 64 + 56 + dy + 8 * half + y), col)
-    prev = prev.resize((prev.width * 3, prev.height * 3), Image.NEAREST)
-    prev.save(os.path.join(a.pack_out, "enemy_preview.png"))
+    report.update({"types": [{"name": t["name"], "lods": l, "nrot": t["nrot"], "frames": t["frames"]}
+                             for t, (l, _) in zip(types, built)],
+                   "max_sprites": maxn, "records": nrec,
+                   "banks": {"depth": depth_bank, "xy": xy_bank, "index": idx_bank, "records": len(rbanks), "end": end}})
+    json.dump(report, open(os.path.join(a.pack_out, "fr_enemy.json"), "w"), indent=2)
+    print(json.dumps({k: report[k] for k in ("max_sprites", "records", "banks")}))
+    # a preview of each type's top rung, all rotations x frames
+    for t, (lods, recs) in zip(types, built):
+        nfr = len(t["frames"])
+        prev = Image.new("RGB", (nfr * 64, t["nrot"] * 72), (255, 0, 255))
+        for k in range(t["nrot"]):
+            for f in range(nfr):
+                for dx, dy, tt in recs[-1][k * nfr + f]:
+                    for half in range(2):
+                        tb = tt[32 * half:32 * half + 32]
+                        for y in range(8):
+                            for x in range(8):
+                                c = sum(((tb[4 * y + p] >> (7 - x)) & 1) << p for p in range(4))
+                                if c:
+                                    col = tuple(int(v * 17) for v in pal[c])
+                                    prev.putpixel((f * 64 + 32 + dx + x, k * 72 + 56 + dy + 8 * half + y), col)
+        prev = prev.resize((prev.width * 3, prev.height * 3), Image.NEAREST)
+        prev.save(os.path.join(a.pack_out, "enemy_preview_%s.png" % t["name"]))
 
 
 if __name__ == "__main__":
