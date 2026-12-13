@@ -151,6 +151,7 @@ volatile uint16_t g_fr_frames;   /* frames since boot */
 volatile uint16_t g_fr_swaps;    /* views shown */
 volatile uint8_t g_fr_vline;     /* V counter when the frame's work ended */
 volatile uint8_t g_fr_late;      /* frames whose work ran into the blank */
+volatile uint8_t g_fr_dlate;     /* test: frames whose blank ran into the picture */
 volatile int32_t g_fr_px, g_fr_py;  /* position, 16.16 lattice units */
 volatile uint8_t g_fr_sprint;   /* 1 while sprint is toggled on */
 volatile uint16_t g_fr_yaw;      /* heading, 1/128 of a 1/512 turn */
@@ -1283,6 +1284,7 @@ static void en_think(uint8_t i){
  * zone wakes too, as P_NoiseAlert would). */
 uint8_t g_gun_t=255u;              /* tics since the last shot (255: long ago) */
 #define GUN_COOL 41u               /* S_SGUN2..9: 7+5+5+4+5+5+3+7 tics */
+#define EN_SHOOT_LAST 0x50u        /* a shot starts by this line */
 volatile uint8_t g_pl_shots,g_pl_hits,g_pl_kills;
 uint8_t g_pel_n;                   /* the last shot's pellets that hit no monster */
 #ifdef FR_GUN
@@ -1331,44 +1333,50 @@ static uint8_t pel_w(uint16_t len){
 }
 static uint8_t e_hit[8],e_hdm[8],e_hn;   /* the last shot's monsters hit and their damage */
 static void en_shoot(void){
-    static uint8_t ci[8],cw[8],dm[8],nc,i,k,p,best,col;
-    static int8_t r0[8],d,rel;
-    static uint16_t aim,bl;
-    static int16_t ra;
+    /* candidates nearest first, so a pellet takes the first it crosses */
+    static uint8_t ci[8],b[8],w2[8],dm[8],nc,i,k,j,p,t8;
+    static int8_t d,rel;
+    static uint16_t aim,ln[8];
+    static int16_t ra,x;
     static en_t *o;
     aim=(uint16_t)(g_yaw>>7)&511u;
     nc=0u;
-    for(i=0u;i<FR_EN_N&&nc<8u;++i){
+    for(i=0u;i<FR_EN_N;++i){
         if(!e_vis[i])continue;
         o=en+i;
         if((o->flags&(F_ACTIVE|F_DEAD))!=F_ACTIVE)continue;
         g_en_alert[o->zone]=1u;            /* the noise */
         ra=angdiff(aim,o->bear);
-        if(ra>48||ra<-48)continue;          /* no pellet reaches it */
-        ci[nc]=i;cw[nc]=pel_w(o->len);r0[nc]=(int8_t)ra;dm[nc]=0u;++nc;
+        if(ra>48||ra<-48)continue;
+        t8=pel_w(o->len);
+        if(ra>(int16_t)(8u+t8)||ra<-(int16_t)(8u+t8))continue;   /* the spread is +-8: no pellet reaches it */
+        if(nc==8u){if(o->len>=ln[7])continue;nc=7u;}
+        for(j=nc;j&&ln[j-1u]>o->len;--j){ci[j]=ci[j-1u];b[j]=b[j-1u];w2[j]=w2[j-1u];ln[j]=ln[j-1u];}
+        ci[j]=i;w2[j]=(uint8_t)(t8<<1);b[j]=(uint8_t)((int8_t)ra+(int8_t)t8);ln[j]=o->len;
+        ++nc;
     }
+    for(k=0u;k<nc;++k)dm[k]=0u;
     g_pel_n=0u;++g_pl_shots;
     for(p=0u;p<7u;++p){
         k=rnd();
         d=(int8_t)((int8_t)((k&15u)-(k>>4))>>1);   /* Doom's (P_Random() - P_Random()) >> 5: -8..8, mostly near 0 */
-        best=0xFFu;bl=0xFFFFu;
         for(k=0u;k<nc;++k){
-            rel=(int8_t)(r0[k]+d);
-            if(rel>(int8_t)cw[k]||rel<-(int8_t)cw[k])continue;
+            if((uint8_t)(b[k]+(uint8_t)d)>w2[k])continue;     /* off its width */
             o=en+ci[k];
-            col=(uint8_t)((int16_t)(o->px+((rel*5)>>2))>>3);
-            if(col>19u||!o->cm[col])continue;
-            if(o->len<bl){bl=o->len;best=k;}
+            rel=(int8_t)((int8_t)(b[k]+(uint8_t)d)-(int8_t)(w2[k]>>1));
+            x=o->px+(rel+(rel>>2));                        /* 1.25 px a unit */
+            if((uint16_t)x>=160u||!o->cm[(uint8_t)x>>3])continue;   /* behind a wall there */
+            break;
         }
-        if(best==0xFFu){
+        if(k==nc){
             ++g_pel_n;
 #ifdef FR_GUN
             puff_add((uint16_t)(aim+d)&511u);
 #endif
             continue;
         }
-        k=rnd();k=k<86u?5u:k<171u?10u:15u;   /* 5 (P_Random() % 3 + 1) */
-        if((uint8_t)(dm[best]+k)<dm[best])dm[best]=255u;else dm[best]+=k;
+        t8=rnd();t8=t8<86u?5u:t8<171u?10u:15u;   /* 5 (P_Random() % 3 + 1) */
+        if((uint8_t)(dm[k]+t8)<dm[k])dm[k]=255u;else dm[k]+=t8;
     }
     /* the damage goes in as tasks of its own (each one a state change) */
     e_hn=0u;
@@ -1761,10 +1769,16 @@ static void hud_piece(const uint8_t *p,uint8_t n,uint8_t dy){
         ++g_sat_k;
     }
 }
+static uint8_t hud_k,hud_t=254u,hud_zm,hud_pf;   /* the entries made, and what they show */
 static void hud_sat(uint8_t scroll,int8_t vscroll){
     static uint8_t dy,i,zm;
     static int16_t rel;
     zm=(uint8_t)(s_zoom&&s_ns);
+    /* the same as last blank: its entries are still in the SAT's first
+     * slots (the monsters' go after them) */
+    if(g_gun_t==hud_t&&zm==hud_zm&&!hud_pf)return;
+    hud_t=g_gun_t;hud_zm=zm;hud_pf=0u;
+    g_sat_yp=g_sat_ys;g_sat_xp=g_sat_xs;g_sat_k=0u;
     dy=g_gun_t<=GUN_COOL?gun_dy[g_gun_t]:0u;
     if(g_gun_t<7u){                    /* the flash over the muzzle: ahead of the gun */
         if(zm)hud_piece(fr_hflash_spr,FR_HFLASH_N,dy);else hud_piece(fr_flash_spr,FR_FLASH_N,dy);
@@ -1773,6 +1787,7 @@ static void hud_sat(uint8_t scroll,int8_t vscroll){
     for(i=0u;i<PUFF_N;++i){
         if(!pf_t[i])continue;
         --pf_t[i];
+        hud_pf=1u;                     /* a puff moves with the view: redo next blank */
         rel=(int16_t)((pf_a[i]-((uint16_t)g_en_vhead<<FR_HEADING_SHIFT))&511u);
         if(rel>=256)rel-=512;
         if(rel<-FR_EN_TANX_HALF||rel>FR_EN_TANX_HALF)continue;
@@ -1782,6 +1797,9 @@ static void hud_sat(uint8_t scroll,int8_t vscroll){
         *g_sat_xp++=FR_PUFF_PAIR;
         ++g_sat_k;
     }
+    hud_k=g_sat_k;
+    vram_addr(0x3F00u);g_vo_n=hud_k;vdp_out(g_sat_ys);
+    vram_addr(0x3F80u);g_vo_n=(uint8_t)(hud_k<<1);vdp_out(g_sat_xs);
 }
 #endif
 static void en_blank(uint8_t may_upload,uint8_t scroll,int8_t vscroll){
@@ -1807,6 +1825,10 @@ static void en_blank(uint8_t may_upload,uint8_t scroll,int8_t vscroll){
                 ++u_k;--k;
                 ++u_i;
                 if(u_i>=n){u_i=0u;++u_s;}
+                /* ~9 lines a pair: a whole set (the view idle) stops short of
+                 * the window, the rest next blank */
+                v=VDP_VCOUNT;
+                if(v<BLANK_LINE||v>=0xD4u)break;
             }
             if(u_s>=u_ns)e_flip=1u;
         }else ++g_en_defer;
@@ -1837,10 +1859,13 @@ static void en_blank(uint8_t may_upload,uint8_t scroll,int8_t vscroll){
             w->pvh=vh;
         }
     }
-    g_sat_yp=g_sat_ys;g_sat_xp=g_sat_xs;g_sat_k=0u;
 #ifdef FR_GUN
     hud_sat(scroll,vscroll);           /* first: the 8-a-line limit drops a monster's, not the gun's */
+#define HUD_K hud_k
+#else
+#define HUD_K 0u
 #endif
+    g_sat_yp=g_sat_ys;g_sat_xp=g_sat_xs;g_sat_k=0u;
     g_sat_r=(uint8_t)(143u+e_lh);
     g_sat_off=(uint8_t)(24u-e_lh);
     /* the order turns each frame, so on a line of more than 8 sprites the
@@ -1869,9 +1894,9 @@ static void en_blank(uint8_t may_upload,uint8_t scroll,int8_t vscroll){
 done:
     k=g_sat_k;
     g_sat_ys[k]=0xD0u;
-    vram_addr(0x3F00u);
+    vram_addr((uint16_t)(0x3F00u+HUD_K));
     g_vo_n=(uint8_t)(k+1u);vdp_out(g_sat_ys);
-    if(k){vram_addr(0x3F80u);g_vo_n=(uint8_t)(2u*k);vdp_out(g_sat_xs);}
+    if(k){vram_addr((uint16_t)(0x3F80u+(uint8_t)(HUD_K<<1)));g_vo_n=(uint8_t)(2u*k);vdp_out(g_sat_xs);}
     if(s_zoom&&s_ns)shadow_VDP_R1|=0x01u;else shadow_VDP_R1&=(uint8_t)~0x01u;
     g_en_shown=k;
 }
@@ -1913,11 +1938,13 @@ static void en_tasks(void){
         if(!on_window(v)||v>=EN_LAST_LINE)break;
         e_starve=0u;
         ++g_en_tasks;
-        if(g_fire_req){                /* the shot first: it should feel instant */
+        /* the shot first: it should feel instant (it waits for an early
+         * enough line) */
+        if(g_fire_req&&v<EN_SHOOT_LAST){
             g_fire_req=0u;
             if(g_gun_t>=GUN_COOL){g_gun_t=0u;en_shoot();TASK_END(0)continue;}
         }
-        if(e_hn){--e_hn;en_damage(e_hit[e_hn],e_hdm[e_hn]);TASK_END(0)continue;}
+        if(e_hn&&v<EN_THINK_LAST){--e_hn;en_damage(e_hit[e_hn],e_hdm[e_hn]);TASK_END(0)continue;}
         if(!n&&FR_EN_BALLS){
             was=0u;
             for(i=FR_EN_N;i<EN_NO;++i)if(en[i].flags&F_ACTIVE){en_think(i);was=1u;}
@@ -2238,6 +2265,7 @@ step_blank_done:
         g_fr_t[0]=VDP_VCOUNT;
 #ifdef FR_EN_TEST
         if(g_tp)tp_apply();
+        if(g_fr_t[0]>0x18u&&g_fr_t[0]<BLANK_LINE)++g_fr_dlate;   /* the blank ran into the picture (the GG shows from line 24) */
 #endif
         keys=joypad();
 #ifdef FR_EN_TEST
@@ -2257,7 +2285,7 @@ step_blank_done:
         want_head=heading_now();
 #if FR_ENEMY
         /* monsters starved by the view's decode go first this frame */
-        en_early=(uint8_t)(e_starve>=EN_STARVE);
+        en_early=(uint8_t)(e_starve>=EN_STARVE||g_fire_req);
         if(en_early){g_en_tm[0]=VDP_VCOUNT;en_tasks();g_en_tm[1]=VDP_VCOUNT;}
 #endif
 #if FR_STEPS
