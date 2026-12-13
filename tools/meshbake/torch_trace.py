@@ -28,10 +28,17 @@ GPU only (the C tracer ignores them):
   -suntint K,P         the sky around the sun takes the bloom's colour:
                        times (1 - w) + w colour, w = K (d.sun)^P (else the
                        bright sky there is white and the sun reads white)
-  -shaft X0,Y0,X1,Y1,Z0,Z1,STEP,K   light shafts: the C tracer marks the grid
+  -sunpath X0,X1,AZ1,NB  the sun turns as you go west (time passing): -sun's
+                       azimuth for nodes east of x X0, AZ1 west of X1, NB
+                       even steps between (each its own light cache and
+                       shaft grid; a node takes the step nearest its x)
+  -sunsoft DEG,N       (C tracer: the light cache's soft sun shadows)
+  -shaft X0,Y0,X1,Y1,Z0,Z1,STEP,K[,BLUR]   light shafts: the C tracer marks the grid
                        points the sun reaches under a roof (-shaftdump); here
                        the grid is blurred (the penumbra) and each ray gathers
-                       K per 1000 units through it, brighter toward the sun
+                       K per 1000 units through it, brighter toward the sun.
+                       BLUR (default 1): box-3 blurs of the grid; 0 leaves
+                       it sharp and marches finer (a harder edge)
 """
 import math
 import os
@@ -52,7 +59,7 @@ def parse_args(args):
          "sky": None, "skyv": [0.5, 180.0], "skyyaw": 0.0, "skyk": 1.0, "sunsize": [1.6, 0.6],
          "fogsky": 0, "linfog": [0.0, 0.0, 0.0], "linfogcol": [0.62, 0.50, 0.38], "mip": None,
          "camlight": [0.0, 1.0, 0], "tone": [0.0, 1.0], "lcache": 0.0,
-         "suncore": None, "bloom": None, "shaft": None, "suntint": None}
+         "suncore": None, "bloom": None, "shaft": None, "suntint": None, "sunpath": None}
     fl = lambda v: [float(x) for x in v.split(",")]
     i = 0
     while i < len(args):
@@ -61,7 +68,7 @@ def parse_args(args):
         if k in ("sun",):
             s = fl(v); o["sun"] = s + o["sun"][len(s):]
         elif k in ("suncol", "ambcol", "fogcol", "linfogcol", "fog", "skyv", "sunsize", "linfog", "tone",
-                   "suncore", "bloom", "shaft", "suntint"):
+                   "suncore", "bloom", "shaft", "suntint", "sunpath"):
             o[k] = fl(v)
         elif k == "camlight":
             a = v.split(","); o[k] = [float(a[0]), float(a[1]), int(a[2])]
@@ -154,19 +161,37 @@ class TorchTracer:
         self.frag_chunk = frag_chunk
         mats, P, UV, M = read_soup(soup)
         nmat, ntri = len(mats), len(P)
-        # light cache from the C tracer
-        with tempfile.TemporaryDirectory() as td:
-            lc, nodes = os.path.join(td, "lc.bin"), os.path.join(td, "n.txt")
-            open(nodes, "w").close()
-            subprocess.check_call([c_tracer, soup, nodes, td] + list(trace_args) + ["-lcdump", lc],
-                                  stderr=subprocess.DEVNULL)
-            lcn, lco, lcd = read_lcache(lc, ntri)
-            self.shaft = None
-            if o["shaft"]:
-                sf = os.path.join(td, "shaft.bin")
-                subprocess.check_call([c_tracer, soup, nodes, td] + list(trace_args) + ["-shaftdump", sf],
+        # light cache (and shaft grid) from the C tracer, one per sun step
+        def sunpart(args):
+            with tempfile.TemporaryDirectory() as td:
+                lc, nodes = os.path.join(td, "lc.bin"), os.path.join(td, "n.txt")
+                open(nodes, "w").close()
+                subprocess.check_call([c_tracer, soup, nodes, td] + list(args) + ["-lcdump", lc],
                                       stderr=subprocess.DEVNULL)
-                self.shaft = read_shaft(sf, device)
+                lcn, lco, lcd = read_lcache(lc, ntri)
+                shaft = None
+                if o["shaft"]:
+                    sf = os.path.join(td, "shaft.bin")
+                    subprocess.check_call([c_tracer, soup, nodes, td] + list(args) + ["-shaftdump", sf],
+                                          stderr=subprocess.DEVNULL)
+                    sh = o["shaft"]
+                    shaft = read_shaft(sf, device, int(sh[8]) if len(sh) > 8 else 1)
+            return lcn, lco, lcd, shaft
+        lcn, lco, lcd, self.shaft = sunpart(trace_args)
+        self.sunsteps = None
+        if o["sunpath"]:
+            x0, x1, az1, nb = o["sunpath"]; nb = int(nb)
+            a = list(trace_args); si = a.index("-sun")
+            steps = []
+            for b in range(nb + 1):
+                az = o["sun"][0] + (az1 - o["sun"][0]) * b / nb
+                if b == 0:
+                    part = (lcd, self.shaft)
+                else:
+                    a[si + 1] = ",".join("%g" % v for v in [az] + o["sun"][1:])
+                    part = sunpart(a)[2:]
+                steps.append((az, torch.as_tensor(part[0], dtype=torch.float32, device=dev), part[1]))
+            self.sunsteps = (x0, x1, steps)
         f32 = lambda a: torch.as_tensor(np.array(a), dtype=torch.float32, device=dev)
         i64 = lambda a: torch.as_tensor(np.array(a), dtype=torch.int64, device=dev)
         self.ntri = ntri
@@ -176,7 +201,8 @@ class TorchTracer:
         self.N = n / n.norm(dim=1, keepdim=True).clamp_min(1e-30)
         self.UV = f32(UV)
         self.M = i64(M)
-        self.lcn, self.lco, self.lcd = i64(lcn), i64(lco), f32(lcd)
+        self.lcn, self.lco = i64(lcn), i64(lco)
+        self.lcd = self.sunsteps[2][0][1] if self.sunsteps else f32(lcd)
         # materials: flags and a texel atlas of every mip level
         sky = np.zeros(nmat, bool); sky[[k for k in o["skymat"] if 0 <= k < nmat]] = True
         self.msky = torch.as_tensor(sky, device=dev)
@@ -206,8 +232,7 @@ class TorchTracer:
         ta = (du1 * dv2 - du2 * dv1).abs()
         self.dens = torch.where(wa > 1e-9, (ta / wa.clamp_min(1e-30)).sqrt(), torch.ones_like(wa))
         # sun and sky
-        az, el, self.sunk = (math.radians(o["sun"][0]), math.radians(o["sun"][1]), o["sun"][2])
-        self.sund = f32([math.cos(el) * math.cos(az), -math.cos(el) * math.sin(az), math.sin(el)])
+        self._set_sun(o["sun"][0])
         self.suncol, self.ambcol = f32(o["suncol"]), f32(o["ambcol"])
         if o["suncore"]:
             self.suncore = f32(o["suncore"])
@@ -225,6 +250,18 @@ class TorchTracer:
         th = 2 * PI * torch.arange(headings, device=dev, dtype=torch.float32) / headings
         self.fw = torch.stack([torch.cos(th), -torch.sin(th), torch.zeros_like(th)], 1)
         self.rt = torch.stack([-torch.sin(th), -torch.cos(th), torch.zeros_like(th)], 1)
+
+    def _set_sun(self, azd):
+        az, el, self.sunk = (math.radians(azd), math.radians(self.o["sun"][1]), self.o["sun"][2])
+        self.sund = torch.tensor([math.cos(el) * math.cos(az), -math.cos(el) * math.sin(az), math.sin(el)],
+                                 dtype=torch.float32, device=self.dev)
+
+    def _sun_for(self, x):
+        """-sunpath: this node's sun step (azimuth, light cache, shafts)."""
+        x0, x1, steps = self.sunsteps
+        f = min(max((x0 - x) / (x0 - x1), 0.0), 1.0)
+        az, self.lcd, self.shaft = steps[int(round(f * (len(steps) - 1)))]
+        self._set_sun(az)
 
     # ---------------------------------------------------------------- rays
     def _dirs(self, h, iy, ix):
@@ -474,6 +511,8 @@ class TorchTracer:
         `reach`) where the shaft grid says the sun gets in."""
         g, lo, hi = self.shaft
         k = self.o["shaft"][7] if len(self.o["shaft"]) > 7 else 0.3
+        if len(self.o["shaft"]) > 8 and self.o["shaft"][8] < 1:   # unblurred: march finer than the grid
+            steps = max(steps, int(reach / (1.5 * self.o["shaft"][6])))
         te = t.clamp_max(reach)
         lo_t = torch.tensor(lo, device=self.dev); span = torch.tensor(hi, device=self.dev) - lo_t
         acc = torch.zeros_like(te)
@@ -489,6 +528,8 @@ class TorchTracer:
     @torch.no_grad()
     def node(self, x, y, z):
         """All headings of one node: (NH, H, W, 3) uint8 tensor on the device."""
+        if self.sunsteps:
+            self._sun_for(float(x))
         o = torch.tensor([x, y, z], dtype=torch.float32, device=self.dev)
         S, NH = self.SS, self.NH
         SW, SH = self.W * S, self.H * S

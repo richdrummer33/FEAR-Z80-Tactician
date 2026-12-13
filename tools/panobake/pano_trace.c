@@ -39,6 +39,9 @@
  *   -skymat i,j,...        materials drawn as sky (and open to shadow rays)
  *   -sky FILE.ppm          skybox image; -skyv v0,span_deg -skyyaw deg -skyk k
  *   -sunsize deg,glow      sun disc and glow drawn in the sky
+ *   -sunsoft deg,N         soft sun shadows: N rays over a disc of radius deg
+ *                          (the light cache only), a penumbra on lit floors
+ *   -sunpath ...           GPU tracer only (ignored here)
  *   -fogsky 1              fog toward the skybox colour along the ray
  *   -linfog d0,d1,max      linear haze toward -linfogcol: 0 at d0, max at d1
  *   -sat s                 saturation of lit surfaces (1 = as is)
@@ -216,6 +219,7 @@ static void link_right(void) {
 
 /* ---- shading ---- */
 static float g_sun_dir[3], g_sun_k = 1.2f, g_sun_pow = 1.0f, g_sun_range = 1e9f;
+static float g_sunsoft_r = 0; static int g_sunsoft_n = 0;   /* -sunsoft: tan of the disc radius, rays */
 static float g_suncol[3] = {1.0f, 0.86f, 0.66f}, g_ambcol[3] = {0.92f, 0.95f, 1.0f};
 static float g_fogcol[3] = {0.07f, 0.065f, 0.06f};
 static float g_fog_d0 = 160, g_fog_max = 1400, g_exposure = 1.0f, g_gamma = 1.0f;
@@ -308,7 +312,21 @@ static void light_at(const tri_t *t, v3 p, v3 n, float *L) {
     }
     v3 s = V(g_sun_dir[0], g_sun_dir[1], g_sun_dir[2]);
     float ndl = dot(n, s), sun = 0;
-    if (ndl > 0) { hit_t hh; sun = trace(po, s, g_sun_range, &hh, 1) ? 0 : powf(ndl, g_sun_pow) * g_sun_k; }
+    if (ndl > 0) {
+        hit_t hh;
+        if (g_sunsoft_n > 1) {   /* the sun's disc: the lit share of N rays over it, a penumbra */
+            v3 a = fabsf(s.z) < 0.9f ? V(0, 0, 1) : V(1, 0, 0);
+            v3 sx = norm(cross(a, s)), sy = cross(s, sx);
+            int lit = 0;
+            for (int k = 0; k < g_sunsoft_n; ++k) {
+                /* golden-angle spiral over the disc, the same for every point */
+                float r = g_sunsoft_r * sqrtf((k + 0.5f) / g_sunsoft_n), th = 2.39996323f * k;
+                v3 d = norm(add(s, add(mul(sx, r * cosf(th)), mul(sy, r * sinf(th)))));
+                lit += !trace(po, d, g_sun_range, &hh, 1);
+            }
+            sun = powf(ndl, g_sun_pow) * g_sun_k * (float)lit / g_sunsoft_n;
+        } else sun = trace(po, s, g_sun_range, &hh, 1) ? 0 : powf(ndl, g_sun_pow) * g_sun_k;
+    }
     L[0] = m->ambient * ao; L[1] = sun;
 }
 
@@ -500,6 +518,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(o, "-skyv")) { if (sscanf(v, "%f,%f", &g_sky_v0, &g_sky_span) != 2) die("-skyv"); }
         else if (!strcmp(o, "-skyyaw")) g_sky_yaw = (float)atof(v);
         else if (!strcmp(o, "-skyk")) g_sky_k = (float)atof(v);
+        else if (!strcmp(o, "-sunsoft")) { float dg; if (sscanf(v, "%f,%d", &dg, &g_sunsoft_n) != 2) die("-sunsoft");
+                                            g_sunsoft_r = tanf(dg * 3.14159265f / 180); }
+        else if (!strcmp(o, "-sunpath")) {}
         else if (!strcmp(o, "-sunsize")) { if (sscanf(v, "%f,%f", &g_sun_size, &g_sun_glow) != 2) die("-sunsize"); }
         else if (!strcmp(o, "-sat")) g_sat = (float)atof(v);
         else if (!strcmp(o, "-camlight")) { if (sscanf(v, "%f,%f,%d", &g_cl_near, &g_cl_lo, &g_cl_bands) != 3) die("-camlight"); }
