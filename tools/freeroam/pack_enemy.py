@@ -71,7 +71,8 @@ EYE = 41.0              # Doom eye height over the floor
 REF_H = 56.0            # the ladder's heights are those of 56 world units
 LADDER = [6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 25, 28, 32, 36, 40]
 # ROM type kinds (main_fr_persp_gg.c's AI tables): Doom sprite, frames
-KINDS = {"POSS": (0, "ABCDEF"), "SPOS": (1, "ABCDEF"), "TROO": (2, "ABCDEFG"), "BAL1": (3, "ABCDE")}
+# (walk A-D, attack E F (imp E-G), then pain and death: G, H-L; imp H, I-M)
+KINDS = {"POSS": (0, "ABCDEFGHIJKL"), "SPOS": (1, "ABCDEFGHIJKL"), "TROO": (2, "ABCDEFGHIJKLM"), "BAL1": (3, "ABCDE")}
 AMBUSH, PERCH = 1, 2
 
 
@@ -578,6 +579,11 @@ def main():
         nbr |= (good.astype(np.uint8) << k)
     nb = nbr.tobytes()
     extra += nb + b"\xff" * (-len(nb) % BANK)
+    # each node's floor (fr_zq), banked: the fixed 32 KiB has no room for
+    # its 11 KiB once the shotgun's code is in (fr_data.h's copy is dropped)
+    zq_bank = b0 + len(extra) // BANK
+    zb = bytes(int(v) for v in zq)
+    extra += zb + b"\xff" * (-len(zb) % BANK)
     idx_bank = b0 + len(extra) // BANK
     ibytes = bytearray()
     rbanks, cur = [], bytearray()
@@ -610,6 +616,12 @@ def main():
     open(os.path.join(a.pack_out, "fr_data.bin"), "wb").write(bytes(data) + bytes(extra))
     for f in ("fr_data.h", "fr_motion.h", "fr_pack.json"):
         shutil.copy(os.path.join(a.pack_in, f), os.path.join(a.pack_out, f))
+    fdh = os.path.join(a.pack_out, "fr_data.h")
+    txt = open(fdh).read()
+    txt2 = re.sub(r"static const uint8_t fr_zq\[\d+\]=\{[^}]*\};",
+                  "#define FR_ZQ_BANKED 1   /* fr_zq: in bank FR_ZQ_BANK (fr_enemy.h) */", txt)
+    assert txt2 != txt, "no fr_zq in fr_data.h"
+    open(fdh, "w").write(txt2)
 
     if a.sheet:
         # start: on the start node's line of sight, ahead, facing away
@@ -656,6 +668,8 @@ def main():
          "#define FR_EN_DEPTH_BANK %du" % depth_bank,
          "/* node grid x, y: bank FR_EN_XY_BANK + n/4096, 4 bytes at (n%4096)*4 */",
          "#define FR_EN_XY_BANK %du" % xy_bank,
+         "/* each node's floor, 2 units a count (fr_zq): bank FR_ZQ_BANK + n/16384 */",
+         "#define FR_ZQ_BANK %du" % zq_bank,
          "/* grid row y: bank FR_EN_ROW_BANK + y/4096, 4 bytes at (y%4096)*4: node table bank, index */",
          "#define FR_EN_ROW_BANK %du" % row_bank,
          "/* node n's walkable neighbours (bit k: Doom direction k): bank FR_EN_NBR_BANK + n/16384 */",

@@ -534,6 +534,17 @@ static uint16_t node_at(uint16_t gx,uint16_t gy){
     return *(const uint16_t *)(0x8000u+((i&0x1FFFu)<<1));
 }
 
+/* A node's floor (fr_zq). The enemy pack banks it (the fixed 32 KiB is
+ * full): this maps slot 2. */
+#ifdef FR_ZQ_BANKED
+static uint8_t zq(uint16_t n){
+    map2((uint16_t)(FR_ZQ_BANK+(n>>14)));
+    return *(const uint8_t *)(0x8000u+(n&0x3FFFu));
+}
+#else
+#define zq(n) fr_zq[n]
+#endif
+
 /* Map the view's stream into slot 2 and point g_dsrc at it. */
 static void locate(uint16_t node,uint8_t head){
     uint32_t v=(uint32_t)node*FR_HEADINGS+head;
@@ -602,6 +613,11 @@ static uint16_t walkable(int32_t x,int32_t y,uint16_t *gx,uint16_t *gy){
 }
 
 static uint8_t g_sprint,g_start_was; /* START toggles sprint (on its press) */
+#if FR_ENEMY
+uint8_t g_fire_req;                  /* START pressed: the shotgun fires when it is ready */
+static uint8_t g_start_hold;         /* frames START has been held */
+#define FR_SPRINT_HOLD 60u           /* a second */
+#endif
 /* turning 20% faster than the pack's (Rich, from play on the phone) */
 #define FR_TURN_RATE ((int16_t)(FR_TURN+FR_TURN/5))
 #define FR_TURN_RACC ((int16_t)(FR_TURN_ACC+FR_TURN_ACC/5))
@@ -624,7 +640,15 @@ static void tp_apply(void){
 #endif
 static void move(uint8_t keys){
     int16_t fmax=FR_FWD,smax=FR_STRAFE,tmax=FR_TURN_RATE;
+#if FR_ENEMY
+    /* START: a press fires, holding it a second toggles sprint */
+    if(keys&J_START){
+        if(!g_start_was){g_fire_req=1u;g_start_hold=0u;}
+        else if(g_start_hold<255u&&++g_start_hold==FR_SPRINT_HOLD)g_sprint^=1u;
+    }
+#else
     if((keys&J_START)&&!g_start_was)g_sprint^=1u;
+#endif
     g_start_was=(uint8_t)(keys&J_START);
     g_fr_sprint=g_sprint;
     if(g_sprint){
@@ -709,7 +733,7 @@ static void move(uint8_t keys){
 #endif
         if(n!=NONE&&(gx!=g_gx||gy!=g_gy)){
 #if FR_STEPS
-            if(fr_zq[n]!=fr_zq[g_want]){
+            if(zq(n)!=zq(g_want)){
                 /* a step: only from rest (no swap in flight); the
                  * lateral and turn speed become the vertical move */
 #if FR_MOMENTUM
@@ -767,7 +791,7 @@ static uint16_t blend_try(int8_t sx,int8_t sy){
     if(gx>=FR_NX||gy>=FR_NY)return NONE;     /* -1 wraps high */
     n=node_at(gx,gy);
 #if FR_STEPS
-    if(n!=NONE&&fr_zq[n]!=fr_zq[g_want])return NONE;
+    if(n!=NONE&&zq(n)!=zq(g_want))return NONE;
 #endif
     return n;
 }
@@ -860,25 +884,38 @@ static void bob(void){
 #define F_AMBUSH 0x01u   /* as the packer writes it */
 #define F_JUST 0x02u     /* MF_JUSTATTACKED */
 #define F_AWAKE 0x04u
+#define F_DEAD 0x08u    /* shot dead: a corpse, not solid, not shot again */
 #define F_ACTIVE 0x80u
 #define DI_NONE 8u
 #define EN_MELEE 341     /* MELEERANGE, 64 units, 1/64 cell */
 #define EN_SIGHT 10880u  /* 2040 units: the depth table's reach */
 /* Doom's states (info.c) for the zombieman, sergeant, imp and fireball:
  * frame (A=0), tics, action, next. */
-static const uint8_t st_fr[44]={0,1,0,0,1,1,2,2,3,3,4,5,4, 0,1,0,0,1,1,2,2,3,3,4,5,4,
-    0,1,0,0,1,1,2,2,3,3,4,5,6, 0,1,2,3,4};
-static const uint8_t st_tics[44]={10,10,4,4,4,4,4,4,4,4,10,8,8, 10,10,3,3,3,3,3,3,3,3,10,10,10,
-    10,10,3,3,3,3,3,3,3,3,8,8,6, 4,4,6,6,6};
-static const uint8_t st_act[44]={1,1,2,2,2,2,2,2,2,2,3,4,0, 1,1,2,2,2,2,2,2,2,2,3,4,0,
-    1,1,2,2,2,2,2,2,2,2,3,3,5, 0,0,0,0,0};
-static const uint8_t st_next[44]={1,0,3,4,5,6,7,8,9,2,11,12,2, 14,13,16,17,18,19,20,21,22,15,24,25,15,
-    27,26,29,30,31,32,33,34,35,28,37,38,28, 40,39,42,43,S_NULL};
+/* Then (44..) the pain and death states: zombieman pain G G, death H I J K
+ * L; sergeant the same; imp pain H H, death I J K L M. Tics 0: for ever (the
+ * corpse). */
+#define EN_NST 65
+static const uint8_t st_fr[EN_NST]={0,1,0,0,1,1,2,2,3,3,4,5,4, 0,1,0,0,1,1,2,2,3,3,4,5,4,
+    0,1,0,0,1,1,2,2,3,3,4,5,6, 0,1,2,3,4,
+    6,6,7,8,9,10,11, 6,6,7,8,9,10,11, 7,7,8,9,10,11,12};
+static const uint8_t st_tics[EN_NST]={10,10,4,4,4,4,4,4,4,4,10,8,8, 10,10,3,3,3,3,3,3,3,3,10,10,10,
+    10,10,3,3,3,3,3,3,3,3,8,8,6, 4,4,6,6,6,
+    3,3,5,5,5,5,0, 3,3,5,5,5,5,0, 2,2,8,8,6,6,0};
+static const uint8_t st_act[EN_NST]={1,1,2,2,2,2,2,2,2,2,3,4,0, 1,1,2,2,2,2,2,2,2,2,3,4,0,
+    1,1,2,2,2,2,2,2,2,2,3,3,5, 0,0,0,0,0,
+    0,0,0,0,0,0,0, 0,0,0,0,0,0,0, 0,0,0,0,0,0,0};
+static const uint8_t st_next[EN_NST]={1,0,3,4,5,6,7,8,9,2,11,12,2, 14,13,16,17,18,19,20,21,22,15,24,25,15,
+    27,26,29,30,31,32,33,34,35,28,37,38,28, 40,39,42,43,S_NULL,
+    45,2,47,48,49,50,50, 52,15,54,55,56,57,57, 59,28,61,62,63,64,64};
 /* mobjinfo: spawn, see, missile, melee state of each kind */
 static const uint8_t k_spawn[4]={0u,13u,26u,39u};
 static const uint8_t k_see[4]={2u,15u,28u,39u};
 static const uint8_t k_missile[4]={10u,23u,36u,S_NULL};
 static const uint8_t k_melee[4]={S_NULL,S_NULL,36u,S_NULL};
+static const uint8_t k_pain[4]={44u,51u,58u,S_NULL};
+static const uint8_t k_death[4]={46u,53u,60u,S_NULL};
+static const uint8_t k_painch[4]={200u,170u,200u,0u};   /* painchance, of 256 */
+static const uint8_t k_hp[4]={20u,30u,60u,1u};           /* spawnhealth */
 /* a step of 8 units along each of Doom's 8 directions (east, north-east, ...
  * in the lattice's frame), 1/64 cell */
 static const int8_t dir_dx[8]={43,31,0,-31,-43,-31,0,31};
@@ -907,7 +944,8 @@ typedef struct {
     int16_t px;         /* sx at the projection (cm's frame) */
     uint16_t bear;      /* its bearing from the view's spot, 1/512 turn */
     uint8_t pvh;        /* the view heading sx is for */
-    uint8_t pad[4];     /* 64 bytes: an index is a shift */
+    uint8_t hp;         /* health */
+    uint8_t pad[3];     /* 64 bytes: an index is a shift */
 } en_t;
 en_t en[EN_NO];                    /* the emulator reads these */
 static uint8_t e_dirty[EN_NO];     /* projection out of date */
@@ -1029,6 +1067,21 @@ static const uint8_t cell_bit[9]={0x20u,0x40u,0x80u,0x10u,0x00u,0x01u,0x08u,0x04
 /* (v+32)>>6 for 0 <= v+32 < 0x8000, in byte shifts (SDCC loops a 16-bit >>6) */
 #define EN_CELL(v) ((uint16_t)((uint16_t)(uint8_t)((uint16_t)(v)>>8)<<2)|(uint8_t)((uint8_t)(v)>>6))
 static uint16_t e_ox,e_oy;              /* E's cell */
+/* the monsters near the one thinking (others can't be bumped into this
+ * turn): with 20-odd monsters a direction search checked them all ~9
+ * times, ~150 lines */
+static const en_t *e_near[FR_EN_N];
+static uint8_t e_nn;
+static void en_nearby(uint8_t i){
+    static const en_t *q;
+    static uint8_t j;
+    static int16_t x,y;
+    x=en[i].x;y=en[i].y;e_nn=0u;
+    for(j=0u,q=en;j<FR_EN_N;++j,++q){
+        if(j==i||(q->flags&(F_ACTIVE|F_DEAD))!=F_ACTIVE)continue;
+        if((uint16_t)(x-q->x+1600)<3200u&&(uint16_t)(y-q->y+1600)<3200u)e_near[e_nn++]=q;
+    }
+}
 static uint8_t en_move(void){
     static uint8_t d,j,nb,b;
     static int16_t nx,ny;
@@ -1048,13 +1101,13 @@ static uint8_t en_move(void){
         nb=*(const uint8_t *)(0x8000u+(E.node&0x3FFFu));
         if(!(nb&b))return 0u;
     }
-    for(j=0u,q=en;j<FR_EN_N;++j,++q){
-        if(j==e_cur)continue;
+    for(j=0u;j<e_nn;++j){
+        q=e_near[j];
         if((uint16_t)(nx-q->x+213)<426u&&(uint16_t)(ny-q->y+213)<426u)return 0u;
     }
     if(b){
         n=en_node_at(gx,gy);
-        E.node=n;E.z=fr_zq[n];e_ox=gx;e_oy=gy;
+        E.node=n;E.z=zq(n);e_ox=gx;e_oy=gy;
     }
     E.x=nx;E.y=ny;
     return 1u;
@@ -1178,6 +1231,7 @@ static void en_think(uint8_t i){
     o=en+i;
     el=(uint8_t)(g_tic-o->last);
     if(!el||!(o->flags&F_ACTIVE))return;
+    if(!o->tics&&o->kind!=K_BALL){o->last=g_tic;return;}                 /* a corpse */
     if(o->tics>el&&o->kind!=K_BALL){o->tics-=el;o->last=g_tic;return;}   /* nothing happens */
     ecopy(&E,o);
     e_cur=i;
@@ -1203,7 +1257,9 @@ static void en_think(uint8_t i){
         EN_DIRTY(i)
     }else{
         if(el>24u)el=24u;                  /* a dormant monster: its last look is enough */
+        en_nearby(i);                      /* 24 tics: 192 units at most */
         while(el){
+            if(!E.tics){el=0u;break;}          /* the corpse's last frame: for ever */
             if(E.tics>el){E.tics-=el;el=0u;break;}
             if(late_line())break;          /* out of time: the tics left wait for its next turn */
             el-=E.tics;
@@ -1213,6 +1269,91 @@ static void en_think(uint8_t i){
         if(E.st!=st||E.x!=x||E.y!=y||E.yaw!=yaw)EN_DIRTY(i)
     }
     ecopy(o,&E);
+}
+
+/* --- the player's shotgun ------------------------------------------------
+ * Doom's A_FireShotgun: 7 pellets, each off the aim by (P_Random() -
+ * P_Random()) << 18 (to +-5.6 degrees, mostly near the middle), each doing
+ * 5, 10 or 15. A pellet hits the nearest monster on screen whose width (20
+ * units each side) it passes through, in a column of it the wall in front
+ * does not hide (its projection's column mask). Doom has no fall-off with
+ * distance either: far monsters just catch fewer pellets. P_DamageMobj:
+ * the health goes down; at 0 the death states, else the pain state on the
+ * painchance, and a sleeping monster wakes (the shot is heard: its sound
+ * zone wakes too, as P_NoiseAlert would). */
+uint8_t g_gun_t=255u;              /* tics since the last shot (255: long ago) */
+#define GUN_COOL 41u               /* S_SGUN2..9: 7+5+5+4+5+5+3+7 tics */
+volatile uint8_t g_pl_shots,g_pl_hits,g_pl_kills;
+uint8_t g_pel_n;                   /* the last shot's pellets that hit no monster */
+uint8_t g_pel_a[7];                /* ... their aim, 1/256 turn (the wall puffs) */
+static void en_damage(uint8_t i,uint8_t dmg){
+    en_t *o=en+i;
+    if(o->flags&F_DEAD)return;
+    ecopy(&E,o);
+    e_cur=i;
+    t_dx=g_ppx-E.x;t_dy=g_ppy-E.y;
+    t_dist=alen(t_dx,t_dy);t_bear=atan2_512(t_dx,t_dy);t_los=2u;
+    E.flags|=F_AWAKE;g_en_alert[E.zone]=1u;
+    if(dmg>=o->hp){
+        o->hp=0u;
+        E.flags=(uint8_t)((E.flags|F_DEAD)&~F_AMBUSH);
+        E.movedir=DI_NONE;
+        en_set(k_death[E.kind]);
+        ++g_pl_kills;
+    }else{
+        o->hp-=dmg;
+        if(rnd()<k_painch[E.kind])en_set(k_pain[E.kind]);
+        else if(E.st==k_spawn[E.kind]||E.st==(uint8_t)(k_spawn[E.kind]+1u))en_set(k_see[E.kind]);
+    }
+    E.last=g_tic;
+    ecopy(o,&E);
+    EN_DIRTY(i)
+}
+/* half a monster's width (20 units) seen at len, 1/512 turn: 8693 / len,
+ * by len / 64 (no divide) */
+static const uint8_t pel_wt[136]={40,40,40,40,34,27,23,19,17,15,14,12,11,10,10,9,8,8,8,7,7,6,6,6,6,5,5,5,5,5,5,4,4,4,4,4,4,4,4,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1};   /* round(136 / q), 1..40 */
+static uint8_t pel_w(uint16_t len){
+    uint16_t q=len>>6;
+    return q>=136u?1u:pel_wt[(uint8_t)q];
+}
+static uint8_t e_hit[8],e_hdm[8],e_hn;   /* the last shot's monsters hit and their damage */
+static void en_shoot(void){
+    static uint8_t ci[8],cw[8],dm[8],nc,i,k,p,best,col;
+    static int8_t r0[8],d,rel;
+    static uint16_t aim,bl;
+    static int16_t ra;
+    static en_t *o;
+    aim=(uint16_t)(g_yaw>>7)&511u;
+    nc=0u;
+    for(i=0u;i<FR_EN_N&&nc<8u;++i){
+        if(!e_vis[i])continue;
+        o=en+i;
+        if((o->flags&(F_ACTIVE|F_DEAD))!=F_ACTIVE)continue;
+        g_en_alert[o->zone]=1u;            /* the noise */
+        ra=angdiff(aim,o->bear);
+        if(ra>48||ra<-48)continue;          /* no pellet reaches it */
+        ci[nc]=i;cw[nc]=pel_w(o->len);r0[nc]=(int8_t)ra;dm[nc]=0u;++nc;
+    }
+    g_pel_n=0u;++g_pl_shots;
+    for(p=0u;p<7u;++p){
+        k=rnd();
+        d=(int8_t)((int8_t)((k&15u)-(k>>4))>>1);   /* Doom's (P_Random() - P_Random()) >> 5: -8..8, mostly near 0 */
+        best=0xFFu;bl=0xFFFFu;
+        for(k=0u;k<nc;++k){
+            rel=(int8_t)(r0[k]+d);
+            if(rel>(int8_t)cw[k]||rel<-(int8_t)cw[k])continue;
+            o=en+ci[k];
+            col=(uint8_t)((int16_t)(o->px+((rel*5)>>2))>>3);
+            if(col>19u||!o->cm[col])continue;
+            if(o->len<bl){bl=o->len;best=k;}
+        }
+        if(best==0xFFu){g_pel_a[g_pel_n++]=(uint8_t)((uint16_t)(aim+d)>>1);continue;}
+        k=rnd();k=k<86u?5u:k<171u?10u:15u;   /* 5 (P_Random() % 3 + 1) */
+        if((uint8_t)(dm[best]+k)<dm[best])dm[best]=255u;else dm[best]+=k;
+    }
+    /* the damage goes in as tasks of its own (each one a state change) */
+    e_hn=0u;
+    for(k=0u;k<nc;++k)if(dm[k]){++g_pl_hits;e_hit[e_hn]=ci[k];e_hdm[e_hn]=dm[k];++e_hn;}
 }
 
 /* --- drawing -------------------------------------------------------------- */
@@ -1245,11 +1386,13 @@ static int16_t ratio128(int16_t r,int16_t f){
 static uint16_t e_vgx,e_vgy;
 static int8_t e_vcs,e_vsn;
 static uint8_t e_vbase;
+static uint8_t e_vz;                 /* the view's floor */
 static void en_view(void){
     uint16_t th=(uint16_t)g_en_vhead<<FR_HEADING_SHIFT;
     node_xy(g_en_vnode,&e_vgx,&e_vgy);
     e_vcs=fr_sin[(th+128u)&511u];e_vsn=fr_sin[th&511u];
     e_vbase=(uint8_t)(th>>1);
+    e_vz=zq(g_en_vnode);
 }
 static void en_project(uint8_t i){
     static en_t *o;
@@ -1284,7 +1427,7 @@ static void en_project(uint8_t i){
      * h ez / 56 below the horizon */
     hw=fr_en_ht[(uint8_t)f]>>(sh-2u);
     h=hw>255u?255:(int16_t)hw;
-    ez=(int16_t)41+2*((int16_t)fr_zq[g_en_vnode]-(int16_t)o->z);
+    ez=(int16_t)41+2*((int16_t)e_vz-(int16_t)o->z);
     if(ez>255)ez=255;else if(ez<-255)ez=-255;
     {
         int16_t p=qmul(h,ez);
@@ -1391,7 +1534,8 @@ static void en_compose(void){
         /* one rung down is one stride back: a multiply once, not a rung
          * (with many monsters on screen the set fills and the far ones
          * walked down every rung, ~150 lines) */
-        rec=e_lb[t][lod]+e_ro[t][o->rot]+st_fr[o->st];
+        ls=st_fr[o->st];if(ls>=fr_en_tnfr[t])ls=0u;   /* a sheet type has no pain or death frames */
+        rec=e_lb[t][lod]+e_ro[t][o->rot]+ls;
         stride=e_lb[t][1]-e_lb[t][0];
         for(i=4u;;){                       /* 4 rungs down at most, then it is left out */
             n=*en_rec(rec);
@@ -1681,7 +1825,7 @@ volatile uint8_t g_en_lk[3];        /* last task to end past the window: kind, s
 static void en_tasks(void){
     static uint8_t n,v,i,was;
     g_tacc+=35u;                       /* 35 tics in 60 frames */
-    if(g_tacc>=60u){g_tacc-=60u;++g_tic;}
+    if(g_tacc>=60u){g_tacc-=60u;++g_tic;if(g_gun_t<255u)++g_gun_t;}
     v=VDP_VCOUNT;
     /* the view had it all: while you move it nearly always does (a new
      * view every few frames, each a few frames to decode), so after
@@ -1700,6 +1844,11 @@ static void en_tasks(void){
         if(!on_window(v)||v>=EN_LAST_LINE)break;
         e_starve=0u;
         ++g_en_tasks;
+        if(g_fire_req){                /* the shot first: it should feel instant */
+            g_fire_req=0u;
+            if(g_gun_t>=GUN_COOL){g_gun_t=0u;en_shoot();TASK_END(0)continue;}
+        }
+        if(e_hn){--e_hn;en_damage(e_hit[e_hn],e_hdm[e_hn]);TASK_END(0)continue;}
         if(!n&&FR_EN_BALLS){
             was=0u;
             for(i=FR_EN_N;i<EN_NO;++i)if(en[i].flags&F_ACTIVE){en_think(i);was=1u;}
@@ -1714,7 +1863,7 @@ static void en_tasks(void){
             }
             /* compose after every two projections even while more wait,
              * so poses and new monsters keep coming */
-            if(e_cdirty&&!u_on&&(!i||e_pstreak>=2u)){e_cdirty=0u;e_pstreak=0u;en_compose();e_alt=1u;TASK_END(3)continue;}
+            if(e_cdirty&&!u_on&&(!i||e_pstreak>=2u)&&v<EN_THINK_LAST){   /* a compose can take ~90 lines too */e_cdirty=0u;e_pstreak=0u;en_compose();e_alt=1u;TASK_END(3)continue;}
             if(i){
                 was=en[e_pi].vis;
                 e_dirty[e_pi]=0u;--e_ndirty;en_project(e_pi);
@@ -1754,12 +1903,13 @@ static void en_init(void){
         o->type=fr_en_type[i];o->kind=fr_en_tkind[o->type];
         o->x=fr_en_x0[i];o->y=fr_en_y0[i];o->yaw=fr_en_yaw0[i];
         o->node=node_at((uint16_t)((o->x+32)>>6),(uint16_t)((o->y+32)>>6));
-        o->z=fr_zq[o->node];
+        o->z=zq(o->node);
         o->flags=(uint8_t)(F_ACTIVE|fr_en_flags0[i]);
         o->zone=fr_en_zone[i];
         o->st=k_spawn[o->kind];
         o->tics=(uint8_t)(1u+rnd()%st_tics[o->st]);   /* P_SpawnMapThing */
         o->react=8u;                                     /* mobjinfo reactiontime */
+        o->hp=k_hp[o->kind];
     }
 }
 #endif
@@ -2043,7 +2193,7 @@ step_blank_done:
             goto work_done;
         }
         if(g_step_req&&stage==0u&&ta_node==tb_node&&ta_head==tb_head){
-            int16_t dz=(int16_t)fr_zq[g_want]-(int16_t)fr_zq[ta_node];   /* 2 units a count */
+            int16_t dz=(int16_t)zq(g_want)-(int16_t)zq(ta_node);   /* 2 units a count */
             uint8_t az=(uint8_t)(dz<0?-dz:dz);
             g_step_req=0u;
             pend_node=g_want;pend_head=ta_head;
