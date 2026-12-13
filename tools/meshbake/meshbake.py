@@ -600,6 +600,25 @@ class PairSnap:
         return wa, wb, e1.mean(1), np.where(use, ep, e1).mean(1), use.sum(1)
 
 
+def save_atomic(path, a):
+    """np.save to a temp file, then rename over: a crash leaves the old file or the new one."""
+    tmp = path + ".tmp.npy"
+    np.save(tmp, a)
+    os.replace(tmp, path)
+
+
+def save_progress(prog, nd):
+    """The resume point, written last and atomically: everything before it
+    (layouts flushed, stats saved) is on disk first, so a crash anywhere
+    (Ctrl+C, a driver reset, power) resumes from the last whole checkpoint."""
+    tmp = prog + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"nodes_done": nd}, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, prog)
+
+
 def view_hash(img):
     """64-bit hash of a rendered view's pixels."""
     import hashlib
@@ -741,8 +760,8 @@ def bake(o):
                 LA.flush()
                 LB.flush()
                 H.flush()
-                np.save(os.path.join(o.out, "bake_stats.npy"), ST)
-                json.dump({"nodes_done": nd}, open(prog, "w"))
+                save_atomic(os.path.join(o.out, "bake_stats.npy"), ST)
+                save_progress(prog, nd)
                 el = time.time() - t0
                 rate = (nd - done) * hd / max(el, 1e-6)
                 print("node %d / %d  %.1f views/s  eta %.1f min" % (
@@ -751,8 +770,8 @@ def bake(o):
     LA.flush()
     LB.flush()
     H.flush()
-    np.save(os.path.join(o.out, "bake_stats.npy"), ST)
-    json.dump({"nodes_done": nd}, open(prog, "w"))
+    save_atomic(os.path.join(o.out, "bake_stats.npy"), ST)
+    save_progress(prog, nd)
     if nd == len(nodes) and not o.no_cache:
         step("saving the bake cache")
         BakeCache.save(o.out, key, LA, LB, ST, H)
