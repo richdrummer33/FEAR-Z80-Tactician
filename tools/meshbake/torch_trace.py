@@ -162,21 +162,8 @@ class TorchTracer:
         mats, P, UV, M = read_soup(soup)
         nmat, ntri = len(mats), len(P)
         # light cache (and shaft grid) from the C tracer, one per sun step
-        def sunpart(args):
-            with tempfile.TemporaryDirectory() as td:
-                lc, nodes = os.path.join(td, "lc.bin"), os.path.join(td, "n.txt")
-                open(nodes, "w").close()
-                subprocess.check_call([c_tracer, soup, nodes, td] + list(args) + ["-lcdump", lc],
-                                      stderr=subprocess.DEVNULL)
-                lcn, lco, lcd = read_lcache(lc, ntri)
-                shaft = None
-                if o["shaft"]:
-                    sf = os.path.join(td, "shaft.bin")
-                    subprocess.check_call([c_tracer, soup, nodes, td] + list(args) + ["-shaftdump", sf],
-                                          stderr=subprocess.DEVNULL)
-                    sh = o["shaft"]
-                    shaft = read_shaft(sf, device, int(sh[8]) if len(sh) > 8 else 1)
-            return lcn, lco, lcd, shaft
+        self.soup, self.c_tracer, self.ntri = soup, c_tracer, ntri
+        sunpart = self._sunpart
         lcn, lco, lcd, self.shaft = sunpart(trace_args)
         self.sunsteps = None
         if o["sunpath"]:
@@ -250,6 +237,59 @@ class TorchTracer:
         th = 2 * PI * torch.arange(headings, device=dev, dtype=torch.float32) / headings
         self.fw = torch.stack([torch.cos(th), -torch.sin(th), torch.zeros_like(th)], 1)
         self.rt = torch.stack([-torch.sin(th), -torch.cos(th), torch.zeros_like(th)], 1)
+
+    def _sunpart(self, args, light=True, shaft=True):
+        """The C tracer's light cache and shaft grid for these trace args."""
+        o = parse_args(args)
+        lcn = lco = lcd = sh = None
+        with tempfile.TemporaryDirectory() as td:
+            nodes = os.path.join(td, "n.txt")
+            open(nodes, "w").close()
+            if light:
+                lc = os.path.join(td, "lc.bin")
+                subprocess.check_call([self.c_tracer, self.soup, nodes, td] + list(args) + ["-lcdump", lc],
+                                      stderr=subprocess.DEVNULL)
+                lcn, lco, lcd = read_lcache(lc, self.ntri)
+            if shaft and o["shaft"]:
+                sf = os.path.join(td, "shaft.bin")
+                subprocess.check_call([self.c_tracer, self.soup, nodes, td] + list(args) + ["-shaftdump", sf],
+                                      stderr=subprocess.DEVNULL)
+                s = o["shaft"]
+                sh = read_shaft(sf, self.dev, int(s[8]) if len(s) > 8 else 1)
+        return lcn, lco, lcd, sh
+
+    def relight(self, trace_args, light=True, shaft=True):
+        """New lighting on the same scene (the viewer's knobs): the options
+        from trace_args; the light cache again if `light`, the shaft grid
+        again if `shaft` (else the old ones stay). No -sunpath here."""
+        f32 = lambda a: torch.as_tensor(np.array(a), dtype=torch.float32, device=self.dev)
+        self.o = o = parse_args(trace_args)
+        _, _, lcd, sh = self._sunpart(trace_args, light, shaft and bool(o["shaft"]))
+        if lcd is not None:
+            self.lcd = f32(lcd)
+        if not o["shaft"]:
+            self.shaft = None
+        elif sh is not None:
+            self.shaft = sh
+        self.sunsteps = None
+        self._set_sun(o["sun"][0])
+        self.suncol, self.ambcol = f32(o["suncol"]), f32(o["ambcol"])
+        if o["suncore"]:
+            self.suncore = f32(o["suncore"])
+        self.fogcol, self.lfcol = f32(o["fogcol"]), f32(o["linfogcol"])
+
+    @torch.no_grad()
+    def view(self, x, y, z, yaw):
+        """One view at any yaw (degrees, the headings' sense): (H, W, 3) uint8."""
+        keep = self.fw, self.rt, self.NH
+        th = torch.tensor([math.radians(yaw)], device=self.dev)
+        self.fw = torch.stack([torch.cos(th), -torch.sin(th), torch.zeros_like(th)], 1)
+        self.rt = torch.stack([-torch.sin(th), -torch.cos(th), torch.zeros_like(th)], 1)
+        self.NH = 1
+        try:
+            return self.node(x, y, z)[0]
+        finally:
+            self.fw, self.rt, self.NH = keep
 
     def _set_sun(self, azd):
         az, el, self.sunk = (math.radians(azd), math.radians(self.o["sun"][1]), self.o["sun"][2])

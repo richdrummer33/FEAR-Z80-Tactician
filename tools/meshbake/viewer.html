@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>meshbake viewer</title>
+<style>
+  :root { --bg:#16181c; --panel:#1f2228; --line:#30343c; --text:#e6e6e6; --dim:#9aa0aa; --acc:#f0b43c; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.4 system-ui, sans-serif; }
+  main { display:grid; grid-template-columns: minmax(0,1fr) 340px; gap:16px; padding:16px; max-width:1500px; margin:auto; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .view { position:relative; background:#000; border:1px solid var(--line); border-radius:6px; overflow:hidden; }
+  #shot { display:block; width:100%; image-rendering: pixelated; aspect-ratio: 160 / 144; }
+  #busy { position:absolute; top:8px; right:10px; background:#000a; padding:2px 8px; border-radius:4px; color:var(--acc); display:none; }
+  .status { color:var(--dim); margin-top:6px; font-variant-numeric: tabular-nums; }
+  .hint { color:var(--dim); margin-top:4px; }
+  aside { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:12px 14px; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim); margin:14px 0 6px; }
+  h2:first-child { margin-top:0; }
+  label { display:grid; grid-template-columns: 1fr auto; gap:2px 8px; margin:8px 0; }
+  label input[type=range] { grid-column: 1 / 3; width:100%; accent-color: var(--acc); }
+  label output { color:var(--acc); font-variant-numeric: tabular-nums; }
+  .check { display:flex; gap:8px; align-items:center; margin:6px 0; }
+  .map { position:relative; margin-top:12px; border:1px solid var(--line); border-radius:6px; overflow:hidden; cursor:crosshair; }
+  .map img { display:block; width:100%; }
+  #me { position:absolute; width:0; height:0; pointer-events:none; }
+  #me::before { content:""; position:absolute; left:-5px; top:-5px; width:10px; height:10px; border-radius:50%; background:#ff3b3b; border:2px solid #fff; }
+  #dir { position:absolute; height:2px; width:18px; background:#ff3b3b; transform-origin:0 50%; pointer-events:none; }
+  button { background:#2b2f37; color:var(--text); border:1px solid var(--line); border-radius:4px; padding:5px 10px; cursor:pointer; }
+  button:hover { border-color: var(--acc); }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
+</style>
+</head>
+<body>
+<main>
+  <section>
+    <div class="view"><img id="shot" alt="the rendered view"><div id="busy">rendering…</div></div>
+    <div class="status" id="status">starting…</div>
+    <div class="hint">W/S walk · A/D strafe · ←/→ turn (Shift: faster) · click the map to go there</div>
+    <div class="map" id="map"><img id="mapimg" src="/map.png" alt="walkable map"><div id="me"></div><div id="dir"></div></div>
+  </section>
+  <aside>
+    <h2>Sun</h2>
+    <label>Azimuth <output id="o_sun_az"></output><input id="sun_az" type="range" min="0" max="359" step="1"></label>
+    <label>Elevation <output id="o_sun_el"></output><input id="sun_el" type="range" min="2" max="80" step="1"></label>
+    <label>Intensity <output id="o_sun_k"></output><input id="sun_k" type="range" min="0" max="4" step="0.05"></label>
+    <label>Penumbra on lit surfaces (°) <output id="o_soft"></output><input id="soft" type="range" min="0" max="12" step="0.5"></label>
+    <h2>Light shafts</h2>
+    <label>Strength (0 = off) <output id="o_shaft_k"></output><input id="shaft_k" type="range" min="0" max="16" step="0.2"></label>
+    <label>Edge hardness (1 sharp … 4 soft) <output id="o_shaft_hard"></output><input id="shaft_hard" type="range" min="1" max="4" step="1"></label>
+    <h2>Image</h2>
+    <label>Bloom <output id="o_bloom"></output><input id="bloom" type="range" min="0" max="2" step="0.05"></label>
+    <label>Exposure <output id="o_exposure"></output><input id="exposure" type="range" min="0.3" max="2.5" step="0.05"></label>
+    <label>Ambient <output id="o_ambient"></output><input id="ambient" type="range" min="0" max="2" step="0.05"></label>
+    <div class="check"><input id="gg" type="checkbox"><span>Game Gear colours (4 bits a channel)</span></div>
+    <div class="check"><input id="fast" type="checkbox"><span>Fast relight (full light detail near you only)</span></div>
+    <div class="row"><button id="reset">Reset knobs</button><button id="tostart">Back to start</button><button id="copy">Copy trace args</button></div>
+    <div class="hint" id="note"></div>
+  </aside>
+</main>
+<script>
+const KNOBS = ["sun_az","sun_el","sun_k","soft","shaft_k","shaft_hard","bloom","exposure","ambient"];
+const CHECKS = ["gg","fast"];
+let info, P0, cam = {x:0, y:0, yaw:0}, inflight = false, queued = false;
+const $ = id => document.getElementById(id);
+
+function params() {
+  const p = {};
+  for (const k of KNOBS) p[k] = parseFloat($(k).value);
+  for (const k of CHECKS) p[k] = $(k).checked;
+  return p;
+}
+function show() { for (const k of KNOBS) $("o_" + k).textContent = $(k).value; }
+function setKnobs(p) {
+  for (const k of KNOBS) $(k).value = p[k];
+  for (const k of CHECKS) $(k).checked = !!p[k];
+  show();
+}
+function placeMarker() {
+  const m = info.map, img = $("mapimg");
+  const sc = img.clientWidth / img.naturalWidth;
+  const px = ((cam.x - m.x0) / m.sp + 0.5) * m.px * sc, py = ((m.y0 - cam.y) / m.sp + 0.5) * m.px * sc;
+  $("me").style.left = px + "px"; $("me").style.top = py + "px";
+  const d = $("dir"); d.style.left = px + "px"; d.style.top = (py - 1) + "px";
+  d.style.transform = `rotate(${cam.yaw}deg)`;      // yaw: +x at 0, turning toward -y (down the map) as it grows
+}
+async function render() {
+  if (inflight) { queued = true; return; }
+  inflight = true; $("busy").style.display = "block";
+  const t0 = performance.now();
+  try {
+    const r = await fetch("/render", {method:"POST", body: JSON.stringify({x:cam.x, y:cam.y, yaw:cam.yaw, params: params()})});
+    if (!r.ok) throw new Error(await r.text());
+    const meta = JSON.parse(r.headers.get("X-Meta") || "{}");
+    const url = URL.createObjectURL(await r.blob());
+    const old = $("shot").src; $("shot").src = url; if (old.startsWith("blob:")) URL.revokeObjectURL(old);
+    $("status").textContent = `x ${cam.x.toFixed(0)}  y ${cam.y.toFixed(0)}  yaw ${cam.yaw.toFixed(1)}°  ·  render ${meta.render_s}s`
+      + (meta.relight_s ? `  ·  relight ${meta.relight_s}s` : "") + `  ·  round trip ${((performance.now() - t0) / 1000).toFixed(2)}s`
+      + (meta.off_grid > 30 ? `  ·  ${meta.off_grid} units from a walkable spot` : "");
+  } catch (e) { $("status").textContent = "error: " + e.message; }
+  inflight = false; $("busy").style.display = "none";
+  if (queued) { queued = false; render(); }
+}
+function move(fw, st) {
+  const a = cam.yaw * Math.PI / 180;
+  // the tracer's frame: forward (cos, -sin), right (-sin, -cos)
+  cam.x += fw * Math.cos(a) - st * Math.sin(a);
+  cam.y += -fw * Math.sin(a) - st * Math.cos(a);
+  placeMarker(); render();
+}
+document.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT" && e.target.type !== "range") return;
+  const s = e.shiftKey ? 3 : 1, k = e.key.toLowerCase();
+  if (k === "w") move(24 * s, 0);
+  else if (k === "s") move(-24 * s, 0);
+  else if (k === "a") move(0, -24 * s);
+  else if (k === "d") move(0, 24 * s);
+  else if (k === "arrowleft") { cam.yaw = (cam.yaw - 5.625 * s + 360) % 360; placeMarker(); render(); }
+  else if (k === "arrowright") { cam.yaw = (cam.yaw + 5.625 * s) % 360; placeMarker(); render(); }
+  else return;
+  e.preventDefault();
+});
+$("map").addEventListener("click", e => {
+  const m = info.map, img = $("mapimg"), r = img.getBoundingClientRect();
+  const sc = img.naturalWidth / img.clientWidth;
+  const gx = (e.clientX - r.left) * sc / m.px - 0.5, gy = (e.clientY - r.top) * sc / m.px - 0.5;
+  cam.x = m.x0 + gx * m.sp; cam.y = m.y0 - gy * m.sp;
+  placeMarker(); render();
+});
+for (const k of KNOBS) { $(k).addEventListener("input", show); $(k).addEventListener("change", render); }
+for (const k of CHECKS) $(k).addEventListener("change", render);
+$("reset").onclick = () => { setKnobs(P0); render(); };
+$("tostart").onclick = () => { [cam.x, cam.y, cam.yaw] = info.start; placeMarker(); render(); };
+$("copy").onclick = () => {
+  const p = params(), hard = {1:[4,0],2:[8,0],3:[16,0],4:[16,1]}[p.shaft_hard];
+  const s = `-sun ${p.sun_az},${p.sun_el},${p.sun_k}` + (p.soft > 0 ? ` -sunsoft ${p.soft},24` : "")
+    + (p.shaft_k > 0 ? ` -shaft ...,${hard[0]},${p.shaft_k},${hard[1]}` : "") + ` -bloom ${p.bloom},... -exposure ${p.exposure} (ambient x${p.ambient})`;
+  navigator.clipboard?.writeText(s); $("note").textContent = s;
+};
+window.addEventListener("resize", placeMarker);
+(async () => {
+  info = await (await fetch("/info")).json();
+  P0 = info.params; setKnobs(P0);
+  [cam.x, cam.y, cam.yaw] = info.start;
+  const img = $("mapimg");
+  if (img.complete) placeMarker(); else img.onload = placeMarker;
+  render();
+})();
+</script>
+</body>
+</html>
