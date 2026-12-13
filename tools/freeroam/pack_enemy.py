@@ -337,6 +337,82 @@ def build_type(t, pal):
     return lods, recs
 
 
+# ---- the player's shotgun (Doom's psprites), drawn at the bottom of the view
+GUN_S = 0.4             # the GG view (160 x 144) of Doom's 320 x 200
+GUN_PAT0 = 104          # sprite patterns 104-127: tiles 360-383, free with 360 scenery tiles
+GUN_PUFF_PAIR = 250     # the enemy pairs' spare: the wall puff
+GUN_BRIGHT = 1.6        # Doom's gun is near black metal: lifted to read on the GG
+
+
+def gun_blocks(px, pal, u_lim=None):
+    """{(u, v): rgb} -> [(u, v, 64 tile bytes)] 8x16 blocks of the image,
+    rows from its bottom up (a gun's top row is the narrow one)."""
+    keys = np.array(list(px.keys()))
+    cols = np.clip(np.array(list(px.values())), 0, 15)
+    idx = ((cols[:, None] - pal[1:][None]) ** 2 * [3, 4, 2]).sum(2).argmin(1) + 1
+    img = {tuple(k): int(i) for k, i in zip(keys, idx)}
+    u0, u1 = keys[:, 0].min(), keys[:, 0].max()
+    if u_lim:
+        u1 = min(u1, u0 + u_lim - 1)
+    v0, v1 = keys[:, 1].min(), keys[:, 1].max()
+    out = []
+    vb = v1 + 1
+    while vb > v0:
+        for bu in range(u0, u1 + 1, 8):
+            blk = [[img.get((bu + x, vb - 16 + y), 0) if bu + x <= u1 else 0 for x in range(8)] for y in range(16)]
+            if any(any(r) for r in blk):
+                out.append((int(bu), int(vb - 16), pe_tile(blk)))
+        vb -= 16
+    return out
+
+
+def pe_tile(blk):
+    return encode_tile(blk[:8]) + encode_tile(blk[8:])
+
+
+def build_gun(wad, pal):
+    """-> (pattern bytes, pieces {name: [(x, y, pattern)]}, puff tile, puff y):
+    the shotgun SHTG A and its flash SHTF A at GUN_S, and both at half that
+    for frames with the sprite zoom on (it doubles every sprite), and a wall
+    puff (PUFF B). x, y: GG screen position of the sprite's top left."""
+    def frame(pre, f):
+        return wad.frames(pre, f)[(f, 1)]
+    # a psprite's offsets put its anchor at Doom's (1, 32) of the 320 x 200
+    # screen (no status bar): the GG's x 80 + (1 - 160) s, y 144 - (200 - 32) s
+    pat = bytearray()
+    pieces = {}
+    for name, (pre, f, s, ulim) in (("gun", ("SHTG", "A", GUN_S, None)), ("flash", ("SHTF", "A", GUN_S, None)),
+                                     ("hgun", ("SHTG", "A", GUN_S / 2, None)), ("hflash", ("SHTF", "A", GUN_S / 2, 8))):
+        rgb, mk, l, t = frame(pre, f)
+        px = scale_frame(rgb, mk, l, t, s)
+        px = {q: c * GUN_BRIGHT / 17.0 for q, c in px.items()}
+        z = GUN_S / s                                  # drawn at z x (the zoom)
+        ax, ay = 80 + (1 - 160) * GUN_S, 144 - (200 - 32) * GUN_S
+        lst = []
+        for u, v, tt in gun_blocks(px, pal, ulim):
+            lst.append((int(round(ax + u * z)), int(round(ay + v * z)), GUN_PAT0 + len(pat) // 32))
+            pat += tt
+        pieces[name] = lst
+    assert len(pat) <= (128 - GUN_PAT0) * 32, "the gun needs %d patterns" % (len(pat) // 32)
+    rgb, mk, l, t = frame("PUFF", "B")
+    px = scale_frame(rgb, mk, l, t, 0.6)
+    px = {(u + 3, v + 3): c / 17.0 for (u, v), c in px.items()}     # into the pair's top tile
+    keys = np.array(list(px.keys()))
+    cols = np.clip(np.array(list(px.values())), 0, 15)
+    idx = ((cols[:, None] - pal[1:][None]) ** 2 * [3, 4, 2]).sum(2).argmin(1) + 1
+    img = {tuple(k): int(i) for k, i in zip(keys, idx)}
+    blk = [[img.get((x, y), 0) for x in range(8)] for y in range(16)]
+    return bytes(pat), pieces, pe_tile(blk)
+
+
+def gun_pixels(wad):
+    out = []
+    for pre, f in (("SHTG", "A"), ("SHTF", "A"), ("PUFF", "B")):
+        rgb, mk, _, _ = wad.frames(pre, f)[(f, 1)]
+        out.append(rgb[mk] * GUN_BRIGHT / 17.0)
+    return np.concatenate(out)
+
+
 def lod_select(lods):
     """wanted height in px (0..127) -> lod | zoom << 7 (0xFF: too small)."""
     t = []
@@ -358,7 +434,11 @@ def lod_select(lods):
 def pick_free(pal1, vocab, bake, n, rng_seed=0):
     """The n second-palette entries whose loss costs the scenery least:
     screen pixels using the entry (a sample of the views) times the
-    distance to the nearest entry kept."""
+    distance to the nearest entry kept. The two brightest are never taken:
+    the white and the sun's colour (meshbake palette --sun), a few pixels of
+    the views that the eye goes to first."""
+    lum = pal1 @ np.array([0.299, 0.587, 0.114])
+    protect = set(int(i) for i in np.argsort(-lum)[:2])
     use = np.zeros(16)
     w = np.ones(len(vocab))
     try:
@@ -375,7 +455,7 @@ def pick_free(pal1, vocab, bake, n, rng_seed=0):
     for _ in range(n):
         best = None
         for i in range(1, 16):
-            if i in chosen:
+            if i in chosen or i in protect:
                 continue
             keep = [j for j in range(1, 16) if j not in chosen and j != i]
             cost = use[i] * min(((pal1[j] - pal1[i]) ** 2).sum() for j in keep) ** 0.5
@@ -428,6 +508,9 @@ def main():
     ap.add_argument("--open-doors", default="-1544,2496;-3008,4024;-3008,4640",
                     help="soup x,y of the doors the bake opened (sound passes them)")
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--gun", choices=["auto", "on", "off"], default="auto",
+                    help="the player's shotgun (--doom): auto when the bake has at most 360 tiles;"
+                         " on draws it over the scenery's last 24 tiles (a test)")
     ap.add_argument("--free", default="auto:4",
                     help="second-palette entries given to the enemies: a list (5,8,15) or auto:N")
     ap.add_argument("--start-ahead", type=float, default=300, help="--sheet: world units ahead of the player")
@@ -509,8 +592,11 @@ def main():
     # each type weighs the same (the fireball's few bright pixels count as
     # much as a monster's many)
     rng = np.random.default_rng(0)
-    pixels = np.concatenate([px[rng.choice(len(px), 20000)] for px in
-                             (np.clip(type_pixels(t), 0, 15) for t in types)])
+    srcs = [np.clip(type_pixels(t), 0, 15) for t in types]
+    gun = bool(a.doom) and (a.gun == "on" or (a.gun == "auto" and D.get("FR_TILES", 384) <= 360))
+    if gun:
+        srcs.append(np.clip(gun_pixels(wad), 0, 15))     # the shotgun's colours count as a type's
+    pixels = np.concatenate([px[rng.choice(len(px), 20000)] for px in srcs])
     pal = fit_palette(pal1, free, pixels)
     for i in free:
         cram[16 + i] = int(pal[i][0]) | int(pal[i][1]) << 4 | int(pal[i][2]) << 8
@@ -651,6 +737,29 @@ def main():
         ents = [{"type": 0, "gx": egx, "gy": egy, "yaw": syaw, "flags": 0, "zone": 0, "node": int(ek)}]
         report["start_node"] = int(ek)
 
+    def arr(ctype, name, vals):
+        return "static const %s %s[%d]={%s};" % (ctype, name, len(vals), ",".join(str(int(v)) for v in vals))
+
+    # ---- the shotgun (only where 360 scenery tiles leave patterns 104-127)
+    gun_h = []
+    if gun:
+        gpat, gp, gpuff = build_gun(wad, pal)
+        print("gun: %d patterns; %s" % (len(gpat) // 32, {k: len(v) for k, v in gp.items()}))
+        flat = lambda k: [v for e in gp[k] for v in e]
+        gun_h = ["/* the player's shotgun: sprite patterns from FR_GUN_PAT (tiles past the"
+                 " scenery's), each piece x, y (GG screen, top left), pattern */",
+                 "#define FR_GUN 1",
+                 "#define FR_GUN_PAT %du" % GUN_PAT0,
+                 arr("uint8_t", "fr_gun_tiles", list(gpat)),
+                 "#define FR_GUN_N %du" % len(gp["gun"]), arr("uint8_t", "fr_gun_spr", flat("gun")),
+                 "#define FR_FLASH_N %du" % len(gp["flash"]), arr("uint8_t", "fr_flash_spr", flat("flash")),
+                 "/* the same at half size, for frames with the sprite zoom on */",
+                 "#define FR_HGUN_N %du" % len(gp["hgun"]), arr("uint8_t", "fr_hgun_spr", flat("hgun")),
+                 "#define FR_HFLASH_N %du" % len(gp["hflash"]), arr("uint8_t", "fr_hflash_spr", flat("hflash")),
+                 "/* the wall puff: one pair, the image in its top tile, centred at (3, 3) */",
+                 "#define FR_PUFF_PAIR %du" % GUN_PUFF_PAIR, arr("uint8_t", "fr_puff_tile", list(gpuff))]
+        report["gun"] = {k: len(v) for k, v in gp.items()}
+
     # ---- fr_enemy.h
     ball = next((i for i, t in enumerate(types) if t["name"] == "BAL1"), 255)
     nball = min(2, sum(1 for e in ents if types[e["type"]]["name"] == "TROO"))   # fireballs in flight at once
@@ -658,8 +767,6 @@ def main():
     # atan of each view column's centre, 1/512 of a turn (focal 80, 160 px)
     atan = [round(math.atan(((x + 0.5) - 80) / 80) / (2 * math.pi) * 512) for x in range(160)]
 
-    def arr(ctype, name, vals):
-        return "static const %s %s[%d]={%s};" % (ctype, name, len(vals), ",".join(str(int(v)) for v in vals))
     nz = max([e["zone"] for e in ents] + [0]) + 1
     h = ["/* GENERATED by tools/freeroam/pack_enemy.py -- do not edit. */",
          "#ifndef FR_ENEMY_H", "#define FR_ENEMY_H",
@@ -718,8 +825,7 @@ def main():
          arr("uint16_t", "fr_en_ht", [min(65535, round(80 * REF_H / (f * sp / 16))) if f else 65535 for f in range(128)]),
          "/* quarter squares: a b = q[|a + b|] - q[|a - b|] for |a| + |b| < 512 */",
          arr("uint16_t", "fr_en_qsq", [i * i // 4 for i in range(512)]),
-         "#define FR_EN_CRAM {%s}" % ",".join("0x%04X" % c for c in cram),
-         "#endif", ""]
+         "#define FR_EN_CRAM {%s}" % ",".join("0x%04X" % c for c in cram)] + gun_h + ["#endif", ""]
     open(os.path.join(a.pack_out, "fr_enemy.h"), "w").write("\n".join(h))
     report.update({"types": [{"name": t["name"], "lods": l, "nrot": t["nrot"], "frames": t["frames"]}
                              for t, (l, _) in zip(types, built)],

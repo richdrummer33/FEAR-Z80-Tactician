@@ -1285,7 +1285,20 @@ uint8_t g_gun_t=255u;              /* tics since the last shot (255: long ago) *
 #define GUN_COOL 41u               /* S_SGUN2..9: 7+5+5+4+5+5+3+7 tics */
 volatile uint8_t g_pl_shots,g_pl_hits,g_pl_kills;
 uint8_t g_pel_n;                   /* the last shot's pellets that hit no monster */
-uint8_t g_pel_a[7];                /* ... their aim, 1/256 turn (the wall puffs) */
+#ifdef FR_GUN
+/* Wall puffs: where pellets that hit no monster meet the wall. They fly
+ * level, so the puff sits on the horizon, at its own bearing. */
+#define PUFF_N 3u
+#define PUFF_LIFE 20u                  /* frames */
+static uint16_t pf_a[PUFF_N];          /* bearing, 1/512 turn */
+static uint8_t pf_t[PUFF_N];           /* frames left, 0: none */
+static void puff_add(uint16_t a){
+    static uint8_t i,j,old;
+    for(i=0u;i<PUFF_N;++i)if(pf_t[i]==PUFF_LIFE&&(uint16_t)((a-pf_a[i]+2u)&511u)<5u)return;  /* this shot's, nearly there */
+    for(i=0u,j=0u,old=255u;i<PUFF_N;++i)if(pf_t[i]<old){old=pf_t[i];j=i;}
+    pf_a[j]=a;pf_t[j]=PUFF_LIFE;
+}
+#endif
 static void en_damage(uint8_t i,uint8_t dmg){
     en_t *o=en+i;
     if(o->flags&F_DEAD)return;
@@ -1347,7 +1360,13 @@ static void en_shoot(void){
             if(col>19u||!o->cm[col])continue;
             if(o->len<bl){bl=o->len;best=k;}
         }
-        if(best==0xFFu){g_pel_a[g_pel_n++]=(uint8_t)((uint16_t)(aim+d)>>1);continue;}
+        if(best==0xFFu){
+            ++g_pel_n;
+#ifdef FR_GUN
+            puff_add((uint16_t)(aim+d)&511u);
+#endif
+            continue;
+        }
         k=rnd();k=k<86u?5u:k<171u?10u:15u;   /* 5 (P_Random() % 3 + 1) */
         if((uint8_t)(dm[best]+k)<dm[best])dm[best]=255u;else dm[best]+=k;
     }
@@ -1595,7 +1614,12 @@ static void en_flip(void){
  * a sprite; this, ~200. */
 static int16_t g_sat_vx,g_sat_ax,g_sat_ay;
 static uint8_t g_sat_r,g_sat_off,g_sat_k,g_sat_n;
-static uint8_t g_sat_ys[EN_SET+1u],g_sat_xs[2u*EN_SET];
+#ifdef FR_GUN
+#define HUD_MAX (FR_GUN_N+FR_FLASH_N+PUFF_N)
+#else
+#define HUD_MAX 0u
+#endif
+static uint8_t g_sat_ys[EN_SET+1u+HUD_MAX],g_sat_xs[2u*(EN_SET+HUD_MAX)];
 static uint8_t *g_sat_yp,*g_sat_xp;
 static const uint8_t *g_sat_cm;
 static const int8_t *g_sat_ls;
@@ -1722,6 +1746,44 @@ static uint8_t e_bvh=0xFFu,e_sat0,e_fc;
 #endif
 #define EN_FOG_NEAR 1600u            /* 1/64 cell: ~300 units, always shown */
 #define EN_FOG_FAR 2800u             /* ~525 units: from here, every other frame */
+#ifdef FR_GUN
+/* The shotgun's drop below its rest by tics since the shot (Doom: the
+ * flash 7 tics, then the pump, S_SGUN2..9, 41 tics): a kick, then a dip
+ * that stands in for the pump frames (too big for the sprites) */
+static const uint8_t gun_dy[GUN_COOL+1u]={
+    4,4,3,3,2,2,2, 2,3,4,5,6,7,8,8,9,9,9,9,9,9,9,9,9,9,9,8,8,7,6,5,4,4,3,3,2,2,1,1,1,0,0};
+/* The HUD's SAT entries, ahead of the monsters': the gun (half size when
+ * the sprite zoom is on, which doubles it), its flash, the wall puffs. */
+static void hud_piece(const uint8_t *p,uint8_t n,uint8_t dy){
+    for(;n;--n,p+=3){
+        *g_sat_yp++=(uint8_t)(23u+p[1]+dy);
+        *g_sat_xp++=(uint8_t)(48u+p[0]);*g_sat_xp++=p[2];
+        ++g_sat_k;
+    }
+}
+static void hud_sat(uint8_t scroll,int8_t vscroll){
+    static uint8_t dy,i,zm;
+    static int16_t rel;
+    zm=(uint8_t)(s_zoom&&s_ns);
+    dy=g_gun_t<=GUN_COOL?gun_dy[g_gun_t]:0u;
+    if(g_gun_t<7u){                    /* the flash over the muzzle: ahead of the gun */
+        if(zm)hud_piece(fr_hflash_spr,FR_HFLASH_N,dy);else hud_piece(fr_flash_spr,FR_FLASH_N,dy);
+    }
+    if(zm)hud_piece(fr_hgun_spr,FR_HGUN_N,dy);else hud_piece(fr_gun_spr,FR_GUN_N,dy);
+    for(i=0u;i<PUFF_N;++i){
+        if(!pf_t[i])continue;
+        --pf_t[i];
+        rel=(int16_t)((pf_a[i]-((uint16_t)g_en_vhead<<FR_HEADING_SHIFT))&511u);
+        if(rel>=256)rel-=512;
+        if(rel<-FR_EN_TANX_HALF||rel>FR_EN_TANX_HALF)continue;
+        /* the horizon: view y 72; it rises a little as it fades */
+        *g_sat_yp++=(uint8_t)(72+24-1-3-vscroll-(int8_t)((PUFF_LIFE-pf_t[i])>>2));
+        *g_sat_xp++=(uint8_t)(48+fr_en_tanx[(uint8_t)(rel+FR_EN_TANX_HALF)]-3+(int8_t)scroll);
+        *g_sat_xp++=FR_PUFF_PAIR;
+        ++g_sat_k;
+    }
+}
+#endif
 static void en_blank(uint8_t may_upload,uint8_t scroll,int8_t vscroll){
     const uint8_t *p;
     uint8_t n,k,z,v,s;
@@ -1749,10 +1811,12 @@ static void en_blank(uint8_t may_upload,uint8_t scroll,int8_t vscroll){
             if(u_s>=u_ns)e_flip=1u;
         }else ++g_en_defer;
     }
+#ifndef FR_GUN
     if(!s_ns){
         if(g_en_shown){vram_addr(0x3F00u);VDP_DATA=0xD0u;g_en_shown=0u;}
         return;
     }
+#endif
     /* the SAT: the shown sprites at this blank's anchors (en_sat), nearest
      * first, so the 8-a-line limit drops a farther one's */
     /* the view turned since a monster's projection: move it across by
@@ -1774,12 +1838,16 @@ static void en_blank(uint8_t may_upload,uint8_t scroll,int8_t vscroll){
         }
     }
     g_sat_yp=g_sat_ys;g_sat_xp=g_sat_xs;g_sat_k=0u;
+#ifdef FR_GUN
+    hud_sat(scroll,vscroll);           /* first: the 8-a-line limit drops a monster's, not the gun's */
+#endif
     g_sat_r=(uint8_t)(143u+e_lh);
     g_sat_off=(uint8_t)(24u-e_lh);
     /* the order turns each frame, so on a line of more than 8 sprites the
      * hardware leaves out a different one each frame (a flicker, not a
      * hole) */
     if(++e_sat0>=s_ns)e_sat0=0u;
+    if(!s_ns)goto done;
     ++e_fc;
     for(k=0u,s=e_sat0;k<s_ns;++k,s=(uint8_t)(s+1u>=s_ns?0u:s+1u)){
         o=en+s_obj[s];
@@ -1798,12 +1866,13 @@ static void en_blank(uint8_t may_upload,uint8_t scroll,int8_t vscroll){
         g_sat_n=s_n[s];
         en_sat();
     }
+done:
     k=g_sat_k;
     g_sat_ys[k]=0xD0u;
     vram_addr(0x3F00u);
     g_vo_n=(uint8_t)(k+1u);vdp_out(g_sat_ys);
     if(k){vram_addr(0x3F80u);g_vo_n=(uint8_t)(2u*k);vdp_out(g_sat_xs);}
-    if(s_zoom)shadow_VDP_R1|=0x01u;else shadow_VDP_R1&=(uint8_t)~0x01u;
+    if(s_zoom&&s_ns)shadow_VDP_R1|=0x01u;else shadow_VDP_R1&=(uint8_t)~0x01u;
     g_en_shown=k;
 }
 
@@ -2003,6 +2072,13 @@ void main(void){
     for(i=0u;i<FR_TILES*32u;++i)VDP_DATA=((const uint8_t *)0x8000u)[i];
     vram_addr(0x3800u);
     for(i=0u;i<32u*28u;++i){VDP_DATA=0u;VDP_DATA=0u;}
+#ifdef FR_GUN
+    /* the shotgun's patterns past the scenery's tiles, the puff in the spare pair */
+    vram_addr((uint16_t)(0x2000u+((uint16_t)FR_GUN_PAT<<5)));
+    for(i=0u;i<sizeof(fr_gun_tiles);++i)VDP_DATA=fr_gun_tiles[i];
+    vram_addr((uint16_t)(0x2000u+((uint16_t)FR_PUFF_PAIR<<5)));
+    for(i=0u;i<64u;++i)VDP_DATA=fr_puff_tile[i];
+#endif
 #if FR_DITHER
     vram_addr(0x3000u);
     for(i=0u;i<0x400u;++i){VDP_DATA=0u;VDP_DATA=0u;}
