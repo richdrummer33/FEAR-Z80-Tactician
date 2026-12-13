@@ -185,6 +185,7 @@ uint8_t g_dec_mode;
 #else
 #define DEC_STOP 0xA0
 #endif
+uint8_t g_dec_stop=DEC_STOP;   /* the display-phase stop line (the enemies lower it at times) */
 uint8_t g_dec_done;
 uint8_t g_dend_hi=0xDAu;   /* decode buffer end, high byte (start + 720) */
 uint8_t g_wbuf_hi=0xD8u;   /* fr_write / fr_patch buffer, high byte */
@@ -205,7 +206,7 @@ void dec_run(void) __naked {
     jr nz,00002$
     ld a,(_g_dend_hi)
     cp d
-    jr z,00099$
+    jp z,00099$
 00002$:
     exx
     dec b
@@ -226,9 +227,14 @@ void dec_run(void) __naked {
     jr c,00098$
     jr 00005$
 00003$:
-    in a,(0x7E)             ; display on: stop from line DEC_STOP (blank at 0xA8; a copy runs <= 6 lines)
-    cp #DEC_STOP
-    jr nc,00098$
+    in a,(0x7E)             ; display on: stop from line g_dec_stop (blank at 0xA8; a copy runs <= 6 lines)
+    exx
+    ld c,a                  ; (shadow C is free)
+    ld a,(_g_dec_stop)
+    cp c
+    exx
+    jp c,00098$             ; stop < line
+    jp z,00098$             ; stop = line
 00005$:
     ld a,(hl)
     inc hl
@@ -292,7 +298,7 @@ void dec_run(void) __naked {
     ldi
     ldi
     pop hl
-    jr 00001$
+    jp 00001$
 00098$:
     ld (_g_dsrc),hl
     ld (_g_ddst),de
@@ -565,7 +571,10 @@ static uint16_t walkable(int32_t x,int32_t y,uint16_t *gx,uint16_t *gy){
 }
 
 static uint8_t g_sprint,g_start_was; /* START toggles sprint (on its press) */
-#define FR_TURN_SPRINT ((int16_t)(FR_TURN+(FR_TURN*5)/32))  /* +15.6% */
+/* turning 20% faster than the pack's (Rich, from play on the phone) */
+#define FR_TURN_RATE ((int16_t)(FR_TURN+FR_TURN/5))
+#define FR_TURN_RACC ((int16_t)(FR_TURN_ACC+FR_TURN_ACC/5))
+#define FR_TURN_SPRINT ((int16_t)(FR_TURN_RATE+(FR_TURN_RATE*5)/32))  /* +15.6% */
 #ifdef FR_EN_TEST
 /* Test builds only: the emulator puts the player somewhere (g_tp = 1 with
  * g_tp_x, g_tp_y in 16.16 lattice units and g_tp_yaw in 1/512 turn). */
@@ -583,7 +592,7 @@ static void tp_apply(void){
 }
 #endif
 static void move(uint8_t keys){
-    int16_t fmax=FR_FWD,smax=FR_STRAFE,tmax=FR_TURN;
+    int16_t fmax=FR_FWD,smax=FR_STRAFE,tmax=FR_TURN_RATE;
     if((keys&J_START)&&!g_start_was)g_sprint^=1u;
     g_start_was=(uint8_t)(keys&J_START);
     g_fr_sprint=g_sprint;
@@ -616,7 +625,7 @@ static void move(uint8_t keys){
     g_vf=ease(g_vf,(keys&J_UP)?1:(keys&J_DOWN)?-1:0,fmax,FR_FWD_ACC);
     g_vs=ease(g_vs,(keys&J_A)?1:(keys&J_B)?-1:0,smax,FR_STRAFE_ACC);
 #endif
-    g_vw=ease(g_vw,(keys&J_RIGHT)?1:(keys&J_LEFT)?-1:0,tmax,FR_TURN_ACC);
+    g_vw=ease(g_vw,(keys&J_RIGHT)?1:(keys&J_LEFT)?-1:0,tmax,FR_TURN_RACC);
     g_yaw+=(uint16_t)g_vw;
     {
         /* Never turn past what the scroll can show from the baked heading
@@ -859,7 +868,10 @@ typedef struct {
     int16_t sx,vyf;     /* feet: view x, view y (unscrolled) */
     uint16_t len;       /* distance from the view's spot, 1/64 cell */
     uint8_t cm[20];     /* view column c (8 px) seen: 1 */
-    uint8_t pad[9];     /* 64 bytes: an index is a shift */
+    int16_t px;         /* sx at the projection (cm's frame) */
+    uint16_t bear;      /* its bearing from the view's spot, 1/512 turn */
+    uint8_t pvh;        /* the view heading sx is for */
+    uint8_t pad[4];     /* 64 bytes: an index is a shift */
 } en_t;
 en_t en[EN_NO];                    /* the emulator reads these */
 static uint8_t e_dirty[EN_NO];     /* projection out of date */
@@ -1236,10 +1248,18 @@ static void en_project(uint8_t i){
         int16_t p=qmul(h,ez);
         o->vyf=72+(p>>6)+(p>>9);                             /* / 56.9 */
     }
+    /* nearer than the ladder reaches (twice its top rung, zoomed), it is
+     * drawn smaller than it would be: keep its middle where the real one's
+     * is (the feet alone put its head at the middle of the screen) */
+    {
+        int16_t hm=(int16_t)fr_en_ttop[typ]<<1;
+        if(h>hm)o->vyf-=(h-hm)>>1;
+    }
     if(h>127)h=127;
     o->h=(uint8_t)h;
     if(fr_en_lodsel[((uint16_t)typ<<7)+(uint8_t)h]==0xFFu)return;
-    o->sx=x;
+    o->sx=x;o->px=x;o->pvh=g_en_vhead;
+    o->bear=(uint16_t)(((uint16_t)g_en_vhead<<FR_HEADING_SHIFT)+(uint16_t)(int16_t)fr_en_atan[x<0?0:x>159?159:(uint8_t)x])&511u;
     /* columns: a wall nearer than the enemy hides it there */
     dw=(int16_t)(((uint16_t)len>>3)+((uint16_t)len>>4))-(o->kind==K_BALL?6:24);   /* world units (3/16), less its girth */
     dw8=dw<=0?0u:dw>=2040?255u:(uint8_t)((uint16_t)dw>>3);
@@ -1502,6 +1522,7 @@ static void en_sat(void) __naked {
 
 /* In the blank: the patterns (when an upload is on and the blank has room),
  * then the SAT. may_upload: no name write in this blank. */
+static uint8_t e_bvh=0xFFu,e_sat0;
 static void en_blank(uint8_t may_upload,uint8_t scroll,int8_t vscroll){
     const uint8_t *p;
     uint8_t n,k,z,v,s;
@@ -1535,13 +1556,35 @@ static void en_blank(uint8_t may_upload,uint8_t scroll,int8_t vscroll){
     }
     /* the SAT: the shown sprites at this blank's anchors (en_sat), nearest
      * first, so the 8-a-line limit drops a farther one's */
+    /* the view turned since a monster's projection: move it across by
+     * its bearing (the full projection, round robin, catches up on the
+     * rest); the wall columns stay with it */
+    if(g_en_vhead!=e_bvh){
+        uint8_t vh=g_en_vhead;
+        en_t *w;
+        int16_t rel;
+        e_bvh=vh;
+        for(s=0u;s<s_ns;++s){
+            w=en+s_obj[s];
+            if(!w->vis||w->pvh==vh)continue;
+            rel=(int16_t)((w->bear-((uint16_t)vh<<FR_HEADING_SHIFT))&511u);
+            if(rel>=256)rel-=512;
+            if(rel<-FR_EN_TANX_HALF)rel=-FR_EN_TANX_HALF;else if(rel>FR_EN_TANX_HALF)rel=FR_EN_TANX_HALF;
+            w->sx=fr_en_tanx[(uint8_t)(rel+FR_EN_TANX_HALF)];
+            w->pvh=vh;
+        }
+    }
     g_sat_yp=g_sat_ys;g_sat_xp=g_sat_xs;g_sat_k=0u;
     g_sat_r=(uint8_t)(143u+e_lh);
     g_sat_off=(uint8_t)(24u-e_lh);
-    for(s=0u;s<s_ns;++s){
+    /* the order turns each frame, so on a line of more than 8 sprites the
+     * hardware leaves out a different one each frame (a flicker, not a
+     * hole) */
+    if(++e_sat0>=s_ns)e_sat0=0u;
+    for(k=0u,s=e_sat0;k<s_ns;++k,s=(uint8_t)(s+1u>=s_ns?0u:s+1u)){
         o=en+s_obj[s];
         if(!o->vis)continue;
-        g_sat_vx=o->sx;
+        g_sat_vx=o->px;
         g_sat_ax=48+o->sx+(int8_t)scroll;
         g_sat_ay=o->vyf-vscroll+(int16_t)e_lh;
         g_sat_cm=o->cm;
@@ -1562,7 +1605,8 @@ static void en_blank(uint8_t may_upload,uint8_t scroll,int8_t vscroll){
  * most 4 a frame: fireballs in flight (every frame), then alternately a
  * monster's think (round robin) and the drawing's work (show an upload,
  * project a changed monster, compose). */
-static uint8_t e_ti,e_pi,e_alt;
+static uint8_t e_ti,e_pi,e_alt,e_pstreak,e_starve;
+#define EN_STARVE 4u                 /* frames with no task before the decode makes room */
 #ifdef FR_EN_TEST
 volatile uint8_t g_en_tmax[5];       /* longest task, lines: ball, flip, project, compose, think */
 #define TASK_END(k) {uint8_t d=(uint8_t)(VDP_VCOUNT-v);if(d>g_en_tmax[k])g_en_tmax[k]=d;}
@@ -1574,7 +1618,15 @@ static void en_tasks(void){
     g_tacc+=35u;                       /* 35 tics in 60 frames */
     if(g_tacc>=60u){g_tacc-=60u;++g_tic;}
     v=VDP_VCOUNT;
-    if(!on_window(v)||v>=EN_LAST_LINE)return;   /* the view had it all: next frame */
+    if(!on_window(v)||v>=EN_LAST_LINE){
+        /* the view had it all. Moving and turning at once can keep it so
+         * for long, and the monsters must not stand still on the screen:
+         * after EN_STARVE such frames the view's decode stops early once,
+         * so the tasks get a frame's room (the view comes a little later) */
+        if(++e_starve>=EN_STARVE)g_dec_stop=(uint8_t)(EN_LAST_LINE-4u);
+        return;
+    }
+    e_starve=0u;g_dec_stop=DEC_STOP;
     g_ppx=(int16_t)((((uint16_t *)&g_px)[1]<<6)|(((uint8_t *)&g_px)[1]>>2));   /* 1/64 cell */
     g_ppy=(int16_t)((((uint16_t *)&g_py)[1]<<6)|(((uint8_t *)&g_py)[1]>>2));
     if(g_en_vnode!=e_pnode||g_en_vhead!=e_phead){
@@ -1598,14 +1650,20 @@ static void en_tasks(void){
                 ++e_pi;
                 if(e_pi>=EN_NO)e_pi=0u;
             }
+            /* compose after every two projections even while more wait,
+             * so poses and new monsters keep coming */
+            if(e_cdirty&&!u_on&&(!i||e_pstreak>=2u)){e_cdirty=0u;e_pstreak=0u;en_compose();e_alt=1u;TASK_END(3)continue;}
             if(i){
                 was=en[e_pi].vis;
                 e_dirty[e_pi]=0u;en_project(e_pi);
                 if(was|en[e_pi].vis)e_cdirty=1u;
+                if(++e_pi>=EN_NO)e_pi=0u;  /* the next one gets the next turn */
+                ++e_pstreak;
+                if(e_pstreak&1u)continue;  /* projections first: they keep the sprites on the scenery */
+                e_alt=1u;                  /* but a think every second one */
                 TASK_END(2)
-                continue;                  /* projections first: they keep the sprites on the scenery */
+                continue;
             }
-            if(e_cdirty&&!u_on){e_cdirty=0u;en_compose();e_alt=1u;TASK_END(3)continue;}
         }
         e_alt=0u;
         i=e_ti;

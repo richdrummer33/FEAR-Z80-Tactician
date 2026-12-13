@@ -694,6 +694,12 @@ def main():
          arr("uint8_t", "fr_en_lodsel", lsel),
          "/* view column -> angle off the view's heading, 1/512 turn */",
          arr("int8_t", "fr_en_atan", atan),
+         "/* its inverse: angle off the heading a (1/512 turn, -96..96) -> view x,"
+         " [a + FR_EN_TANX_HALF] (the turn update of a projection) */",
+         "#define FR_EN_TANX_HALF 96",
+         arr("int16_t", "fr_en_tanx", [round(80 * math.tan(a / 512 * 2 * math.pi) + 79.5) for a in range(-96, 97)]),
+         "/* type t's top rung, px (it is drawn at most twice that, zoomed) */",
+         arr("uint8_t", "fr_en_ttop", [l[-1] for l, _ in built]),
          "/* forward distance f in 1/16 cell -> height px (56 units at focal 80) */",
          arr("uint16_t", "fr_en_ht", [min(65535, round(80 * REF_H / (f * sp / 16))) if f else 65535 for f in range(128)]),
          "/* quarter squares: a b = q[|a + b|] - q[|a - b|] for |a| + |b| < 512 */",
