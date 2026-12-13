@@ -911,6 +911,12 @@ typedef struct {
 } en_t;
 en_t en[EN_NO];                    /* the emulator reads these */
 static uint8_t e_dirty[EN_NO];     /* projection out of date */
+static uint8_t e_ndirty;           /* how many: with 20-odd monsters the search for the next one cost ~20 lines a frame */
+#define EN_DIRTY(i) {if(!e_dirty[i]){e_dirty[i]=1u;++e_ndirty;}}
+static uint8_t e_vis[EN_NO];       /* en[i].vis, in a byte array the compose can scan quickly */
+#define EN_TYPES (sizeof fr_en_tbase/sizeof fr_en_tbase[0])
+static uint16_t e_lb[EN_TYPES][18]; /* fr_en_tbase + lod * nrot * nfr: no multiply in the compose */
+static uint8_t e_ro[EN_TYPES][8];   /* rotation * nfr */
 uint8_t g_tic;                     /* Doom tics, mod 256 */
 static uint8_t g_tacc;
 uint8_t g_en_alert[FR_EN_ZONES];
@@ -1114,7 +1120,7 @@ static void en_fire(void){                        /* P_SpawnMissile (P_CheckMiss
     b->flags=F_ACTIVE;b->st=39u;
     b->tics=(uint8_t)(4u-(rnd()&3u));
     b->last=g_tic;
-    e_dirty[FR_EN_N+j]=1u;
+    EN_DIRTY(FR_EN_N+j)
     ++g_en_balls;
 }
 static uint8_t en_look(void){                     /* A_Look */
@@ -1194,7 +1200,7 @@ static void en_think(uint8_t i){
             --el;
         }while(el&&(E.flags&F_ACTIVE)&&!late_line());
         E.last=(uint8_t)(g_tic-el);
-        e_dirty[i]=1u;
+        EN_DIRTY(i)
     }else{
         if(el>24u)el=24u;                  /* a dormant monster: its last look is enough */
         while(el){
@@ -1204,7 +1210,7 @@ static void en_think(uint8_t i){
             en_set(st_next[E.st]);
         }
         E.last=(uint8_t)(g_tic-el);
-        if(E.st!=st||E.x!=x||E.y!=y||E.yaw!=yaw)e_dirty[i]=1u;
+        if(E.st!=st||E.x!=x||E.y!=y||E.yaw!=yaw)EN_DIRTY(i)
     }
     ecopy(o,&E);
 }
@@ -1349,6 +1355,7 @@ static const uint8_t *en_rec(uint16_t r){
 #define EN_SET 10u                   /* pairs a set (the packer's sprite limit) */
 #define EN_DRAW 5u
 #define EN_UP_CHUNK 2u               /* pairs a blank while the view decodes (~9 lines each) */
+#define EN_THINK_LAST 0x50u          /* ... and a think no later than this */
 #define EN_LAST_LINE 0x60u           /* a task starts no later (~40 lines each at most) */
 static uint8_t c_ns,c_zoom,c_obj[EN_DRAW],c_n[EN_DRAW];   /* the one wanted */
 static uint16_t c_rec[EN_DRAW];
@@ -1365,29 +1372,33 @@ static int8_t e_ls[4*EN_SET];        /* the shown sprites, 4 bytes each: x, y - 
 static uint8_t e_lh;                 /* their height, 16 or 32 */
 static void en_compose(void){
     static uint8_t ord[EN_NO],no,i,j,used,t,ls,lod,n,z;
-    static uint16_t rec,ol;
+    static uint16_t rec,ol,stride;
     static const en_t *o;
     no=0u;used=0u;z=0u;rec=0u;
-    for(i=0u,o=en;i<EN_NO;++i,++o){
-        if(!o->vis)continue;
-        ol=o->len;
+    for(i=0u;i<EN_NO;++i){
+        if(!e_vis[i])continue;
+        ol=en[i].len;
         for(j=no;j&&en[ord[j-1u]].len>ol;--j)ord[j]=ord[j-1u];
         ord[j]=i;++no;
     }
     if(no){o=en+ord[0];z=(uint8_t)(fr_en_lodsel[((uint16_t)o->type<<7)+o->h]>>7);}
     c_ns=0u;
-    for(j=0u;j<no&&c_ns<EN_DRAW;++j){
+    for(j=0u;j<no&&c_ns<EN_DRAW&&used<EN_SET;++j){
         o=en+ord[j];t=o->type;
         ls=fr_en_lodsel[((uint16_t)t<<7)+(z?(uint8_t)(o->h>>1):o->h)];
         if(ls==0xFFu)continue;
         lod=(ls&0x80u)?(uint8_t)(fr_en_tlods[t]-1u):ls;
-        for(;;){
-            rec=fr_en_tbase[t]+(uint16_t)((uint8_t)(lod*fr_en_tnrot[t]+o->rot))*fr_en_tnfr[t]+st_fr[o->st];
+        /* one rung down is one stride back: a multiply once, not a rung
+         * (with many monsters on screen the set fills and the far ones
+         * walked down every rung, ~150 lines) */
+        rec=e_lb[t][lod]+e_ro[t][o->rot]+st_fr[o->st];
+        stride=e_lb[t][1]-e_lb[t][0];
+        for(i=4u;;){                       /* 4 rungs down at most, then it is left out */
             n=*en_rec(rec);
             if(n>EN_SET)n=EN_SET;
             if((uint8_t)(used+n)<=EN_SET)break;
-            if(!lod){n=0u;break;}
-            --lod;
+            if(!lod||!--i){n=0u;break;}
+            --lod;rec-=stride;
         }
         if(!n)continue;
         c_obj[c_ns]=ord[j];c_rec[c_ns]=rec;c_n[c_ns]=n;used+=n;++c_ns;
@@ -1662,7 +1673,8 @@ static uint8_t e_ti,e_pi,e_alt,e_pstreak,e_starve,en_early;
 #endif
 #ifdef FR_EN_TEST
 volatile uint8_t g_en_tmax[5];       /* longest task, lines: ball, flip, project, compose, think */
-#define TASK_END(k) {uint8_t d=(uint8_t)(VDP_VCOUNT-v);if(d>g_en_tmax[k])g_en_tmax[k]=d;}
+volatile uint8_t g_en_lk[3];        /* last task to end past the window: kind, start, end */
+#define TASK_END(k) {uint8_t e=VDP_VCOUNT,d=(uint8_t)(e-v);if(d>g_en_tmax[k])g_en_tmax[k]=d;if(!on_window(e)){g_en_lk[0]=k;g_en_lk[1]=v;g_en_lk[2]=e;}}
 #else
 #define TASK_END(k)
 #endif
@@ -1680,7 +1692,7 @@ static void en_tasks(void){
     if(g_en_vnode!=e_pnode||g_en_vhead!=e_phead){
         e_pnode=g_en_vnode;e_phead=g_en_vhead;
         en_view();
-        memset(e_dirty,1,sizeof e_dirty);
+        memset(e_dirty,1,sizeof e_dirty);e_ndirty=EN_NO;
     }
     /* ahead of the decode: one task, the view's turn comes next */
     for(n=0u;n<(en_early?1u:4u);++n){
@@ -1695,7 +1707,7 @@ static void en_tasks(void){
         }
         if(!e_alt){
             if(e_flip){en_flip();e_cdirty=1u;e_alt=1u;TASK_END(1)continue;}
-            for(i=EN_NO;i;--i){
+            for(i=e_ndirty?EN_NO:0u;i;--i){
                 if(e_dirty[e_pi])break;
                 ++e_pi;
                 if(e_pi>=EN_NO)e_pi=0u;
@@ -1705,7 +1717,8 @@ static void en_tasks(void){
             if(e_cdirty&&!u_on&&(!i||e_pstreak>=2u)){e_cdirty=0u;e_pstreak=0u;en_compose();e_alt=1u;TASK_END(3)continue;}
             if(i){
                 was=en[e_pi].vis;
-                e_dirty[e_pi]=0u;en_project(e_pi);
+                e_dirty[e_pi]=0u;--e_ndirty;en_project(e_pi);
+                e_vis[e_pi]=en[e_pi].vis;
                 if(was|en[e_pi].vis)e_cdirty=1u;
                 if(++e_pi>=EN_NO)e_pi=0u;  /* the next one gets the next turn */
                 ++e_pstreak;
@@ -1715,6 +1728,7 @@ static void en_tasks(void){
                 continue;
             }
         }
+        if(v>=EN_THINK_LAST)break;  /* a think can take ~90 lines */
         e_alt=0u;
         i=e_ti;
         ++e_ti;
@@ -1725,13 +1739,17 @@ static void en_tasks(void){
     if(!n&&e_starve<255u)++e_starve;
 }
 static void en_init(void){
-    uint8_t c,i;
+    uint8_t c,i,k;
     en_t *o;
+    for(i=0u;i<EN_TYPES;++i){
+        for(k=0u;k<18u;++k)e_lb[i][k]=fr_en_tbase[i]+(uint16_t)k*fr_en_tnrot[i]*fr_en_tnfr[i];
+        for(k=0u;k<8u;++k)e_ro[i][k]=(uint8_t)(k*fr_en_tnfr[i]);
+    }
     for(c=0u;c<20u;++c)e_cdir[c]=(int8_t)((fr_en_atan[(uint8_t)(c<<3)+4u]+1)>>1);
     for(i=0u,o=en;i<EN_NO;++i,++o){
         memset(o,0,sizeof *o);
         o->movedir=DI_NONE;
-        e_dirty[i]=1u;
+        EN_DIRTY(i)
         if(i>=FR_EN_N){o->type=FR_EN_BALL_TYPE;o->kind=K_BALL;continue;}
         o->type=fr_en_type[i];o->kind=fr_en_tkind[o->type];
         o->x=fr_en_x0[i];o->y=fr_en_y0[i];o->yaw=fr_en_yaw0[i];

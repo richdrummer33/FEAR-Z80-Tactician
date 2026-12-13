@@ -5,7 +5,7 @@ rem   build_enemy_rom.bat [SOURCE] [BAKE_DIR_IN_WSL] [CART_MIB] [NAME]
 rem SOURCE: a Doom WAD, a folder of its lumps, the Doom_Decompiled_Advenced
 rem .rar (its "Doom 1" folder is extracted to %%TEMP%% and removed after), or
 rem a magenta-keyed sheet PNG (one sergeant). Default:
-rem assets\Doom_Decompiled_Advenced.rar. E1M1's monsters at skill 3 (set
+rem assets\Doom_Decompiled_Advenced.rar. E1M1's monsters at skill 4 (set
 rem SKILL=1..5 first for another); see build_enemy_rom.sh.
 setlocal
 chcp 65001 >nul

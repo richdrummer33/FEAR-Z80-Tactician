@@ -9,24 +9,24 @@
 #       lumps (MAPS/E1M1.wad + SPRITES/*.png + PLAYPAL, as in the
 #       Doom_Decompiled_Advenced archive), or that .rar itself (its
 #       "Doom 1" folder is extracted to a temporary folder with bsdtar or
-#       unrar): E1M1's monsters at skill $SKILL (default 3, Hurt Me
-#       Plenty), their sprites ripped from it now. Nothing taken from the
+#       unrar): E1M1's monsters at skill $SKILL (default 4, Ultra-
+#       Violence), their sprites ripped from it now. Nothing taken from the
 #       WAD is written into the repo.
 #     - a magenta-keyed sheet PNG (assets/enemies/zombie_sergeant_sheet.png):
 #       one sergeant ahead of the start, as before.
 #   BAKE_DIR: the route bake (lattice, pack/); default the route12 bake in
 #   ~/fear/FEAR-Z80-Tactician. The soup is BAKE_DIR/../e1m1_route.soup.
-# The ROM goes to tools/freeroam/out/NAME.gg (default e1m1_route12_hmp, or
+# The ROM goes to tools/freeroam/out/NAME.gg (default e1m1_route12_uv, or
 # e1m1_route12_enemy for a sheet); for a WAD, the top-down picture of where
 # the monsters stand goes next to it as NAME_monsters.png.
 set -euo pipefail
 SRC=${1:?usage: build_enemy_rom.sh SOURCE [BAKE_DIR] [CART_MIB] [NAME]}
 case "$SRC" in [A-Za-z]:\\*|[A-Za-z]:/*) SRC=$(wslpath -a "$SRC");; esac   # from the .bat
 B=${2:-$HOME/fear/FEAR-Z80-Tactician/build/meshbake/route12}; CART=${3:-512}
-SKILL=${SKILL:-3}; MAP=${MAP:-E1M1}
+SKILL=${SKILL:-4}; MAP=${MAP:-E1M1}
 case "$SRC" in
   *.png|*.PNG) KIND=sheet; NAME=${4:-e1m1_route12_enemy};;
-  *) KIND=doom; NAME=${4:-e1m1_route12_hmp};;
+  *) KIND=doom; NAME=${4:-e1m1_route12_$(case $SKILL in 1) echo itytd;; 2) echo hntr;; 3) echo hmp;; 4) echo uv;; *) echo nm;; esac)};;
 esac
 SOUP=${SOUP:-$(dirname "$B")/e1m1_route.soup}
 export GBDK=${GBDK:-$HOME/fear/FEAR-Z80-Tactician/.toolchain/gbdk}
