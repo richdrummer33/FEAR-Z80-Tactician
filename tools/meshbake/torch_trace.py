@@ -515,12 +515,17 @@ class TorchTracer:
             steps = max(steps, int(reach / (1.5 * self.o["shaft"][6])))
         te = t.clamp_max(reach)
         lo_t = torch.tensor(lo, device=self.dev); span = torch.tensor(hi, device=self.dev) - lo_t
+        # samples at the same spacing on every ray (reach / steps): a ray that
+        # ends at a near wall takes few (most do, indoors), a long one all
+        n = (te * (steps / reach)).ceil().clamp(1, steps)
         acc = torch.zeros_like(te)
-        for i in range(steps):
-            p = o + d * (te * ((i + 0.5) / steps))[:, None]
-            q = (p - lo_t) / span * 2 - 1                      # grid_sample's -1..1, (x, y, z)
-            acc += torch.nn.functional.grid_sample(g, q[None, None, None], align_corners=True,
-                                                   padding_mode="zeros")[0, 0, 0, 0]
+        for i in range(int(n.max().item())):
+            m = (n > i).nonzero()[:, 0]
+            tc = te[m] * ((i + 0.5) / n[m])
+            q = (o + d[m] * tc[:, None] - lo_t) / span * 2 - 1      # grid_sample's -1..1, (x, y, z)
+            acc[m] += torch.nn.functional.grid_sample(g, q[None, None, None], align_corners=True,
+                                                      padding_mode="zeros")[0, 0, 0, 0]
+        acc = acc / n * steps                                        # the mean, as `steps` samples give
         cosg = (d @ self.sund).clamp_min(0)
         phase = 0.35 + 0.65 * cosg ** 3                         # brighter looking toward the sun
         return (acc / steps * te / 1000.0 * k * phase)[:, None] * self.suncol
