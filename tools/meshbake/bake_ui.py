@@ -557,7 +557,8 @@ def main():
                 run.run(st, MB + ["lattice", SOUP, CFG, out])
             run.run(st, MB + ["sample", SOUP, CFG, out, "--nodes", str(o.sample_spots), "--tracer", tr])
         go("sample", do_sample, skip=None if fresh_needed else "cached")
-        go("palette", MB + ["palette", out], skip=None if fresh_needed else "cached")
+        psun = ["--sun", ",".join(str(v) for v in cfg["palette_sun"])] if cfg.get("palette_sun") else []
+        go("palette", MB + ["palette", out] + psun, skip=None if fresh_needed else "cached")
         tiles_needed = fresh_needed or not os.path.exists(os.path.join(out, "vocab.npy"))
         go("train", MB + ["train", out, "--k", str(o.tiles)], skip=None if tiles_needed else "cached")
 

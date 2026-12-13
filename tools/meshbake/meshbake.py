@@ -383,6 +383,14 @@ def palette(o):
                 r[i] = int(round(r[i].mean()))
     hi = max(range(2), key=lambda q: rgb[q].sum(1).max())
     rgb[hi][rgb[hi].sum(1).argmax()] = 15
+    if getattr(o, "sun", ""):
+        # the sun's yellow: a few pixels of the sample, so k-means drops it;
+        # it takes the place of the lighter palette's entry nearest to it
+        # (not the white)
+        sun = np.array([int(v) for v in o.sun.split(",")])
+        dist = np.abs(rgb[hi] - sun).sum(1)
+        dist[rgb[hi].sum(1).argmax()] = 99
+        rgb[hi][dist.argmin()] = sun
     for r in rgb:                      # keep entries distinct
         seen = set()
         for i in range(len(r)):
@@ -775,6 +783,7 @@ def main():
     s.add_argument("--nodes", type=int, default=48)
     s.add_argument("--tracer", default="auto", help="auto (GPU tracer if CUDA), c, torch")
     s = sub.add_parser("palette"); s.add_argument("out")
+    s.add_argument("--sun", default="", help="R,G,B (0..15): the sun's colour, kept in the lighter palette")
     s = sub.add_parser("train"); s.add_argument("out")
     s.add_argument("--k", type=int, default=384)
     s.add_argument("--views", type=int, default=1500)

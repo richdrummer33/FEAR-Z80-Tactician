@@ -43,6 +43,11 @@
  *   -linfog d0,d1,max      linear haze toward -linfogcol: 0 at d0, max at d1
  *   -sat s                 saturation of lit surfaces (1 = as is)
  *   -mip BIAS              mipmapped textures (footprint-matched level)
+ *   -shaft X0,Y0,X1,Y1,Z0,Z1,STEP,K  a grid of where sunlight comes in under a
+ *                          roof (sun visible, something solid straight up),
+ *                          for the GPU tracer's light shafts (-shaftdump
+ *                          FILE writes it, then stops; K is the GPU's)
+ *   -suncore R,G,B -bloom K,P,R,G,B   GPU tracer only (ignored here)
  *   -lcache TEXEL          precompute light per triangle on a TEXEL grid
  *   -lcfocus x,y,r         ... TEXEL out to r from (x, y), growing with
  *                          distance beyond (far light coarser)
@@ -477,6 +482,8 @@ int main(int argc, char **argv) {
     if (argc < 4) die("usage: pano_trace SOUP NODES OUTDIR [options]");
     int W = 640, H = 152, SS = 2, headings = 0;
     const char *skymats = NULL, *skyfile = NULL, *matsun = NULL, *matsat = NULL, *lcdump = NULL;
+    const char *shaftdump = NULL;
+    float sh[8] = {0};
     float planar = 0;
     float az = -20, el = 24;
     for (int i = 4; i < argc; ++i) {
@@ -504,6 +511,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(o, "-sunrange")) g_sun_range = (float)atof(v);
         else if (!strcmp(o, "-lcache")) g_lc_texel = (float)atof(v);
         else if (!strcmp(o, "-lcdump")) lcdump = v;
+        else if (!strcmp(o, "-shaftdump")) shaftdump = v;
+        else if (!strcmp(o, "-shaft")) { if (sscanf(v, "%f,%f,%f,%f,%f,%f,%f,%f", sh, sh + 1, sh + 2, sh + 3,
+                                                    sh + 4, sh + 5, sh + 6, sh + 7) < 7) die("-shaft"); }
+        else if (!strcmp(o, "-suncore") || !strcmp(o, "-bloom")) {}
         else if (!strcmp(o, "-lcfocus")) { if (sscanf(v, "%f,%f,%f", &g_lc_cx, &g_lc_cy, &g_lc_r) != 3) die("-lcfocus"); }
         else if (!strcmp(o, "-headings")) headings = atoi(v);
         else if (!strcmp(o, "-sun")) { if (sscanf(v, "%f,%f,%f", &az, &el, &g_sun_k) < 2) die("-sun"); }
@@ -561,6 +572,33 @@ int main(int argc, char **argv) {
     g_bvh = calloc(2 * g_ntri + 1, sizeof *g_bvh);
     build(0, (int)g_ntri);
     link_right();
+    if (shaftdump) {   /* "SHAFT1\0\0", f32 x0 y0 z0 step, i32 nx ny nz, u8 [nz][ny][nx]:
+                        * 1 where the sun reaches and a roof is overhead */
+        if (sh[6] <= 0) die("-shaftdump needs -shaft");
+        float st = sh[6];
+        int nx = (int)((sh[2] - sh[0]) / st) + 1, ny = (int)((sh[3] - sh[1]) / st) + 1, nz = (int)((sh[5] - sh[4]) / st) + 1;
+        uint8_t *g = calloc((size_t)nx * ny * nz, 1);
+        v3 s = V(g_sun_dir[0], g_sun_dir[1], g_sun_dir[2]), up = V(0, 0, 1);
+        long lit = 0;
+        #pragma omp parallel for schedule(dynamic, 1) reduction(+:lit)
+        for (int z = 0; z < nz; ++z)
+            for (int y = 0; y < ny; ++y)
+                for (int x = 0; x < nx; ++x) {
+                    v3 p = V(sh[0] + x * st, sh[1] + y * st, sh[4] + z * st);
+                    hit_t hh;
+                    if (!trace(p, up, 4000, &hh, 1)) continue;          /* open sky: no shaft */
+                    if (trace(p, s, g_sun_range, &hh, 1)) continue;      /* in shadow */
+                    g[((size_t)z * ny + y) * nx + x] = 1; ++lit;
+                }
+        FILE *df = fopen(shaftdump, "wb");
+        if (!df) die("-shaftdump: open");
+        fwrite("SHAFT1\0\0", 1, 8, df);
+        float h4[4] = {sh[0], sh[1], sh[4], st}; int32_t n3[3] = {nx, ny, nz};
+        fwrite(h4, 4, 4, df); fwrite(n3, 4, 3, df); fwrite(g, 1, (size_t)nx * ny * nz, df);
+        fclose(df);
+        fprintf(stderr, "shaft grid %dx%dx%d, %ld lit\n", nx, ny, nz, lit);
+        return 0;
+    }
     if (g_lc_texel > 0) lcache_build();
     if (lcdump) {   /* the light cache for the GPU tracer (meshbake/torch_trace.py), then stop:
                      * "LCACHE1\0", u32 ntri, i32 n[ntri] (0: none), then per

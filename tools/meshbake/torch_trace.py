@@ -20,6 +20,15 @@ Options read from the trace args (the rest go to the C light cache build):
   -ss -sun -sunpow -suncol -ambcol -exposure -gamma -sat -matsun -matsat
   -skymat -sky -skyv -skyyaw -skyk -sunsize -fog -fogcol -fogsky -linfog
   -linfogcol -mip -camlight -tone -lcache (required)
+GPU only (the C tracer ignores them):
+  -suncore R,G,B       the sun disc's colour (default 1.6 grey)
+  -bloom K,P,R,G,B     fake bloom: while the disc is in a view, every pixel of
+                       it gains K (d.sun)^P of that colour, by how much of the
+                       disc is seen (a wall in front of the sun dims it)
+  -shaft X0,Y0,X1,Y1,Z0,Z1,STEP,K   light shafts: the C tracer marks the grid
+                       points the sun reaches under a roof (-shaftdump); here
+                       the grid is blurred (the penumbra) and each ray gathers
+                       K per 1000 units through it, brighter toward the sun
 """
 import math
 import os
@@ -39,7 +48,8 @@ def parse_args(args):
          "exposure": 1.0, "gamma": 1.0, "sat": 1.0, "matsun": {}, "matsat": {}, "skymat": [],
          "sky": None, "skyv": [0.5, 180.0], "skyyaw": 0.0, "skyk": 1.0, "sunsize": [1.6, 0.6],
          "fogsky": 0, "linfog": [0.0, 0.0, 0.0], "linfogcol": [0.62, 0.50, 0.38], "mip": None,
-         "camlight": [0.0, 1.0, 0], "tone": [0.0, 1.0], "lcache": 0.0}
+         "camlight": [0.0, 1.0, 0], "tone": [0.0, 1.0], "lcache": 0.0,
+         "suncore": None, "bloom": None, "shaft": None}
     fl = lambda v: [float(x) for x in v.split(",")]
     i = 0
     while i < len(args):
@@ -47,7 +57,8 @@ def parse_args(args):
         i += 2
         if k in ("sun",):
             s = fl(v); o["sun"] = s + o["sun"][len(s):]
-        elif k in ("suncol", "ambcol", "fogcol", "linfogcol", "fog", "skyv", "sunsize", "linfog", "tone"):
+        elif k in ("suncol", "ambcol", "fogcol", "linfogcol", "fog", "skyv", "sunsize", "linfog", "tone",
+                   "suncore", "bloom", "shaft"):
             o[k] = fl(v)
         elif k == "camlight":
             a = v.split(","); o[k] = [float(a[0]), float(a[1]), int(a[2])]
@@ -80,6 +91,21 @@ def read_soup(path):
     t = np.frombuffer(b, np.dtype([("p", "<f4", 9), ("uv", "<f4", 6), ("m", "<u4")]), ntri, off)
     m = np.minimum(t["m"].astype(np.int64), nmat - 1)
     return mats, t["p"].reshape(-1, 3, 3).copy(), t["uv"].reshape(-1, 6).copy(), m
+
+
+def read_shaft(path, device, blur=1):
+    """-shaftdump's grid, blurred (box 3, `blur` times: a soft edge of about
+    a step each side, the penumbra), as a (1,1,nz,ny,nx) tensor for grid_sample,
+    and the world box it spans."""
+    b = open(path, "rb").read()
+    assert b[:8] == b"SHAFT1\0\0"
+    x0, y0, z0, st = struct.unpack_from("<4f", b, 8)
+    nx, ny, nz = struct.unpack_from("<3i", b, 24)
+    g = np.frombuffer(b, np.uint8, nx * ny * nz, 36).reshape(nz, ny, nx).astype(np.float32)
+    t = torch.as_tensor(g, device=device)[None, None]
+    for _ in range(blur):
+        t = torch.nn.functional.avg_pool3d(t, 3, 1, 1, count_include_pad=False)
+    return t, (x0, y0, z0), (x0 + (nx - 1) * st, y0 + (ny - 1) * st, z0 + (nz - 1) * st)
 
 
 def read_lcache(path, ntri):
@@ -132,6 +158,12 @@ class TorchTracer:
             subprocess.check_call([c_tracer, soup, nodes, td] + list(trace_args) + ["-lcdump", lc],
                                   stderr=subprocess.DEVNULL)
             lcn, lco, lcd = read_lcache(lc, ntri)
+            self.shaft = None
+            if o["shaft"]:
+                sf = os.path.join(td, "shaft.bin")
+                subprocess.check_call([c_tracer, soup, nodes, td] + list(trace_args) + ["-shaftdump", sf],
+                                      stderr=subprocess.DEVNULL)
+                self.shaft = read_shaft(sf, device)
         f32 = lambda a: torch.as_tensor(np.array(a), dtype=torch.float32, device=dev)
         i64 = lambda a: torch.as_tensor(np.array(a), dtype=torch.int64, device=dev)
         self.ntri = ntri
@@ -174,6 +206,8 @@ class TorchTracer:
         az, el, self.sunk = (math.radians(o["sun"][0]), math.radians(o["sun"][1]), o["sun"][2])
         self.sund = f32([math.cos(el) * math.cos(az), -math.cos(el) * math.sin(az), math.sin(el)])
         self.suncol, self.ambcol = f32(o["suncol"]), f32(o["ambcol"])
+        if o["suncore"]:
+            self.suncore = f32(o["suncore"])
         self.fogcol, self.lfcol = f32(o["fogcol"]), f32(o["linfogcol"])
         self.skyimg = None
         if o["sky"]:
@@ -308,8 +342,28 @@ class TorchTracer:
         cs = math.cos(math.radians(o["sunsize"][0]))
         gp = g.clamp_min(0)
         glow = torch.where(g > 0, o["sunsize"][1] * (gp ** 600 + 0.35 * gp ** 40), torch.zeros_like(g))
-        c = c + glow[:, None] * self.suncol
-        return torch.where((g >= cs)[:, None], torch.full_like(c, 1.6), c)
+        gcol = self.suncol if o["bloom"] is None else torch.tensor(o["bloom"][2:5], device=self.dev)
+        c = c + glow[:, None] * gcol           # the halo in the bloom's colour, when there is one
+        core = torch.full_like(c, 1.6) if o["suncore"] is None else self.suncore.expand_as(c)
+        return torch.where((g >= cs)[:, None], core, c)
+
+    def _bloom(self, c, d, tri):
+        """Fake bloom: a soft glow of the sun's colour over every pixel of a
+        heading whose view holds the sun disc, scaled by how much of the disc
+        shows (so a wall or window frame in front dims it)."""
+        k, pw = self.o["bloom"][:2]
+        col = torch.tensor(self.o["bloom"][2:5], device=self.dev)
+        NH, n = self.NH, len(c) // self.NH
+        g = d @ self.sund
+        sky = (tri < 0) | self.msky[self.M[tri.clamp_min(0)]]
+        disc = sky & (g >= math.cos(math.radians(self.o["sunsize"][0])))
+        r = math.radians(self.o["sunsize"][0]) * self.F * self.SS      # disc radius in samples
+        full = max(1.0, PI * r * r)
+        frac = (disc.view(NH, n).sum(1).float() / full).clamp_max(1)
+        if not bool((frac > 0).any()):
+            return c
+        w = frac[:, None].expand(NH, n).reshape(-1) * k * g.clamp_min(0) ** pw
+        return c + w[:, None] * col
 
     def _camlight(self, t):
         near, lo, bands = self.o["camlight"]
@@ -336,6 +390,7 @@ class TorchTracer:
     def _shade(self, o, d, tri):
         """Linear colour per sample (n,3), as pano_trace.c shade()."""
         out = torch.empty((len(d), 3), device=self.dev)
+        dall = d
         miss = tri < 0
         trc = tri.clamp_min(0)
         m = self.M[trc]
@@ -402,7 +457,28 @@ class TorchTracer:
         y = 0.299 * c[:, 0] + 0.587 * c[:, 1] + 0.114 * c[:, 2]
         c = y[:, None] + (c - y[:, None]) * sat[:, None]
         out[sel] = torch.where((t >= fmax)[:, None], fogc, c)   # past the fog: fog only
+        if self.shaft is not None:
+            tt = torch.full((len(out),), 1e9, device=self.dev)
+            tt[sel] = t
+            out += self._shafts(o, dall, tt)
         return out
+
+    def _shafts(self, o, d, t, steps=24, reach=1400.0):
+        """Sunlight scattered toward the eye along each ray (to its hit or
+        `reach`) where the shaft grid says the sun gets in."""
+        g, lo, hi = self.shaft
+        k = self.o["shaft"][7] if len(self.o["shaft"]) > 7 else 0.3
+        te = t.clamp_max(reach)
+        lo_t = torch.tensor(lo, device=self.dev); span = torch.tensor(hi, device=self.dev) - lo_t
+        acc = torch.zeros_like(te)
+        for i in range(steps):
+            p = o + d * (te * ((i + 0.5) / steps))[:, None]
+            q = (p - lo_t) / span * 2 - 1                      # grid_sample's -1..1, (x, y, z)
+            acc += torch.nn.functional.grid_sample(g, q[None, None, None], align_corners=True,
+                                                   padding_mode="zeros")[0, 0, 0, 0]
+        cosg = (d @ self.sund).clamp_min(0)
+        phase = 0.35 + 0.65 * cosg ** 3                         # brighter looking toward the sun
+        return (acc / steps * te / 1000.0 * k * phase)[:, None] * self.suncol
 
     @torch.no_grad()
     def node(self, x, y, z):
@@ -418,6 +494,8 @@ class TorchTracer:
         step = 1 << 21
         for a in range(0, len(idx), step):
             c[a:a + step] = self._shade(o, d[a:a + step], tri[a:a + step])
+        if self.o["bloom"]:
+            c = self._bloom(c, d, tri)
         c = c.reshape(NH, self.H, S, self.W, S, 3).mean((2, 4))
         return (self._tone(c) * 255 + 0.5).floor().to(torch.uint8)
 

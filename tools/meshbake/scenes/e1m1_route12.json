@@ -1,5 +1,5 @@
 {
- "comment": "Doom E1M1 (vrchris, CC-BY-4.0), the main route on a 12-unit grid (1.8x the spots of e1m1_route.json) for finer movement: same doors, nukage and look. The ROM moves with momentum and bobs (pack_persp.py --momentum --bob); about 445 MiB, a 512 MiB cart.",
+ "comment": "Doom E1M1 (vrchris, CC-BY-4.0), the main route on a 12-unit grid (1.8x the spots of e1m1_route.json) for finer movement: same doors, nukage and look. The ROM moves with momentum and bobs (pack_persp.py --momentum --bob); about 445 MiB, a 512 MiB cart. The sun is a yellow disc with a fake bloom, and sunlight through the windows makes faint light shafts (GPU tracer only: -suncore, -bloom, -shaft).",
  "gltf_soup_args": [
   "--ambient",
   "0.8",
@@ -66,7 +66,13 @@
   "-matsun",
   "23:2.3",
   "-matsat",
-  "23:0.95"
+  "23:0.95",
+  "-suncore",
+  "1.5,1.2,0.4",
+  "-bloom",
+  "0.4,16,1.0,0.7,0.2",
+  "-shaft",
+  "-3808,2048,768,4864,-24,264,16,1.6"
  ],
  "sky_image": "sky_mountains.png",
  "nowalk_materials": [
@@ -77,5 +83,10 @@
   "--at=-1544,2496",
   "--at=-3008,4024",
   "--at=-3008,4640"
+ ],
+ "palette_sun": [
+  15,
+  13,
+  5
  ]
 }
