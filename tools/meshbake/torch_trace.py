@@ -25,6 +25,9 @@ GPU only (the C tracer ignores them):
   -bloom K,P,R,G,B     fake bloom: while the disc is in a view, every pixel of
                        it gains K (d.sun)^P of that colour, by how much of the
                        disc is seen (a wall in front of the sun dims it)
+  -suntint K,P         the sky around the sun takes the bloom's colour:
+                       times (1 - w) + w colour, w = K (d.sun)^P (else the
+                       bright sky there is white and the sun reads white)
   -shaft X0,Y0,X1,Y1,Z0,Z1,STEP,K   light shafts: the C tracer marks the grid
                        points the sun reaches under a roof (-shaftdump); here
                        the grid is blurred (the penumbra) and each ray gathers
@@ -49,7 +52,7 @@ def parse_args(args):
          "sky": None, "skyv": [0.5, 180.0], "skyyaw": 0.0, "skyk": 1.0, "sunsize": [1.6, 0.6],
          "fogsky": 0, "linfog": [0.0, 0.0, 0.0], "linfogcol": [0.62, 0.50, 0.38], "mip": None,
          "camlight": [0.0, 1.0, 0], "tone": [0.0, 1.0], "lcache": 0.0,
-         "suncore": None, "bloom": None, "shaft": None}
+         "suncore": None, "bloom": None, "shaft": None, "suntint": None}
     fl = lambda v: [float(x) for x in v.split(",")]
     i = 0
     while i < len(args):
@@ -58,7 +61,7 @@ def parse_args(args):
         if k in ("sun",):
             s = fl(v); o["sun"] = s + o["sun"][len(s):]
         elif k in ("suncol", "ambcol", "fogcol", "linfogcol", "fog", "skyv", "sunsize", "linfog", "tone",
-                   "suncore", "bloom", "shaft"):
+                   "suncore", "bloom", "shaft", "suntint"):
             o[k] = fl(v)
         elif k == "camlight":
             a = v.split(","); o[k] = [float(a[0]), float(a[1]), int(a[2])]
@@ -343,6 +346,9 @@ class TorchTracer:
         gp = g.clamp_min(0)
         glow = torch.where(g > 0, o["sunsize"][1] * (gp ** 600 + 0.35 * gp ** 40), torch.zeros_like(g))
         gcol = self.suncol if o["bloom"] is None else torch.tensor(o["bloom"][2:5], device=self.dev)
+        if o["suntint"] and o["bloom"]:
+            w = (o["suntint"][0] * gp ** o["suntint"][1]).clamp_max(1)[:, None]
+            c = c * (1 - w + w * gcol)
         c = c + glow[:, None] * gcol           # the halo in the bloom's colour, when there is one
         core = torch.full_like(c, 1.6) if o["suncore"] is None else self.suncore.expand_as(c)
         return torch.where((g >= cs)[:, None], core, c)

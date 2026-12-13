@@ -1812,7 +1812,33 @@ static void hud_sat(uint8_t scroll,int8_t vscroll){
     vram_addr(0x3F80u);g_vo_n=(uint8_t)(hud_k<<1);vdp_out(g_sat_xs);
 }
 #endif
+/* every shown monster's SAT entries (statics: en_blank's locals live on
+ * the stack, which SDCC makes ~4x slower) */
 static en_t *e_so;
+static int16_t b_ax,b_ay;            /* SAT x of view x 0; y offset */
+static void en_sat_all(void){
+    static uint8_t k,s;
+    for(k=0u,s=e_sat0;k<s_ns;++k){
+        e_so=s_op[s];
+        if(e_so->vis){
+#if EN_FOG
+            if(e_so->len>=EN_FOG_NEAR){
+                uint8_t ph=(uint8_t)(e_fc+s_obj[s]);
+                if(e_so->len>=EN_FOG_FAR?(ph&1u):!(ph&3u))goto next;
+            }
+#endif
+            g_sat_vx=e_so->px;
+            g_sat_ax=b_ax+e_so->sx;
+            g_sat_ay=b_ay+e_so->vyf;
+            g_sat_cm=e_so->cm;
+            g_sat_ls=e_ls+((uint8_t)(s_first[s]<<2));
+            g_sat_n=s_n[s];
+            en_sat();
+        }
+next:
+        if(++s>=s_ns)s=0u;
+    }
+}
 static void en_blank(uint8_t may_upload,uint8_t scroll,int8_t vscroll){
     const uint8_t *p;
     uint8_t n,k,z,v,s;
@@ -1855,13 +1881,14 @@ static void en_blank(uint8_t may_upload,uint8_t scroll,int8_t vscroll){
     /* the view turned since a monster's projection: move it across by
      * its bearing (the full projection, round robin, catches up on the
      * rest); the wall columns stay with it */
-    if(g_en_vhead!=e_bvh){
+    v=VDP_VCOUNT;
+    if(g_en_vhead!=e_bvh&&v>=BLANK_LINE&&v<0xE0u){   /* not after a name write: next blank */
         uint8_t vh=g_en_vhead;
         en_t *w;
         int16_t rel;
         e_bvh=vh;
         for(s=0u;s<s_ns;++s){
-            w=en+s_obj[s];
+            w=s_op[s];
             if(!w->vis||w->pvh==vh)continue;
             rel=(int16_t)((w->bear-((uint16_t)vh<<FR_HEADING_SHIFT))&511u);
             if(rel>=256)rel-=512;
@@ -1890,23 +1917,8 @@ static void en_blank(uint8_t may_upload,uint8_t scroll,int8_t vscroll){
      * monsters a view behind for a frame, not black lines at the top) */
     v=VDP_VCOUNT;
     if(v<BLANK_LINE||v>=0xE8u)goto done_old;
-    for(k=0u,s=e_sat0;k<s_ns;++k,s=(uint8_t)(s+1u>=s_ns?0u:s+1u)){
-        e_so=s_op[s];
-        if(!e_so->vis)continue;
-#if EN_FOG
-        if(e_so->len>=EN_FOG_NEAR){
-            uint8_t ph=(uint8_t)(e_fc+s_obj[s]);
-            if(e_so->len>=EN_FOG_FAR?(ph&1u):!(ph&3u))continue;
-        }
-#endif
-        g_sat_vx=e_so->px;
-        g_sat_ax=48+e_so->sx+(int8_t)scroll;
-        g_sat_ay=e_so->vyf-vscroll+(int16_t)e_lh;
-        g_sat_cm=e_so->cm;
-        g_sat_ls=e_ls+((uint8_t)(s_first[s]<<2));
-        g_sat_n=s_n[s];
-        en_sat();
-    }
+    b_ax=(int16_t)(48+(int8_t)scroll);b_ay=(int16_t)e_lh-vscroll;
+    en_sat_all();
 done:
     k=g_sat_k;
     g_sat_ys[k]=0xD0u;

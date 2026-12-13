@@ -47,7 +47,7 @@
  *                          roof (sun visible, something solid straight up),
  *                          for the GPU tracer's light shafts (-shaftdump
  *                          FILE writes it, then stops; K is the GPU's)
- *   -suncore R,G,B -bloom K,P,R,G,B   GPU tracer only (ignored here)
+ *   -suncore R,G,B -bloom K,P,R,G,B -suntint K,P   GPU tracer only (ignored here)
  *   -lcache TEXEL          precompute light per triangle on a TEXEL grid
  *   -lcfocus x,y,r         ... TEXEL out to r from (x, y), growing with
  *                          distance beyond (far light coarser)
@@ -514,7 +514,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(o, "-shaftdump")) shaftdump = v;
         else if (!strcmp(o, "-shaft")) { if (sscanf(v, "%f,%f,%f,%f,%f,%f,%f,%f", sh, sh + 1, sh + 2, sh + 3,
                                                     sh + 4, sh + 5, sh + 6, sh + 7) < 7) die("-shaft"); }
-        else if (!strcmp(o, "-suncore") || !strcmp(o, "-bloom")) {}
+        else if (!strcmp(o, "-suncore") || !strcmp(o, "-bloom") || !strcmp(o, "-suntint")) {}
         else if (!strcmp(o, "-lcfocus")) { if (sscanf(v, "%f,%f,%f", &g_lc_cx, &g_lc_cy, &g_lc_r) != 3) die("-lcfocus"); }
         else if (!strcmp(o, "-headings")) headings = atoi(v);
         else if (!strcmp(o, "-sun")) { if (sscanf(v, "%f,%f,%f", &az, &el, &g_sun_k) < 2) die("-sun"); }
