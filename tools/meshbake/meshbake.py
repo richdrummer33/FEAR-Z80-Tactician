@@ -600,6 +600,65 @@ class PairSnap:
         return wa, wb, e1.mean(1), np.where(use, ep, e1).mean(1), use.sum(1)
 
 
+def view_hash(img):
+    """64-bit hash of a rendered view's pixels."""
+    import hashlib
+    return int.from_bytes(hashlib.blake2b(np.ascontiguousarray(img).tobytes(), digest_size=8).digest(), "little")
+
+
+def tileset_key(out, gain, max_b):
+    """What a view's tile fit depends on besides its pixels."""
+    import hashlib
+    h = hashlib.sha1()
+    for f in ("vocab.npy", "palettes.json"):
+        h.update(open(os.path.join(out, f), "rb").read())
+    h.update(("%r %r" % (gain, max_b)).encode())
+    return h.hexdigest()
+
+
+class BakeCache:
+    """The tile fit of every view of the last complete bake (OUT/cache),
+    looked up by the view's pixels: a view that renders the same as one
+    then (same tile set) takes its fit, not a new one. Changing the sun,
+    say, re-fits only the views it changed."""
+
+    def __init__(self, out, key):
+        self.dir = os.path.join(out, "cache")
+        self.key, self.hit = key, 0
+        self.ok = False
+        m = os.path.join(self.dir, "meta.json")
+        if os.path.exists(m) and json.load(open(m)).get("tileset") == key:
+            H = np.load(os.path.join(self.dir, "hashes.npy"))
+            self.order = np.argsort(H, kind="stable")
+            self.sh = H[self.order]
+            self.LA = np.load(os.path.join(self.dir, "layouts.npy"), mmap_mode="r")
+            self.LB = np.load(os.path.join(self.dir, "layouts_b.npy"), mmap_mode="r")
+            self.ST = np.load(os.path.join(self.dir, "bake_stats.npy"))
+            self.ok = True
+
+    def get(self, h):
+        if not self.ok:
+            return None
+        i = np.searchsorted(self.sh, np.uint64(h))
+        if i < len(self.sh) and self.sh[i] == np.uint64(h):
+            j = self.order[i]
+            self.hit += 1
+            return self.LA[j], self.LB[j], self.ST[j]
+        return None
+
+    @staticmethod
+    def save(out, key, LA, LB, ST, H):
+        d = os.path.join(out, "cache")
+        os.makedirs(d, exist_ok=True)
+        m = os.path.join(d, "meta.json")
+        if os.path.exists(m):
+            os.remove(m)                         # half-written arrays are never taken
+        for name, a in (("layouts.npy", LA), ("layouts_b.npy", LB), ("bake_stats.npy", ST), ("hashes.npy", H)):
+            np.save(os.path.join(d, name + ".tmp.npy"), np.asarray(a))
+            os.replace(os.path.join(d, name + ".tmp.npy"), os.path.join(d, name))
+        json.dump({"tileset": key, "views": int(len(H))}, open(m, "w"))
+
+
 def bake(o):
     cfg = load_cfg(o.cfg)
     nodes = load_nodes(o.out)
@@ -609,6 +668,7 @@ def bake(o):
     print("pair-snap on", dev if dev is not None else "cpu (numpy)", flush=True)
     ps = PairSnap(o.out, o.gain, o.max_b, dev)
     pa, pb = os.path.join(o.out, "layouts.npy"), os.path.join(o.out, "layouts_b.npy")
+    ph = os.path.join(o.out, "view_hash.npy")
     prog = os.path.join(o.out, "bake_progress.json")
     done = 0
     if os.path.exists(prog) and os.path.exists(pa):
@@ -620,6 +680,14 @@ def bake(o):
         LA = np.lib.format.open_memmap(pa, mode="w+", dtype=np.uint16, shape=(nv, 360))
         LB = np.lib.format.open_memmap(pb, mode="w+", dtype=np.uint16, shape=(nv, 360))
         ST = np.zeros((nv, 3), np.float32)
+    if os.path.exists(ph) and done:
+        H = np.lib.format.open_memmap(ph, mode="r+")
+    else:
+        H = np.lib.format.open_memmap(ph, mode="w+", dtype=np.uint64, shape=(nv,))
+    key = tileset_key(o.out, o.gain, o.max_b)
+    cache = BakeCache(o.out, key) if not o.no_cache else None
+    if cache is not None:
+        print("bake cache: %s" % ("%d views" % len(cache.sh) if cache.ok else "none for this tile set"), flush=True)
     todo = nodes[done:]
     if o.limit:
         todo = todo[:o.limit]
@@ -652,19 +720,27 @@ def bake(o):
             t0 = time.time()
         if v in keep_truth:
             Image.fromarray(img).save(os.path.join(tdir, "view-%07d.png" % v))
-        batch.append(img)
-        bid.append(v)
+        hv = view_hash(img)
+        H[v] = hv
+        got = cache.get(hv) if cache is not None else None
+        if got is not None:
+            LA[v], LB[v], ST[v] = got
+        else:
+            batch.append(img)
+            bid.append(v)
         if len(batch) >= o.batch:
             flush()
         if h == hd - 1:
             nd += 1
             el = time.time() - t0
             rate = (nd - done) * hd / max(el, 1e-6)
-            report(nd, len(nodes), "spot %d / %d  ·  %.0f views/s" % (nd, len(nodes), rate))
+            report(nd, len(nodes), "spot %d / %d  ·  %.0f views/s%s" % (
+                nd, len(nodes), rate, "  ·  %d from the cache" % cache.hit if cache is not None and cache.ok else ""))
             if nd % 25 == 0 or nd == len(nodes):
                 flush()
                 LA.flush()
                 LB.flush()
+                H.flush()
                 np.save(os.path.join(o.out, "bake_stats.npy"), ST)
                 json.dump({"nodes_done": nd}, open(prog, "w"))
                 el = time.time() - t0
@@ -674,14 +750,19 @@ def bake(o):
     flush()
     LA.flush()
     LB.flush()
+    H.flush()
     np.save(os.path.join(o.out, "bake_stats.npy"), ST)
     json.dump({"nodes_done": nd}, open(prog, "w"))
+    if nd == len(nodes) and not o.no_cache:
+        step("saving the bake cache")
+        BakeCache.save(o.out, key, LA, LB, ST, H)
     if nd == len(nodes):
         rep = {"views": nv, "k": ps.K, "gain": o.gain, "max_b": o.max_b,
                "single_err_per_px": float(ST[:, 0].mean()), "dither_err_per_px": float(ST[:, 1].mean()),
                "b_cells": {"mean": float(ST[:, 2].mean()), "p95": int(np.percentile(ST[:, 2], 95)),
                            "max": int(ST[:, 2].max())},
-               "bake_seconds": round(time.time() - t0, 1)}
+               "bake_seconds": round(time.time() - t0, 1),
+               "from_cache": cache.hit if cache is not None else 0}
         json.dump(rep, open(os.path.join(o.out, "pairsnap.json"), "w"), indent=1)
         print(json.dumps(rep))
 
@@ -796,6 +877,8 @@ def main():
     s.add_argument("--batch", type=int, default=64)
     s.add_argument("--limit", type=int, default=0, help="nodes this run (0 = all left)")
     s.add_argument("--keep-truth", type=int, nargs="*", help="view ids whose truth PNG to keep")
+    s.add_argument("--no-cache", action="store_true",
+                   help="neither take tile fits from OUT/cache nor save this bake's there")
     s.add_argument("--device", default="auto", help="pair-snap on: auto (CUDA if torch sees one), cpu, cuda, cuda:N")
     s.add_argument("--tracer", default="auto", help="views from: auto (GPU tracer if CUDA), c, torch, cuda:N")
     s = sub.add_parser("trim-b"); s.add_argument("out"); s.add_argument("--max-b", type=int, default=64)
