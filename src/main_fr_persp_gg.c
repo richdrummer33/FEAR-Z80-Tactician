@@ -155,6 +155,9 @@ volatile int32_t g_fr_px, g_fr_py;  /* position, 16.16 lattice units */
 volatile uint8_t g_fr_sprint;   /* 1 while sprint is toggled on */
 volatile uint16_t g_fr_yaw;      /* heading, 1/128 of a 1/512 turn */
 volatile uint8_t g_fr_wend;      /* V counter after the last name write */
+#ifdef FR_EN_TEST
+volatile uint8_t g_fr_tx[2];
+#endif
 volatile uint8_t g_fr_t[4];      /* V counter: work start, after move, after decode */
 volatile uint8_t g_fr_phase;     /* dither: name table on screen, 0 = A, 1 = B */
 volatile uint8_t g_fr_step;      /* step: 0 none, else sub-height 1..4 */
@@ -185,7 +188,7 @@ uint8_t g_dec_mode;
 #else
 #define DEC_STOP 0xA0
 #endif
-uint8_t g_dec_stop=DEC_STOP;   /* the display-phase stop line (the enemies lower it at times) */
+uint8_t g_dec_stop=DEC_STOP;   /* the display-phase stop line */
 uint8_t g_dec_done;
 uint8_t g_dend_hi=0xDAu;   /* decode buffer end, high byte (start + 720) */
 uint8_t g_wbuf_hi=0xD8u;   /* fr_write / fr_patch buffer, high byte */
@@ -506,7 +509,19 @@ static void set_r2(uint8_t v){
 
 /* --- data ----------------------------------------------------------------- */
 static uint16_t node_at(uint16_t gx,uint16_t gy){
-#if FR_CELLS32
+#if FR_CELLS32 && defined(FR_EN_ROW_BANK)
+    /* the enemies' grid row table (bank, index of the row's start): no
+     * 32-bit multiply. The loop below costs ~12 lines, and pushing into a
+     * wall calls this three times a frame. */
+    const uint16_t *r;
+    uint16_t bank,i;
+    map2((uint16_t)(FR_EN_ROW_BANK+(gy>>12)));
+    r=(const uint16_t *)(0x8000u+((gy&4095u)<<2));
+    bank=r[0];i=r[1]+gx;
+    bank+=i>>13;
+    map2((uint16_t)(FR_TABLE_BANK+bank));
+    return *(const uint16_t *)(0x8000u+((i&0x1FFFu)<<1));
+#elif FR_CELLS32
     /* a grid over 65535 cells: gy * FR_NX by shift-and-add (GBDK links no
      * 16 x 16 -> 32 multiply) */
     uint32_t i=gx,m=FR_NX;
@@ -550,7 +565,10 @@ static int16_t g_vf,g_vs,g_vw;      /* forward, strafe, turn speeds */
 static uint16_t g_gx,g_gy;         /* 16-bit: a route grid can pass 255 a side */
 static uint16_t g_want;             /* node at the player's position */
 #if FR_MOMENTUM
-static int32_t g_mx,g_my;           /* momentum: 16.16 lattice units a frame, world axes */
+/* momentum: half of 16.16 lattice units a frame, world axes. Half, so it
+ * fits 16 bits (sprint tops out near 40000 whole) and the Z80 does no
+ * 32-bit shifts for the friction: those cost ~50 lines a frame. */
+static int16_t g_mx,g_my;
 #endif
 
 static int16_t ease(int16_t v,int8_t dir,int16_t vmax,int16_t acc){
@@ -559,9 +577,22 @@ static int16_t ease(int16_t v,int8_t dir,int16_t vmax,int16_t acc){
     return v;
 }
 static int16_t round_hi(int32_t v){
-    v+=0x8000;
-    return ((int16_t *)&v)[1];
+    int16_t r=(int16_t)(v>>16);           /* byte moves, no 32-bit add */
+    if((uint16_t)v&0x8000u)++r;
+    return r;
 }
+#if FR_ENEMY
+/* a x b by quarter squares (|a|, |b| < 128): SDCC's 16-bit multiply costs
+ * ~450 cycles, this ~100 */
+static int16_t mul8(int8_t a,int8_t b){
+    int16_t p=(int16_t)a+b,m=(int16_t)a-b;
+    if(p<0)p=-p;
+    if(m<0)m=-m;
+    return (int16_t)(fr_en_qsq[p]-fr_en_qsq[m]);
+}
+#else
+#define mul8(a,b) ((int16_t)((int16_t)(a)*(b)))
+#endif
 static uint16_t walkable(int32_t x,int32_t y,uint16_t *gx,uint16_t *gy){
     int16_t rx=round_hi(x),ry=round_hi(y);
     if(rx<0||ry<0||rx>=(int16_t)FR_NX||ry>=(int16_t)FR_NY)return NONE;
@@ -649,13 +680,17 @@ static void move(uint8_t keys){
      * frames. Turning doesn't swing the momentum round with the view. */
     g_mx-=g_mx>>FR_FRIC_SHIFT;
     g_my-=g_my>>FR_FRIC_SHIFT;
-    g_mx+=((int32_t)(int16_t)(tf*c-ts*s)<<1)>>FR_FRIC_SHIFT;
-    g_my+=((int32_t)(int16_t)(tf*s+ts*c)<<1)>>FR_FRIC_SHIFT;
-    if(!tf&&!ts){                   /* the last crawl: stop */
-        if(g_mx<256&&g_mx>-256)g_mx=0;
-        if(g_my<256&&g_my>-256)g_my=0;
+    {
+        /* speeds fit a signed byte (92 sprinting), sin is one: 8 x 8 */
+        int8_t f8=(int8_t)tf,s8=(int8_t)ts;
+        g_mx+=(int16_t)(mul8(f8,c)-mul8(s8,s))>>FR_FRIC_SHIFT;
+        g_my+=(int16_t)(mul8(f8,s)+mul8(s8,c))>>FR_FRIC_SHIFT;
     }
-    dx=g_mx;dy=g_my;
+    if(!tf&&!ts){                   /* the last crawl: stop */
+        if(g_mx<128&&g_mx>-128)g_mx=0;
+        if(g_my<128&&g_my>-128)g_my=0;
+    }
+    dx=(int32_t)g_mx<<1;dy=(int32_t)g_my<<1;
 #else
     dx=(int32_t)(int16_t)(g_vf*c-g_vs*s)<<1;
     dy=(int32_t)(int16_t)(g_vf*s+g_vs*c)<<1;
@@ -760,10 +795,11 @@ static void blend_partner(void){
 static uint16_t g_bob_ph;
 static int8_t g_bob_v;
 static void bob(void){
-    uint32_t ax=(uint32_t)(g_mx<0?-g_mx:g_mx),ay=(uint32_t)(g_my<0?-g_my:g_my);
-    uint32_t sp=ax>ay?ax+(ay>>1):ay+(ax>>1);           /* ~|momentum|, 16.16 */
-    uint16_t q=(uint16_t)(sp>>8),amp;                  /* Q8, as FR_FWD */
-    amp=q>=(uint16_t)FR_FWD?(uint16_t)FR_BOB_PX16:(uint16_t)((uint16_t)(FR_BOB_PX16*q)/(uint16_t)FR_FWD);
+    uint16_t ax=(uint16_t)(g_mx<0?-g_mx:g_mx),ay=(uint16_t)(g_my<0?-g_my:g_my);
+    uint16_t sp=ax>ay?ax+(ay>>1):ay+(ax>>1);           /* ~|momentum|, half 16.16 */
+    uint16_t q=sp>>7,amp;                              /* Q8, as FR_FWD */
+    /* FR_BOB_PX16 * q / FR_FWD as a multiply (no divide on the Z80) */
+    amp=q>=(uint16_t)FR_FWD?(uint16_t)FR_BOB_PX16:(uint16_t)((q*(uint16_t)((FR_BOB_PX16*256L+FR_FWD/2)/FR_FWD))>>8);
     if(!amp){g_bob_ph=0u;g_bob_v=0;return;}
     g_bob_ph=(uint16_t)((g_bob_ph+FR_BOB_RATE)&511u);
     g_bob_v=(int8_t)(((int16_t)amp*fr_sin[g_bob_ph]+1024)>>11);   /* /16 px, /128 sin, rounded */
@@ -1023,7 +1059,7 @@ static uint8_t en_trywalk(uint8_t d){
     E.movecount=(int8_t)(rnd()&15u);
     return 1u;
 }
-#define EN_THINK_STOP 0x80u     /* no new state past this line: the rest waits */
+#define EN_THINK_STOP 0x6Cu     /* no new state past this line: the rest waits (a state can take ~50 lines) */
 static uint8_t late_line(void){
     uint8_t v=VDP_VCOUNT;
     return (uint8_t)(v>=EN_THINK_STOP&&v<BLANK_LINE);
@@ -1620,8 +1656,10 @@ static void en_blank(uint8_t may_upload,uint8_t scroll,int8_t vscroll){
  * most 4 a frame: fireballs in flight (every frame), then alternately a
  * monster's think (round robin) and the drawing's work (show an upload,
  * project a changed monster, compose). */
-static uint8_t e_ti,e_pi,e_alt,e_pstreak,e_starve;
-#define EN_STARVE 4u                 /* frames with no task before the decode makes room */
+static uint8_t e_ti,e_pi,e_alt,e_pstreak,e_starve,en_early;
+#ifndef EN_STARVE
+#define EN_STARVE 1u                 /* frames with no task before the tasks go first */
+#endif
 #ifdef FR_EN_TEST
 volatile uint8_t g_en_tmax[5];       /* longest task, lines: ball, flip, project, compose, think */
 #define TASK_END(k) {uint8_t d=(uint8_t)(VDP_VCOUNT-v);if(d>g_en_tmax[k])g_en_tmax[k]=d;}
@@ -1633,15 +1671,10 @@ static void en_tasks(void){
     g_tacc+=35u;                       /* 35 tics in 60 frames */
     if(g_tacc>=60u){g_tacc-=60u;++g_tic;}
     v=VDP_VCOUNT;
-    if(!on_window(v)||v>=EN_LAST_LINE){
-        /* the view had it all. Moving and turning at once can keep it so
-         * for long, and the monsters must not stand still on the screen:
-         * after EN_STARVE such frames the view's decode stops early once,
-         * so the tasks get a frame's room (the view comes a little later) */
-        if(++e_starve>=EN_STARVE)g_dec_stop=(uint8_t)(EN_LAST_LINE-4u);
-        return;
-    }
-    e_starve=0u;g_dec_stop=DEC_STOP;
+    /* the view had it all: while you move it nearly always does (a new
+     * view every few frames, each a few frames to decode), so after
+     * EN_STARVE such frames the main loop calls this before the decode */
+    if(!on_window(v)||v>=EN_LAST_LINE){if(e_starve<255u)++e_starve;return;}
     g_ppx=(int16_t)((((uint16_t *)&g_px)[1]<<6)|(((uint8_t *)&g_px)[1]>>2));   /* 1/64 cell */
     g_ppy=(int16_t)((((uint16_t *)&g_py)[1]<<6)|(((uint8_t *)&g_py)[1]>>2));
     if(g_en_vnode!=e_pnode||g_en_vhead!=e_phead){
@@ -1649,9 +1682,11 @@ static void en_tasks(void){
         en_view();
         memset(e_dirty,1,sizeof e_dirty);
     }
-    for(n=0u;n<4u;++n){
+    /* ahead of the decode: one task, the view's turn comes next */
+    for(n=0u;n<(en_early?1u:4u);++n){
         v=VDP_VCOUNT;
         if(!on_window(v)||v>=EN_LAST_LINE)break;
+        e_starve=0u;
         ++g_en_tasks;
         if(!n&&FR_EN_BALLS){
             was=0u;
@@ -1687,6 +1722,7 @@ static void en_tasks(void){
         en_think(i);
         TASK_END(4)
     }
+    if(!n&&e_starve<255u)++e_starve;
 }
 static void en_init(void){
     uint8_t c,i;
@@ -1960,7 +1996,13 @@ step_blank_done:
         if(g_tp)tp_apply();
 #endif
         keys=joypad();
+#ifdef FR_EN_TEST
+        g_fr_tx[0]=VDP_VCOUNT;
+#endif
         move(keys);
+#ifdef FR_EN_TEST
+        g_fr_tx[1]=VDP_VCOUNT;
+#endif
 #if FR_BLEND
         blend_partner();
 #endif
@@ -1969,6 +2011,11 @@ step_blank_done:
 #endif
         g_fr_t[1]=VDP_VCOUNT;
         want_head=heading_now();
+#if FR_ENEMY
+        /* monsters starved by the view's decode go first this frame */
+        en_early=(uint8_t)(e_starve>=EN_STARVE);
+        if(en_early){g_en_tm[0]=VDP_VCOUNT;en_tasks();g_en_tm[1]=VDP_VCOUNT;}
+#endif
 #if FR_STEPS
         if(st_k){
             /* the new view: decoded in sub-height 1, patched into B once
@@ -2067,9 +2114,7 @@ work_done:
 #if FR_ENEMY
         /* The enemies take what the view leaves: they run only with time
          * left before the blank (the decode above had first call). */
-        g_en_tm[0]=VDP_VCOUNT;
-        en_tasks();
-        g_en_tm[1]=VDP_VCOUNT;
+        if(!en_early){g_en_tm[0]=VDP_VCOUNT;en_tasks();g_en_tm[1]=VDP_VCOUNT;}
 #endif
         g_fr_t[2]=VDP_VCOUNT;
         g_fr_vline=VDP_VCOUNT;
