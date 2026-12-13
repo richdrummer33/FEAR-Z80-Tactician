@@ -152,6 +152,7 @@ volatile uint16_t g_fr_swaps;    /* views shown */
 volatile uint8_t g_fr_vline;     /* V counter when the frame's work ended */
 volatile uint8_t g_fr_late;      /* frames whose work ran into the blank */
 volatile uint8_t g_fr_dlate;     /* test: frames whose blank ran into the picture */
+volatile uint8_t g_bl[2];        /* test: lines at en_blank's start and end */
 volatile int32_t g_fr_px, g_fr_py;  /* position, 16.16 lattice units */
 volatile uint8_t g_fr_sprint;   /* 1 while sprint is toggled on */
 volatile uint16_t g_fr_yaw;      /* heading, 1/128 of a 1/512 turn */
@@ -1073,14 +1074,20 @@ static uint16_t e_ox,e_oy;              /* E's cell */
  * times, ~150 lines */
 static const en_t *e_near[FR_EN_N];
 static uint8_t e_nn;
+/* where each monster stands, 4 cells a count (0xFF: not solid), so this
+ * search reads bytes, not the structs */
+static uint8_t e_hx[EN_NO],e_hy[EN_NO];
+static void en_mirror(uint8_t i,const en_t *o){
+    if(i>=FR_EN_N)return;
+    e_hx[i]=(o->flags&(F_ACTIVE|F_DEAD))==F_ACTIVE?(uint8_t)((uint16_t)o->x>>8):0xFFu;
+    e_hy[i]=(uint8_t)((uint16_t)o->y>>8);
+}
 static void en_nearby(uint8_t i){
-    static const en_t *q;
-    static uint8_t j;
-    static int16_t x,y;
-    x=en[i].x;y=en[i].y;e_nn=0u;
-    for(j=0u,q=en;j<FR_EN_N;++j,++q){
-        if(j==i||(q->flags&(F_ACTIVE|F_DEAD))!=F_ACTIVE)continue;
-        if((uint16_t)(x-q->x+1600)<3200u&&(uint16_t)(y-q->y+1600)<3200u)e_near[e_nn++]=q;
+    static uint8_t j,x,y;
+    x=(uint8_t)((uint16_t)en[i].x>>8);y=(uint8_t)((uint16_t)en[i].y>>8);e_nn=0u;
+    for(j=0u;j<FR_EN_N;++j){
+        if((uint8_t)(e_hx[j]-x+6u)>12u||(uint8_t)(e_hy[j]-y+6u)>12u||j==i)continue;   /* ~300 units */
+        e_near[e_nn++]=en+j;
     }
 }
 static uint8_t en_move(void){
@@ -1270,6 +1277,7 @@ static void en_think(uint8_t i){
         if(E.st!=st||E.x!=x||E.y!=y||E.yaw!=yaw)EN_DIRTY(i)
     }
     ecopy(o,&E);
+    en_mirror(i,o);
 }
 
 /* --- the player's shotgun ------------------------------------------------
@@ -1322,6 +1330,7 @@ static void en_damage(uint8_t i,uint8_t dmg){
     }
     E.last=g_tic;
     ecopy(o,&E);
+    en_mirror(i,o);
     EN_DIRTY(i)
 }
 /* half a monster's width (20 units) seen at len, 1/512 turn: 8693 / len,
@@ -1533,6 +1542,7 @@ static uint8_t u_ns,u_zoom,u_obj[EN_DRAW];                 /* the one uploading 
 static uint16_t u_rec[EN_DRAW];
 static uint8_t u_on,u_s,u_i,u_k;     /* uploading: slot, its pair, pairs done */
 static uint8_t s_ns,s_zoom,s_obj[EN_DRAW],s_n[EN_DRAW],s_first[EN_DRAW];   /* the one shown */
+static en_t *s_op[EN_DRAW];          /* ... en + s_obj (the blank has no time to multiply) */
 static uint16_t s_rec[EN_DRAW];
 static uint8_t e_set;                /* first pair of the set on screen: 0 or EN_SET */
 static uint8_t e_flip;               /* 1: the upload is whole, to be shown */
@@ -1597,7 +1607,7 @@ static void en_flip(void){
     half=s_zoom?8u:4u;
     pp=fr_en_pair+e_set;
     for(s=0u;s<s_ns;++s){
-        s_obj[s]=u_obj[s];s_rec[s]=u_rec[s];
+        s_obj[s]=u_obj[s];s_rec[s]=u_rec[s];s_op[s]=en+u_obj[s];
         s_first[s]=(uint8_t)((uint8_t)(q-e_ls)>>2);
         p=en_rec(s_rec[s]);
         n=*p++;
@@ -1802,6 +1812,7 @@ static void hud_sat(uint8_t scroll,int8_t vscroll){
     vram_addr(0x3F80u);g_vo_n=(uint8_t)(hud_k<<1);vdp_out(g_sat_xs);
 }
 #endif
+static en_t *e_so;
 static void en_blank(uint8_t may_upload,uint8_t scroll,int8_t vscroll){
     const uint8_t *p;
     uint8_t n,k,z,v,s;
@@ -1874,19 +1885,24 @@ static void en_blank(uint8_t may_upload,uint8_t scroll,int8_t vscroll){
     if(++e_sat0>=s_ns)e_sat0=0u;
     if(!s_ns)goto done;
     ++e_fc;
+    /* after a name write the blank is nearly gone, and this takes up to
+     * ~8 lines a monster: the SAT stays as it was for this frame (the
+     * monsters a view behind for a frame, not black lines at the top) */
+    v=VDP_VCOUNT;
+    if(v<BLANK_LINE||v>=0xE8u)goto done_old;
     for(k=0u,s=e_sat0;k<s_ns;++k,s=(uint8_t)(s+1u>=s_ns?0u:s+1u)){
-        o=en+s_obj[s];
-        if(!o->vis)continue;
+        e_so=s_op[s];
+        if(!e_so->vis)continue;
 #if EN_FOG
-        if(o->len>=EN_FOG_NEAR){
+        if(e_so->len>=EN_FOG_NEAR){
             uint8_t ph=(uint8_t)(e_fc+s_obj[s]);
-            if(o->len>=EN_FOG_FAR?(ph&1u):!(ph&3u))continue;
+            if(e_so->len>=EN_FOG_FAR?(ph&1u):!(ph&3u))continue;
         }
 #endif
-        g_sat_vx=o->px;
-        g_sat_ax=48+o->sx+(int8_t)scroll;
-        g_sat_ay=o->vyf-vscroll+(int16_t)e_lh;
-        g_sat_cm=o->cm;
+        g_sat_vx=e_so->px;
+        g_sat_ax=48+e_so->sx+(int8_t)scroll;
+        g_sat_ay=e_so->vyf-vscroll+(int16_t)e_lh;
+        g_sat_cm=e_so->cm;
         g_sat_ls=e_ls+((uint8_t)(s_first[s]<<2));
         g_sat_n=s_n[s];
         en_sat();
@@ -1899,6 +1915,7 @@ done:
     if(k){vram_addr((uint16_t)(0x3F80u+(uint8_t)(HUD_K<<1)));g_vo_n=(uint8_t)(2u*k);vdp_out(g_sat_xs);}
     if(s_zoom&&s_ns)shadow_VDP_R1|=0x01u;else shadow_VDP_R1&=(uint8_t)~0x01u;
     g_en_shown=k;
+done_old:;
 }
 
 /* The display phase's leftover: tasks while the line counter allows, at
@@ -2006,6 +2023,7 @@ static void en_init(void){
         o->tics=(uint8_t)(1u+rnd()%st_tics[o->st]);   /* P_SpawnMapThing */
         o->react=8u;                                     /* mobjinfo reactiontime */
         o->hp=k_hp[o->kind];
+        en_mirror(i,o);
     }
 }
 #endif
@@ -2241,10 +2259,16 @@ step_blank_done:
 #endif
         ++g_fr_frames;
 #if FR_ENEMY
+#ifdef FR_EN_TEST
+        g_bl[0]=VDP_VCOUNT;
+#endif
 #if FR_BOB_PX16
         en_blank((uint8_t)!en_wr,s,(int8_t)(g_fr_vscroll<112u?g_fr_vscroll:g_fr_vscroll-224));
 #else
         en_blank((uint8_t)!en_wr,s,0);
+#endif
+#ifdef FR_EN_TEST
+        g_bl[1]=VDP_VCOUNT;
 #endif
 #endif
 #if !FR_BLEND
