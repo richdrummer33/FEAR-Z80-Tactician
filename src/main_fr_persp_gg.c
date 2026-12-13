@@ -1522,7 +1522,15 @@ static void en_sat(void) __naked {
 
 /* In the blank: the patterns (when an upload is on and the blank has room),
  * then the SAT. may_upload: no name write in this blank. */
-static uint8_t e_bvh=0xFFu,e_sat0;
+static uint8_t e_bvh=0xFFu,e_sat0,e_fc;
+/* Fog in time: the scenery darkens with distance, so a far monster is
+ * left out of some frames (3 in 4 shown, then 1 in 2), each on its own
+ * phase; the eye averages it to a dimmer monster. EN_FOG 0: off. */
+#ifndef EN_FOG
+#define EN_FOG 1
+#endif
+#define EN_FOG_NEAR 1600u            /* 1/64 cell: ~300 units, always shown */
+#define EN_FOG_FAR 2800u             /* ~525 units: from here, every other frame */
 static void en_blank(uint8_t may_upload,uint8_t scroll,int8_t vscroll){
     const uint8_t *p;
     uint8_t n,k,z,v,s;
@@ -1581,9 +1589,16 @@ static void en_blank(uint8_t may_upload,uint8_t scroll,int8_t vscroll){
      * hardware leaves out a different one each frame (a flicker, not a
      * hole) */
     if(++e_sat0>=s_ns)e_sat0=0u;
+    ++e_fc;
     for(k=0u,s=e_sat0;k<s_ns;++k,s=(uint8_t)(s+1u>=s_ns?0u:s+1u)){
         o=en+s_obj[s];
         if(!o->vis)continue;
+#if EN_FOG
+        if(o->len>=EN_FOG_NEAR){
+            uint8_t ph=(uint8_t)(e_fc+s_obj[s]);
+            if(o->len>=EN_FOG_FAR?(ph&1u):!(ph&3u))continue;
+        }
+#endif
         g_sat_vx=o->px;
         g_sat_ax=48+o->sx+(int8_t)scroll;
         g_sat_ay=o->vyf-vscroll+(int16_t)e_lh;
