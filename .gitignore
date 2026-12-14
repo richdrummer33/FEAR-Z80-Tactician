@@ -87,3 +87,8 @@ __pycache__/
 
 # Toolchains fetched by CI and by local reproduction steps; never committed.
 .toolchain/
+
+# RTX baker: compiled OptiX/tracer cache and Windows bake outputs
+tools/meshbake/.rtx_build/
+tools/meshbake/windows/out/
+*.c.bak
