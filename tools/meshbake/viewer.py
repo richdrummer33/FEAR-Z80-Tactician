@@ -70,7 +70,8 @@ class Scene:
                        "fast": True, "gg": False}
         self.ps = to["pshadow"]
         if self.ps:
-            self.params.update({"pshadow": True, "pshadow_soft": self.ps[2] if len(self.ps) > 2 else 1.0})
+            self.params.update({"pshadow": True, "pshadow_soft": self.ps[2] if len(self.ps) > 2 else 1.0,
+                                "pshadow_k": self.ps[1] if len(self.ps) > 1 else 1.0})
         self.amb0 = amb
         self.rest = strip(self.base, "-sun", "-sunsoft", "-shaft", "-sunpath", "-bloom", "-exposure",
                           "-ambcol", "-lcfocus", "-pshadow")
@@ -103,7 +104,7 @@ class Scene:
         a += ["-ambcol", ",".join("%g" % (v * p["ambient"]) for v in self.amb0)]
         if self.ps and p.get("pshadow"):
             v = list(self.ps) + [1.0, 1.0, 48.0, 41.0][len(self.ps) - 1:]
-            v[2] = p["pshadow_soft"]
+            v[1], v[2] = p["pshadow_k"], p["pshadow_soft"]
             a += ["-pshadow", ",".join([v[0]] + ["%g" % x for x in v[1:5]])]
         if p["fast"]:
             a += ["-lcfocus", "%g,%g,700" % (at[0], at[1])]

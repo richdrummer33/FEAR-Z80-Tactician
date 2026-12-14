@@ -42,6 +42,8 @@ GPU only (the C tracer ignores them):
                        covers the sun. Its rotation is the player's heading
                        against the sun (Doom's 8 steps of 45 degrees), its walk
                        frame (A-D) steps every STRIDE/4 units along the heading,
+                       (K over 1 takes the ambient light too: 2 is a black core;
+                       the edge keeps the same soft blend)
                        so it walks as the camera moves and stands still when it
                        does not; SOFT degrees of sun disc soften the edge,
                        wider the further the shadow falls from the feet
@@ -374,6 +376,72 @@ class TorchTracer:
         return occ
 
     @torch.no_grad()
+    def pshadow_reach(self, xyz):
+        """Which spots (xyz: (N,3) eye positions) can see the player's shadow
+        at all: those with a sunlit light-cache point (any sun step's, the
+        one the spot takes) inside the volume the sprite's shadow can cover,
+        with the penumbra and a light-cache cell of margin. The rest render
+        exactly as without -pshadow."""
+        p = self.ps
+        assert p is not None, "pshadow_reach needs -pshadow"
+        n = self.lcn
+        has = (n > 0) & ~self.mfb[self.M] & (self.msun[self.M] > 0)
+        ti = has.nonzero()[:, 0]
+        cnt = (n[ti] + 1) ** 2
+        t_rep = torch.repeat_interleave(ti, cnt)
+        start = torch.cumsum(cnt, 0) - cnt
+        j = torch.arange(int(cnt.sum()), device=self.dev) - torch.repeat_interleave(start, cnt)
+        nn = n[t_rep]
+        a, b = j % (nn + 1), j // (nn + 1)
+        inside = a + b <= nn + 1
+        t_rep, j, a, b, nn = t_rep[inside], j[inside], a[inside], b[inside], nn[inside]
+        u, v = a.float() / nn, b.float() / nn
+        Q = self.P[t_rep, 0] + u[:, None] * self.E1[t_rep] + v[:, None] * self.E2[t_rep]
+        E3 = self.P[ti, 2] - self.P[ti, 1]
+        cell = float(torch.stack([self.E1[ti].norm(dim=1), self.E2[ti].norm(dim=1), E3.norm(dim=1)], 1)
+                     .max(1).values.div(n[ti].float()).max())
+        g0 = self.lco[t_rep] + j * 2 + 1                       # face 0's sun; face 1 is (n+1)^2*2 on
+        g1 = g0 + (nn + 1) ** 2 * 2
+        _, Hs, Ws = p["A"].shape
+        half = max(p["L"], Ws - p["L"]) * p["scale"]
+        top = p["T"] * p["scale"]
+        xyz = torch.as_tensor(np.asarray(xyz, np.float32), device=self.dev)
+        steps = self.sunsteps[2] if self.sunsteps else [(self.o["sun"][0], self.lcd, self.shaft)]
+        if self.sunsteps:
+            x0, x1, _ = self.sunsteps
+            f = ((x0 - xyz[:, 0]) / (x0 - x1)).clamp(0, 1)
+            which = torch.round(f * (len(steps) - 1)).long()
+        else:
+            which = torch.zeros(len(xyz), dtype=torch.long, device=self.dev)
+        keep = (self.sund.clone(), self.sunk)
+        out = torch.zeros(len(xyz), dtype=torch.bool, device=self.dev)
+        try:
+            for k, (az, lcd, _) in enumerate(steps):
+                sel = (which == k).nonzero()[:, 0]
+                if not len(sel):
+                    continue
+                self._set_sun(az)
+                L = self.sund
+                lit = (lcd[g0] > 0) | (lcd[g1] > 0)
+                Ql = Q[lit]
+                nh = torch.stack([L[0], L[1], torch.zeros_like(L[0])]); nh = nh / nh.norm()
+                rt = torch.stack([-nh[1], nh[0], torch.zeros_like(nh[0])])
+                den = float((L * nh).sum())
+                chunk = max(1, int(2e7 // max(len(Ql), 1)))
+                for c0 in range(0, len(sel), chunk):
+                    ids = sel[c0:c0 + chunk]
+                    P0 = xyz[ids].clone(); P0[:, 2] -= p["eye"]
+                    rel = Ql[None] - P0[:, None]                     # C K 3
+                    s = -(rel * nh).sum(2) / den
+                    q = rel + s[..., None] * L
+                    m = s.clamp_min(0) * p["soft"] + cell + 2 * p["scale"]
+                    ok = (s > -cell) & ((q * rt).sum(2).abs() <= half + m) & (q[..., 2] >= -m) & (q[..., 2] <= top + m)
+                    out[ids] = ok.any(1)
+        finally:
+            self.sund, self.sunk = keep
+        return out.cpu().numpy()
+
+    @torch.no_grad()
     def view(self, x, y, z, yaw):
         """One view at any yaw (degrees, the headings' sense): (H, W, 3) uint8."""
         keep = self.fw, self.rt, self.NH
@@ -624,8 +692,12 @@ class TorchTracer:
             lit = (Sn > 0).nonzero()[:, 0]
             if len(lit):
                 occ = self._ps_occ(o + d[lit] * t[lit, None], hh[sel][lit])
+                K = self.ps["K"]
                 Sn = Sn.clone()
-                Sn[lit] = Sn[lit] * (1 - self.ps["K"] * occ).clamp_min(0)
+                Sn[lit] = Sn[lit] * (1 - min(K, 1.0) * occ).clamp_min(0)
+                if K > 1:                         # darker than shade: the ambient goes too
+                    A = A.clone()
+                    A[lit] = A[lit] * (1 - (K - 1) * occ).clamp_min(0)
         L = A[:, None] * self.ambcol + (Sn * self.msun[m])[:, None] * self.suncol
         L = torch.where(has[:, None], L, torch.ones_like(L))
         oo = self.o

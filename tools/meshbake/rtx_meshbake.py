@@ -789,6 +789,80 @@ def bake(o):
         print(json.dumps(rep))
 
 
+def rebake(o):
+    """Redo some spots of a finished bake in place (o.out holds a copy of
+    it): o.only, the spot ids. A view whose pixels hash as before keeps its
+    layout; the rest are fitted again. Resumable: redo_progress.json counts
+    the spots of o.only done."""
+    cfg = load_cfg(o.cfg)
+    nodes = load_nodes(o.out)
+    hd = cfg["headings"]
+    dev = pick_device(o.device)
+    ps = PairSnap(o.out, o.gain, o.max_b, dev)
+    LA = np.lib.format.open_memmap(os.path.join(o.out, "layouts.npy"), mode="r+")
+    LB = np.lib.format.open_memmap(os.path.join(o.out, "layouts_b.npy"), mode="r+")
+    H = np.lib.format.open_memmap(os.path.join(o.out, "view_hash.npy"), mode="r+")
+    ST = np.load(os.path.join(o.out, "bake_stats.npy"))
+    prog = os.path.join(o.out, "redo_progress.json")
+    done = json.load(open(prog))["done"] if os.path.exists(prog) else 0
+    only = list(o.only)
+    todo = [nodes[i] for i in only[done:]]
+    if getattr(o, "limit", 0):
+        todo = todo[:o.limit]
+    batch, bid = [], []
+    refit = same = 0
+    step("light cache + tracer start-up")
+    t0, first, nd = time.time(), True, done
+
+    def flush():
+        nonlocal batch, bid
+        if batch:
+            wa, wb, e1, ep, nb = ps.run(np.stack(batch))
+            ids = np.array(bid)
+            LA[ids], LB[ids] = wa, wb
+            ST[ids] = np.stack([e1, ep, nb], 1)
+            batch, bid = [], []
+
+    def checkpoint():
+        flush()
+        LA.flush(); LB.flush(); H.flush()
+        save_atomic(os.path.join(o.out, "bake_stats.npy"), ST)
+        tmp = prog + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"done": nd, "of": len(only)}, f)
+            f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, prog)
+
+    for k, h, img in stream_views(o.soup, cfg, todo, os.path.join(o.out, "bake_nodes.txt"), tracer=o.tracer):
+        if first:
+            first = False
+            step("re-tracing %d spots, re-fitting the views that changed%s" % (
+                len(only), " (resumed at %d)" % done if done else ""))
+            t0 = time.time()
+        v = k * hd + h
+        hv = view_hash(img)
+        if hv == H[v]:
+            same += 1
+        else:
+            H[v] = hv
+            batch.append(img); bid.append(v); refit += 1
+            if len(batch) >= o.batch:
+                flush()
+        if h == hd - 1:
+            nd += 1
+            el = time.time() - t0
+            rate = (nd - done) / max(el, 1e-6)
+            report(nd, len(only), "spot %d / %d  ·  %d views re-fitted, %d unchanged" % (nd, len(only), refit, same))
+            if nd % 25 == 0 or nd == len(only):
+                checkpoint()
+                print("spot %d / %d  %.1f spots/s  eta %.1f min  (%d views re-fitted, %d unchanged)" % (
+                    nd, len(only), rate, (len(only) - nd) / max(rate, 1e-6) / 60, refit, same), flush=True)
+    checkpoint()
+    print("rebake: %d spots, %d views re-fitted, %d unchanged, %.1f min" % (
+        len(only) - done, refit, same, (time.time() - t0) / 60), flush=True)
+    return nd == len(only)
+
+
 # --------------------------------------------------------------------------
 # previews
 

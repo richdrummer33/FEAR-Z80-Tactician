@@ -196,6 +196,52 @@ def bake(o, mb, wsl, soup,cfg,out,seed,cart,spots,nodes,lat,c):
     mb.preview(NS(out=str(out),views=list(range(start,start+hd,8)),name='sheet.png'))
     return True
 
+REDO_FILES=('nodes.txt','lattice.json','map.png','palettes.json','vocab.npy','vocab.json','layouts.npy','layouts_b.npy',
+            'bake_stats.npy','view_hash.npy','bake_progress.json')
+
+def redo(o,mb,wsl):
+    """A finished bake (--from) again with a new player shadow: only the spots that
+    can see the shadow are traced again (TorchTracer.pshadow_reach, exact: the
+    rest render the same), and of their views only those whose pixels changed
+    are fitted again. --from is copied to --out first and left as it is."""
+    import numpy as np
+    require(o.src,'redo needs --from, the finished bake to start from')
+    src=Path(o.src).resolve(); cfg=Path(o.cfg or HERE/'scenes'/SCENES[o.scene][1]).resolve()
+    out=Path(o.out).resolve(); require(out!=src,'--out must differ from --from')
+    soup=Path(o.soup or ROOT/'build/meshbake'/SCENES[o.scene][0]).resolve()
+    require(soup.is_file(),f'Missing soup: {soup}')
+    nodes0=mb.load_nodes(str(src))
+    require(json.loads((src/'bake_progress.json').read_text())['nodes_done']==len(nodes0),'--from is not a finished bake')
+    mark=out/'rtx_redo.json'
+    if not mark.exists():
+        stage(f'Copying {src.name} to {out.name}')
+        require(not out.exists() or not any(out.iterdir()),f'{out} is not empty; choose a new --out (or rerun to resume a redo there)')
+        out.mkdir(parents=True,exist_ok=True)
+        for f in REDO_FILES:
+            if (src/f).is_file(): copy_atomic(src/f,out/f)
+        nodes,lat,c=validate_nodes(mb,cfg,out)
+        stage('Which spots can see the player shadow')
+        t=mb.torch_tracer(str(soup),c,(),'optix')
+        require(t.ps is not None,'the scene has no -pshadow')
+        only=np.nonzero(t.pshadow_reach(np.array(nodes)[:,1:]))[0].tolist()
+        start=lat['start_node']
+        if start not in only: only.append(start)
+        atomic_json(out/'redo_spots.json',{'spots':only})
+        atomic_json(mark,{'from':str(src),'cfg':digest(cfg),'spots':len(only)})
+    require(json.loads(mark.read_text())['cfg']==digest(cfg),'The scene changed since this redo began; use a new --out')
+    nodes,lat,c=validate_nodes(mb,cfg,out)
+    only=json.loads((out/'redo_spots.json').read_text())['spots']
+    print(f'Redo: {len(only):,} of {len(nodes):,} spots can see the shadow',flush=True)
+    stage('OptiX re-bake of those spots')
+    hd=c['headings']; start=lat['start_node']*hd
+    ok=mb.rebake(NS(soup=str(soup),cfg=str(cfg),out=str(out),tracer='optix',device=o.tilefit,gain=.05,max_b=o.max_b,batch=o.batch,only=only,limit=o.limit))
+    if not ok: print('Checkpoint saved. Rerun the same command to resume.'); return 1
+    stage('Preview')
+    mb.preview(NS(out=str(out),views=list(range(start,start+hd,8)),name='sheet.png'))
+    mb._TT.clear()
+    if not o.no_pack: pack(o,mb,wsl,cfg,out,o.cart_mib or SCENES[o.scene][3],nodes,lat,c)
+    return 0
+
 def pack(o,mb,wsl,cfg,out,cart,nodes,lat,c):
     require(json.loads((out/'bake_progress.json').read_text())['nodes_done']==len(nodes),'Cannot pack partial bake.')
     stage('Pack cartridge / build GG ROM (existing WSL toolchain)')
@@ -217,7 +263,8 @@ def pack(o,mb,wsl,cfg,out,cart,nodes,lat,c):
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('mode',nargs='?',choices=['ab','bake','pack','smoke'],default='ab')
+    ap.add_argument('mode',nargs='?',choices=['ab','bake','pack','smoke','redo'],default='ab')
+    ap.add_argument('--from',dest='src',help='redo: the finished bake to start from (copied to --out; it stays as it is)')
     ap.add_argument('--scene',choices=SCENES,default='route12'); ap.add_argument('--soup'); ap.add_argument('--cfg'); ap.add_argument('--out'); ap.add_argument('--seed')
     ap.add_argument('--wsl-distro',default=''); ap.add_argument('--wsl-repo',default=os.getenv('FEAR_WSL_REPO',''))
     ap.add_argument('--reuse-tiles',action='store_true'); ap.add_argument('--tiles',type=int,default=360); ap.add_argument('--sample-spots',type=int,default=0)
@@ -235,6 +282,8 @@ def main():
     import rtx_meshbake as mb
     wsl=Wsl(o.wsl_distro,o.wsl_repo)
     stage('Inputs / provenance')
+    if o.mode=='redo':
+        return redo(o,mb,wsl)
     soup,cfg,out,seed,cart,spots=prepare(o,wsl); nodes,lat,c=validate_nodes(mb,cfg,out)
     print(f'Soup: {soup}\nScene: {cfg}\nOutput: {out}\nNodes: {len(nodes):,} | headings: {c["headings"]} | cartridge: {cart} MiB')
     if o.mode=='pack':
