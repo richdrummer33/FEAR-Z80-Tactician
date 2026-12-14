@@ -96,3 +96,8 @@ tools/freeroam/out/
 *.WAD
 *.rar
 assets/Doom_Decompiled*/
+
+# RTX baker: compiled OptiX/tracer cache and Windows bake outputs
+tools/meshbake/.rtx_build/
+tools/meshbake/windows/out/
+*.c.bak
