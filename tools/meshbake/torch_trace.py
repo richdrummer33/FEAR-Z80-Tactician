@@ -33,6 +33,18 @@ GPU only (the C tracer ignores them):
                        even steps between (each its own light cache and
                        shaft grid; a node takes the step nearest its x)
   -sunsoft DEG,N       (C tracer: the light cache's soft sun shadows)
+  -shaftphase A,B,P    shafts' brightness by angle to the sun: A + B cos^P
+                       (default 0.35,0.65,3: bright looking into the sun)
+  -pshadow FILE,K,SOFT,STRIDE,EYE   the player's shadow: a Doom player sprite
+                       (FILE from player_sprites.py) stands at the camera, feet
+                       EYE below it, the head's upper middle at the eye, turned
+                       to face the sun, and takes K of the sunlight where it
+                       covers the sun. Its rotation is the player's heading
+                       against the sun (Doom's 8 steps of 45 degrees), its walk
+                       frame (A-D) steps every STRIDE/4 units along the heading,
+                       so it walks as the camera moves and stands still when it
+                       does not; SOFT degrees of sun disc soften the edge,
+                       wider the further the shadow falls from the feet
   -shaft X0,Y0,X1,Y1,Z0,Z1,STEP,K[,BLUR]   light shafts: the C tracer marks the grid
                        points the sun reaches under a roof (-shaftdump); here
                        the grid is blurred (the penumbra) and each ray gathers
@@ -59,7 +71,8 @@ def parse_args(args):
          "sky": None, "skyv": [0.5, 180.0], "skyyaw": 0.0, "skyk": 1.0, "sunsize": [1.6, 0.6],
          "fogsky": 0, "linfog": [0.0, 0.0, 0.0], "linfogcol": [0.62, 0.50, 0.38], "mip": None,
          "camlight": [0.0, 1.0, 0], "tone": [0.0, 1.0], "lcache": 0.0,
-         "suncore": None, "bloom": None, "shaft": None, "suntint": None, "sunpath": None}
+         "suncore": None, "bloom": None, "shaft": None, "suntint": None, "sunpath": None,
+         "shaftphase": [0.35, 0.65, 3.0], "pshadow": None}
     fl = lambda v: [float(x) for x in v.split(",")]
     i = 0
     while i < len(args):
@@ -68,7 +81,7 @@ def parse_args(args):
         if k in ("sun",):
             s = fl(v); o["sun"] = s + o["sun"][len(s):]
         elif k in ("suncol", "ambcol", "fogcol", "linfogcol", "fog", "skyv", "sunsize", "linfog", "tone",
-                   "suncore", "bloom", "shaft", "suntint", "sunpath"):
+                   "suncore", "bloom", "shaft", "suntint", "sunpath", "shaftphase"):
             o[k] = fl(v)
         elif k == "camlight":
             a = v.split(","); o[k] = [float(a[0]), float(a[1]), int(a[2])]
@@ -84,6 +97,8 @@ def parse_args(args):
             o[k] = [int(a) for a in v.split(",")]
         elif k == "sky":
             o[k] = v
+        elif k == "pshadow":
+            a = v.split(","); o[k] = [a[0]] + [float(x) for x in a[1:]]
         # -ao -sunrange -lcfocus -w -h -planar -headings: C side / fixed here
     return o
 
@@ -224,6 +239,9 @@ class TorchTracer:
         if o["suncore"]:
             self.suncore = f32(o["suncore"])
         self.fogcol, self.lfcol = f32(o["fogcol"]), f32(o["linfogcol"])
+        self.ps = None
+        if o["pshadow"]:
+            self._ps_load(o["pshadow"])
         self.skyimg = None
         if o["sky"]:
             from PIL import Image
@@ -277,6 +295,82 @@ class TorchTracer:
         if o["suncore"]:
             self.suncore = f32(o["suncore"])
         self.fogcol, self.lfcol = f32(o["fogcol"]), f32(o["linfogcol"])
+        self.ps = None
+        if o["pshadow"]:
+            self._ps_load(o["pshadow"])
+
+    def _ps_load(self, a):
+        f = a[0]
+        if not os.path.isabs(f) and not os.path.exists(f):   # relative to the repo
+            f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", f)
+        if not os.path.exists(f):
+            raise FileNotFoundError("-pshadow: %s is missing; make it from your WAD with "
+                                    "tools/meshbake/player_sprites.py WAD --out %s" % (f, f))
+        z = np.load(f)
+        K, soft, stride, eye = (a[1:] + [1.0, 2.0, 48.0, 41.0][len(a) - 1:])[:4]
+        A = torch.tensor(z["A"], device=self.dev)
+        L, T = (float(v) for v in z["anchor"])
+        head = float(z["headrow"])
+        self.ps = {"A": A, "L": L, "T": T, "scale": eye / (T - head), "K": K,
+                   "soft": math.tan(math.radians(soft)), "stride": stride, "eye": eye}
+
+    def _ps_node(self, o):
+        """Per node: the sprite plane (through the feet, facing the sun) and
+        each heading's sprite (walk frame * 8 + rotation)."""
+        p = self.ps
+        sd = self.sund
+        nh = torch.stack([sd[0], sd[1], torch.zeros_like(sd[0])])
+        nn = float(nh.norm())
+        if nn < 1e-4 or float(sd[2]) <= 0:
+            p["on"] = False
+            return
+        p["on"] = True
+        nh = nh / nn
+        p["n"], p["rt"] = nh, torch.stack([-nh[1], nh[0], torch.zeros_like(nh[0])])
+        p["P0"] = torch.stack([o[0], o[1], o[2] - p["eye"]])
+        fw = self.fw
+        # Doom: rot = (angle from the viewer (the sun) to the thing - facing + 202.5) / 45
+        a_view = math.atan2(-float(nh[1]), -float(nh[0]))
+        a_face = torch.atan2(fw[:, 1], fw[:, 0])
+        rot = torch.floor(((a_view - a_face) * (180 / math.pi) + 202.5) % 360 / 45).long() % 8
+        walk = (o[0] * fw[:, 0] + o[1] * fw[:, 1]) / (p["stride"] / 4)
+        frame = torch.floor(walk).long() % 4
+        p["sid"] = frame * 8 + rot
+
+    def _ps_occ(self, pts, hh):
+        """How much of the sun the player's sprite hides at points pts (n,3)
+        seen from headings hh (n,): 0..1."""
+        p = self.ps
+        sd = self.sund
+        den = float((sd * p["n"]).sum())
+        s = ((p["P0"] - pts) * p["n"]).sum(1) / den          # along the sun ray to the plane
+        q = pts + s[:, None] * sd
+        u = ((q - p["P0"]) * p["rt"]).sum(1) / p["scale"] + p["L"]
+        v = p["T"] - (q[:, 2] - p["P0"][2]) / p["scale"]
+        A = p["A"]
+        _, Hs, Ws = A.shape
+        rr = s.clamp_min(0) * p["soft"] / p["scale"] + 0.5      # penumbra radius, px
+        ok = (s > 0) & (u > -rr - 1) & (u < Ws + rr + 1) & (v > -rr - 1) & (v < Hs + rr + 1)
+        occ = torch.zeros_like(s)
+        if not ok.any():
+            return occ
+        sel = ok.nonzero()[:, 0]
+        u, v, rr, sid = u[sel], v[sel], rr[sel], p["sid"][hh[sel]]
+        acc = torch.zeros_like(u)
+        taps = [(0.0, 0.0)] + [(math.cos(k * 2.399963) * math.sqrt((k + 0.5) / 12),
+                                math.sin(k * 2.399963) * math.sqrt((k + 0.5) / 12)) for k in range(12)]
+        for dx, dy in taps:
+            x = u + dx * rr - 0.5; y = v + dy * rr - 0.5
+            x0, y0 = x.floor(), y.floor()
+            fx, fy = x - x0, y - y0
+            x0, y0 = x0.long(), y0.long()
+            def at(yy, xx):
+                inb = (xx >= 0) & (xx < Ws) & (yy >= 0) & (yy < Hs)
+                return torch.where(inb, A[sid, yy.clamp(0, Hs - 1), xx.clamp(0, Ws - 1)], torch.zeros_like(fx))
+            acc += ((at(y0, x0) * (1 - fx) + at(y0, x0 + 1) * fx) * (1 - fy)
+                    + (at(y0 + 1, x0) * (1 - fx) + at(y0 + 1, x0 + 1) * fx) * fy)
+        occ[sel] = acc / len(taps)
+        return occ
 
     @torch.no_grad()
     def view(self, x, y, z, yaw):
@@ -470,7 +564,7 @@ class TorchTracer:
             s = s + lift * s * (1 - s) * (1 - s) * 4
         return s.clamp_max(1)
 
-    def _shade(self, o, d, tri):
+    def _shade(self, o, d, tri, hh=None):
         """Linear colour per sample (n,3), as pano_trace.c shade()."""
         out = torch.empty((len(d), 3), device=self.dev)
         dall = d
@@ -522,6 +616,12 @@ class TorchTracer:
         A = (p00[0] * (1 - wu) + p10[0] * wu) * (1 - wv) + (p01[0] * (1 - wu) + p11[0] * wu) * wv
         Sn = (p00[1] * (1 - wu) + p10[1] * wu) * (1 - wv) + (p01[1] * (1 - wu) + p11[1] * wu) * wv
         A = A * self._camlight(t)
+        if self.ps is not None and self.ps.get("on") and hh is not None:
+            lit = (Sn > 0).nonzero()[:, 0]
+            if len(lit):
+                occ = self._ps_occ(o + d[lit] * t[lit, None], hh[sel][lit])
+                Sn = Sn.clone()
+                Sn[lit] = Sn[lit] * (1 - self.ps["K"] * occ).clamp_min(0)
         L = A[:, None] * self.ambcol + (Sn * self.msun[m])[:, None] * self.suncol
         L = torch.where(has[:, None], L, torch.ones_like(L))
         oo = self.o
@@ -567,7 +667,8 @@ class TorchTracer:
                                                       padding_mode="zeros")[0, 0, 0, 0]
         acc = acc / n * steps                                        # the mean, as `steps` samples give
         cosg = (d @ self.sund).clamp_min(0)
-        phase = 0.35 + 0.65 * cosg ** 3                         # brighter looking toward the sun
+        a, b, pw = self.o["shaftphase"]
+        phase = a + b * cosg ** pw                              # brighter looking toward the sun
         return (acc / steps * te / 1000.0 * k * phase)[:, None] * self.suncol
 
     @torch.no_grad()
@@ -579,13 +680,15 @@ class TorchTracer:
         S, NH = self.SS, self.NH
         SW, SH = self.W * S, self.H * S
         tri = self._visible(o)
+        if self.ps is not None:
+            self._ps_node(o)
         idx = torch.arange(NH * SH * SW, device=self.dev)
         hh, rem = idx // (SH * SW), idx % (SH * SW)
         d = self._dirs(hh, rem // SW, rem % SW)
         c = torch.empty((len(idx), 3), device=self.dev)
         step = 1 << 21
         for a in range(0, len(idx), step):
-            c[a:a + step] = self._shade(o, d[a:a + step], tri[a:a + step])
+            c[a:a + step] = self._shade(o, d[a:a + step], tri[a:a + step], hh[a:a + step])
         if self.o["bloom"]:
             c = self._bloom(c, d, tri)
         c = c.reshape(NH, self.H, S, self.W, S, 3).mean((2, 4))

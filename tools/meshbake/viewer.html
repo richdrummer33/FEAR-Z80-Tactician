@@ -53,6 +53,8 @@
     <label>Bloom <output id="o_bloom"></output><input id="bloom" type="range" min="0" max="2" step="0.05"></label>
     <label>Exposure <output id="o_exposure"></output><input id="exposure" type="range" min="0.3" max="2.5" step="0.05"></label>
     <label>Ambient <output id="o_ambient"></output><input id="ambient" type="range" min="0" max="2" step="0.05"></label>
+    <div class="check"><input id="pshadow" type="checkbox"><span>Player's shadow (Doomguy, walking)</span></div>
+    <label>Shadow softness, degrees <output id="o_pshadow_soft"></output><input id="pshadow_soft" type="range" min="0" max="4" step="0.25"></label>
     <div class="check"><input id="gg" type="checkbox"><span>Game Gear colours (4 bits a channel)</span></div>
     <div class="check"><input id="fast" type="checkbox"><span>Fast relight (full light detail near you only)</span></div>
     <div class="row"><button id="reset">Reset knobs</button><button id="tostart">Back to start</button><button id="copy">Copy trace args</button></div>
@@ -60,8 +62,8 @@
   </aside>
 </main>
 <script>
-const KNOBS = ["sun_az","sun_el","sun_k","soft","shaft_k","shaft_hard","bloom","exposure","ambient"];
-const CHECKS = ["gg","fast"];
+const KNOBS = ["sun_az","sun_el","sun_k","soft","shaft_k","shaft_hard","bloom","exposure","ambient","pshadow_soft"];
+const CHECKS = ["gg","fast","pshadow"];
 let info, P0, cam = {x:0, y:0, yaw:0}, inflight = false, queued = false;
 const $ = id => document.getElementById(id);
 

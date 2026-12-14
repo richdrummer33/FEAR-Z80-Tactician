@@ -364,8 +364,9 @@ static void lcache_build(void) {
         g_lc[i] = malloc(sizeof(float) * 2 * (n + 1) * (n + 1) * 2);
         total += 2L * (n + 1) * (n + 1);
     }
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int i = 0; i < (int)g_ntri; ++i) {
+        int i;
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (i = 0; i < (int)g_ntri; ++i) {
         if (!g_lc[i]) continue;
         tri_t *t = &g_tri[i];
         int n = g_lc_n[i];
@@ -520,7 +521,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(o, "-skyk")) g_sky_k = (float)atof(v);
         else if (!strcmp(o, "-sunsoft")) { float dg; if (sscanf(v, "%f,%d", &dg, &g_sunsoft_n) != 2) die("-sunsoft");
                                             g_sunsoft_r = tanf(dg * 3.14159265f / 180); }
-        else if (!strcmp(o, "-sunpath")) {}
+        else if (!strcmp(o, "-sunpath") || !strcmp(o, "-shaftphase") || !strcmp(o, "-pshadow")
+                 || !strcmp(o, "-pshadowdir")) {}
         else if (!strcmp(o, "-sunsize")) { if (sscanf(v, "%f,%f", &g_sun_size, &g_sun_glow) != 2) die("-sunsize"); }
         else if (!strcmp(o, "-sat")) g_sat = (float)atof(v);
         else if (!strcmp(o, "-camlight")) { if (sscanf(v, "%f,%f,%d", &g_cl_near, &g_cl_lo, &g_cl_bands) != 3) die("-camlight"); }

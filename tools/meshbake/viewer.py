@@ -68,9 +68,12 @@ class Scene:
                        "soft": soft, "shaft_k": sh[7] if to["shaft"] else 0.0, "shaft_hard": hard,
                        "bloom": bl[0], "exposure": to["exposure"], "ambient": 1.0,
                        "fast": True, "gg": False}
+        self.ps = to["pshadow"]
+        if self.ps:
+            self.params.update({"pshadow": True, "pshadow_soft": self.ps[2] if len(self.ps) > 2 else 1.0})
         self.amb0 = amb
         self.rest = strip(self.base, "-sun", "-sunsoft", "-shaft", "-sunpath", "-bloom", "-exposure",
-                          "-ambcol", "-lcfocus")
+                          "-ambcol", "-lcfocus", "-pshadow")
         self.lcfocus = self.base[self.base.index("-lcfocus") + 1] if "-lcfocus" in self.base else None
         self.nodes = np.array(mb.load_nodes(o.bake))           # id x y z(eye)
         self.lat = json.load(open(os.path.join(o.bake, "lattice.json")))
@@ -98,6 +101,10 @@ class Scene:
         a += ["-bloom", ",".join("%g" % v for v in [p["bloom"]] + list(self.bloom_rest))]
         a += ["-exposure", "%g" % p["exposure"]]
         a += ["-ambcol", ",".join("%g" % (v * p["ambient"]) for v in self.amb0)]
+        if self.ps and p.get("pshadow"):
+            v = list(self.ps) + [1.0, 1.0, 48.0, 41.0][len(self.ps) - 1:]
+            v[2] = p["pshadow_soft"]
+            a += ["-pshadow", ",".join([v[0]] + ["%g" % x for x in v[1:5]])]
         if p["fast"]:
             a += ["-lcfocus", "%g,%g,700" % (at[0], at[1])]
         elif self.lcfocus:
