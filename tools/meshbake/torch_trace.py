@@ -167,6 +167,7 @@ def build_mips(rgb):
 
 
 class TorchTracer:
+    c_stderr = subprocess.DEVNULL       # the C tracer's messages (rtx_trace shows them)
     def __init__(self, soup, trace_args, focal, W=160, H=144, headings=64, device="cuda",
                  c_tracer=None, frag_chunk=8_000_000):
         self.o = o = parse_args(trace_args)
@@ -266,12 +267,12 @@ class TorchTracer:
             if light:
                 lc = os.path.join(td, "lc.bin")
                 subprocess.check_call([self.c_tracer, self.soup, nodes, td] + list(args) + ["-lcdump", lc],
-                                      stderr=subprocess.DEVNULL)
+                                      stderr=self.c_stderr)
                 lcn, lco, lcd = read_lcache(lc, self.ntri)
             if shaft and o["shaft"]:
                 sf = os.path.join(td, "shaft.bin")
                 subprocess.check_call([self.c_tracer, self.soup, nodes, td] + list(args) + ["-shaftdump", sf],
-                                      stderr=subprocess.DEVNULL)
+                                      stderr=self.c_stderr)
                 s = o["shaft"]
                 sh = read_shaft(sf, self.dev, int(s[8]) if len(s) > 8 else 1)
         return lcn, lco, lcd, sh
@@ -564,7 +565,7 @@ class TorchTracer:
             s = s + lift * s * (1 - s) * (1 - s) * 4
         return s.clamp_max(1)
 
-    def _shade(self, o, d, tri, hh=None):
+    def _shade(self, o, d, tri, hh=None, tuv=None):
         """Linear colour per sample (n,3), as pano_trace.c shade()."""
         out = torch.empty((len(d), 3), device=self.dev)
         dall = d
@@ -579,7 +580,10 @@ class TorchTracer:
             return out
         d, t_i = d[sel], trc[sel]
         m = self.M[t_i]
-        t, u, v = self._isect(o, d, t_i)
+        if tuv is None:
+            t, u, v = self._isect(o, d, t_i)
+        else:                                   # hits from elsewhere (rtx_trace's OptiX)
+            t, u, v = tuv[sel].unbind(1)
         t = torch.where(torch.isfinite(t), t, torch.full_like(t, 1e9))  # rounding guard
         w0 = 1 - u - v
         UV = self.UV[t_i]

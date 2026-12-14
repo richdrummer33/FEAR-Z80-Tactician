@@ -72,6 +72,7 @@ def compare(t,nodes,start_node,folder,spots=3,headings=4,pairsnap=None):
             _,x,y,z=nodes[k]
             if t.sunsteps: t._sun_for(float(x))
             o=torch.tensor([x,y,z],dtype=torch.float32,device=t.dev)
+            if getattr(t,'ps',None) is not None: t._ps_node(o)   # the player's shadow, both paths
             d=t.directions(); print(f'\nNode {k} @ ({x:g}, {y:g}, {z:g}); headings {hs}; {len(d):,} rays',flush=True)
             # Warm both paths once on the first node; retain neither output.
             if not records:

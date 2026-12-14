@@ -143,7 +143,7 @@ def prepare(o, wsl):
     return soup,cfg,out,seed,o.cart_mib or cart,o.sample_spots or spots
 
 def signature(soup,cfg,out,o,seed):
-    files = [soup,cfg,out/'nodes.txt',out/'lattice.json',HERE/'rtx_bake.py',HERE/'rtx_trace.py',HERE/'rtx_meshbake.py',HERE/'rtx_native/host.cpp',HERE/'rtx_native/device.cu',HERE/'rtx_native/params.h',HERE/'rtx_smoke.py',ROOT/'tools/panobake/pano_trace.c']
+    files = [soup,cfg,out/'nodes.txt',out/'lattice.json',HERE/'rtx_bake.py',HERE/'rtx_trace.py',HERE/'torch_trace.py',HERE/'rtx_meshbake.py',HERE/'rtx_native/host.cpp',HERE/'rtx_native/device.cu',HERE/'rtx_native/params.h',HERE/'rtx_smoke.py',ROOT/'tools/panobake/pano_trace.c']
     if os.getenv('PANO_TRACE'): files.append(Path(os.environ['PANO_TRACE']).resolve())
     sky = json.loads(cfg.read_text()).get('sky_image')
     if sky: files.append(cfg.parent/sky)

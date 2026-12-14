@@ -85,12 +85,30 @@ Full bake and ROM compilation successfully completed.
 `.rtx_build/` (compiled PTX, `.pyd`, tracer `.exe`) and `windows/out/` (bakes, ROMs)
 are build outputs and are not committed.
 
+## Shared shading
+
+`rtx_trace.py` is a thin subclass of `torch_trace.py`: OptiX finds the hits,
+and torch_trace's own shading runs on them. A new effect (the player's
+shadow, `-shaftphase`, ...) added to torch_trace works in the RTX bake at
+once; there is no second copy to keep in step.
+
+The route12 scene casts the player's shadow (`-pshadow`), from Doom's own
+player sprites. They come from your WAD, never the repo: make them once
+(any Python with numpy and Pillow, from the repo root):
+
+```powershell
+python tools\meshbake\player_sprites.py "PATH\TO\doom.wad"
+```
+
+That writes `build\meshbake\play_shadow.npz` (git-ignored); the bake stops
+with this hint if it is missing.
+
 ## Commands — PowerShell
 
 Working directory:
 
 ```powershell
-cd G:\Git\FEAR-Z80-Tactician-gpu\tools\meshbake
+cd G:\Git\FEAR-Z80-Tactician-npc\tools\meshbake
 ```
 
 Set paths for the atmospheric DOOM bake:
@@ -98,7 +116,7 @@ Set paths for the atmospheric DOOM bake:
 ```powershell
 $cfg = "G:\Git\FEAR-Z80-Tactician-npc\tools\meshbake\scenes\e1m1_route12.json"
 
-$out = "G:\Git\FEAR-Z80-Tactician-gpu\build\meshbake\route12_rtx_shafts"
+$out = "G:\Git\FEAR-Z80-Tactician-npc\build\meshbake\route12_rtx_shadow"
 ```
 
 A/B validation — compare original renderer against OptiX:
