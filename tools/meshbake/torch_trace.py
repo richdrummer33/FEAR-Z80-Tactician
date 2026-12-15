@@ -452,7 +452,7 @@ class TorchTracer:
                         sid = rot                                          # standing: frame A
                         ui, vi = u.long().clamp(0, Ws - 1), v.long().clamp(0, Hs - 1)
                         al = A[sid, vi, ui] * ok
-                        lit = 0.85 * self.ambcol.mean()
+                        lit = 1.1 * self.ambcol.mean()        # a touch bright: he must read on the Game Gear
                         c = c * (1 - al[:, None]) + C[sid, vi, ui] * lit * al[:, None]
                 col[s] = c
         finally:

@@ -408,20 +408,37 @@ def palette(o):
     print("palettes:", [[tuple(int(x) for x in c) for c in r] for r in rgb])
 
 
-def truth_features(imgs):
-    """(n, H, W, 3) uint8 -> (n*360, 192) float32 vp features, cell-major."""
+def anim_of(rgb15, entries):
+    """areas.npz anim row -> {entry: k} and [(GG rgb, k)] for vp.ANIM / anim_truth."""
+    ent = {int(e): k for k, e in enumerate(entries) if e >= 0}
+    return ent, [(np.asarray(rgb15[0][e], np.float32), k) for e, k in ent.items()]
+
+
+ANIM_RGB = None     # [(GG rgb, k)]: the animated colours of the palettes in use (vp.ANIM)
+
+
+def truth_features(imgs, anim=None):
+    """(n, H, W, 3) uint8 -> (n*360, 192) float32 vp features, cell-major.
+    Pixels in an animated colour exactly get its sentinel (vp.ANIM)."""
+    anim = ANIM_RGB if anim is None else anim
     n = len(imgs)
     rgb = imgs.reshape(n, 18, 8, 20, 8, 3).transpose(0, 1, 3, 2, 4, 5).reshape(n * 360, 64, 3)
     rgb = rgb.astype(np.float32) * (1.0 / 17.0)
     y = rgb @ LUMA
-    return np.stack([y, 0.5 * (rgb[..., 0] - y), 0.5 * (rgb[..., 2] - y)], 2).reshape(n * 360, 192)
+    f = np.stack([y, 0.5 * (rgb[..., 0] - y), 0.5 * (rgb[..., 2] - y)], 2)
+    for c, k in anim or ():
+        f[(np.abs(rgb - c) < 1e-3).all(-1)] = vp.sentinel(k)
+    return f.reshape(n * 360, 192)
 
 
 def pal_features():
     """(2, 16, 3) feature vector of each palette entry."""
     rgb = vp.PRGB
     y = rgb @ LUMA
-    return np.stack([y, 0.5 * (rgb[..., 0] - y), 0.5 * (rgb[..., 2] - y)], -1)
+    f = np.stack([y, 0.5 * (rgb[..., 0] - y), 0.5 * (rgb[..., 2] - y)], -1)
+    for e, k in (vp.ANIM or {}).items():
+        f[0, e] = vp.sentinel(k)
+    return f
 
 
 def phases(T):
@@ -519,16 +536,19 @@ def pick_device(want):
 
 
 class PairSnap:
-    def __init__(self, out, gain, max_b, device=None, vocab=None, prgb=None):
-        """vocab, prgb: a tile set and palettes of its own (areas.py), not OUT's."""
+    def __init__(self, out, gain, max_b, device=None, vocab=None, prgb=None, anim=None):
+        """vocab, prgb: a tile set and palettes of its own (areas.py), not OUT's;
+        anim: its palette's animated entries (areas.npz anim row)."""
         if prgb is not None:
             vp.PRGB = np.asarray(prgb, np.float32)
         else:
             set_palettes(out)
+        vp.ANIM, self.anim = anim_of(prgb, anim) if (anim is not None and prgb is not None) else (None, None)
         self.vocab = np.load(os.path.join(out, "vocab.npy")) if vocab is None else np.asarray(vocab)
         self.K = len(self.vocab)
         assert self.K <= 384, "dither needs VRAM 0x3000 for the B table"
         VF = vp.features(self.vocab[:, 0], self.vocab[:, 1:])
+        vp.ANIM = None
         self.cand = np.concatenate([vp.flip(VF, f) for f in range(4)]).astype(np.float32)
         self.gain, self.max_b = gain, max_b
         self.dev = device
@@ -557,7 +577,11 @@ class PairSnap:
         rgb = x.reshape(n, 18, 8, 20, 8, 3).permute(0, 1, 3, 2, 4, 5).reshape(n * 360, 64, 3)
         rgb = rgb.float() * (1.0 / 17.0)
         y = rgb @ self.tluma
-        T = torch.stack([y, 0.5 * (rgb[..., 0] - y), 0.5 * (rgb[..., 2] - y)], 2).reshape(n * 360, 192)
+        T = torch.stack([y, 0.5 * (rgb[..., 0] - y), 0.5 * (rgb[..., 2] - y)], 2)
+        for cc, k in self.anim or ():
+            hit = ((rgb - torch.from_numpy(cc).to(self.dev)).abs() < 1e-3).all(-1)
+            T[hit] = torch.from_numpy(vp.sentinel(k)).to(self.dev)
+        T = T.reshape(n * 360, 192)
         c = self.tc
         s1, d1 = self._tnear(T)
         a, _ = self._tnear(2 * T - c[s1])
@@ -590,7 +614,7 @@ class PairSnap:
         if self.dev is not None:
             return self._run_torch(imgs)
         n = len(imgs)
-        T = truth_features(imgs)
+        T = truth_features(imgs, self.anim or [])
         cand = self.cand
         s1, d1 = vp.nearest(T, cand)
         a, _ = vp.nearest(2 * T - cand[s1], cand)
@@ -700,9 +724,10 @@ def bake(o):
     else:
         # one fitter per area, and one per area for its buffer views (shared tiles only)
         na = len(ar["own"])
-        fitters = [PairSnap(o.out, o.gain, o.max_b, dev, areas_mod.vocab_of(ar, a), ar["rgb15"][a])
+        an = ar["anim"] if "anim" in ar else [None] * na
+        fitters = [PairSnap(o.out, o.gain, o.max_b, dev, areas_mod.vocab_of(ar, a), ar["rgb15"][a], an[a])
                    for a in range(na)]
-        fitters += [PairSnap(o.out, o.gain, o.max_b, dev, ar["shared"], ar["rgb15"][a]) for a in range(na)]
+        fitters += [PairSnap(o.out, o.gain, o.max_b, dev, ar["shared"], ar["rgb15"][a], an[a]) for a in range(na)]
         fit_of = (ar["area"].astype(np.int64) + na * ar["buffer"].astype(np.int64))
         ps = fitters[0]
         print("areas: %d, %d buffer spots" % (na, int(ar["buffer"].sum())), flush=True)

@@ -40,6 +40,15 @@ import pack_turntable as pt  # noqa: E402
 
 ROWS, COLS = 18, 20
 PAL = LUT = CANON = PRGB = None
+# first-palette entries the game animates (tools/meshbake/areas.py): entry
+# -> k. Their features are sentinels far from every real colour, so only
+# pixels baked in exactly that colour (also sentinels: rtx_meshbake.anim_truth)
+# match them, and nothing else borrows them.
+ANIM = None
+
+
+def sentinel(k):
+    return np.array([40.0 + 8.0 * k, 0.0, 0.0], np.float32)     # luma runs 0..15
 
 
 def init(design, lock):
@@ -75,6 +84,9 @@ def features(p, idx):
     rgb = PRGB[p[:, None], idx]                                   # n 64 3
     y = rgb @ np.array([0.299, 0.587, 0.114], np.float32)
     f = np.stack([y, 0.5 * (rgb[..., 0] - y), 0.5 * (rgb[..., 2] - y)], 2)
+    if ANIM:
+        for e, k in ANIM.items():
+            f[(p[:, None] == 0) & (idx == e)] = sentinel(k)
     return f.reshape(len(p), 192)
 
 

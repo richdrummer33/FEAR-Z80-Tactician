@@ -285,12 +285,25 @@ def train(mb, cfg_path, soup, out, area, buffer, shared, spots_per_area=24, head
         pick = ids[np.unique(np.linspace(0, len(ids) - 1, min(spots_per_area, len(ids))).round().astype(int))]
         sel += [nodes[i] for i in pick]
         lab += [a] * len(pick)
+    # and the spots nearest a mirror, every heading: the player's reflection
+    # needs tiles of its own to be recognisable
+    import torch_trace as tt
+    mo = tt.parse_args(list(cfg["trace"]))["mirror"]
+    near = set()
+    if mo:
+        _, P, _, M = tt.read_soup(soup)
+        cen = P[np.isin(M, mo[0])].mean(1)
+        xy = np.array([(x, y) for _, x, y, _ in nodes])
+        d = np.min(np.hypot(xy[:, None, 0] - cen[None, :, 0], xy[:, None, 1] - cen[None, :, 1]), 1)
+        near = set(int(i) for i in np.argsort(d)[:12] if d[i] < 160)
+        sel += [nodes[i] for i in sorted(near) if nodes[i] not in sel]
     views = [[] for _ in range(na)]
-    step("rendering sample views of %d areas (%d spots)" % (na, len(sel)))
+    step("rendering sample views of %d areas (%d spots, %d by a mirror)" % (na, len(sel), len(near)))
     for n, (k, h, img) in enumerate(mb.stream_views(soup, cfg, sel, os.path.join(out, "area_nodes.txt"),
                                                     tracer="optix")):
-        if h % heading_step == 0:
-            views[int(area[k])].append(img)
+        if h % heading_step == 0 or k in near:
+            for _ in range(4 if k in near else 1):          # the reflection weighs more
+                views[int(area[k])].append(img)
         report(n + 1, len(sel) * hd)
         if (n + 1) % (len(sel) * hd // 10) == 0:
             print("  [areas %4.0fs] rendered %d of %d sample views" % (time.time() - t0, n + 1, len(sel) * hd), flush=True)
@@ -318,6 +331,7 @@ def train(mb, cfg_path, soup, out, area, buffer, shared, spots_per_area=24, head
     for a in range(na):
         step("area %d / %d: tile keys" % (a + 1, na))
         vp.PRGB = rgbs[a].astype(np.float32)
+        vp.ANIM, mb.ANIM_RGB = mb.anim_of(rgbs[a], anim[a])
         ka, kb = [], []
         for s in range(0, len(views[a]), 200):
             x, y = mb.phases(mb.truth_features(views[a][s:s + 200]))
@@ -329,6 +343,7 @@ def train(mb, cfg_path, soup, out, area, buffer, shared, spots_per_area=24, head
         W.append(cnt.astype(np.float64) / cnt.sum())       # each area weighs the same
         F.append(vp.features(uniq[:, 0], uniq[:, 1:]))
         A.append(np.full(len(uniq), a))
+    vp.ANIM, mb.ANIM_RGB = None, None
     Kc, Fc, Wc, Ac = np.concatenate(K), np.concatenate(F), np.concatenate(W), np.concatenate(A)
     # shared tiles: the most used flat colours, then k-means over every area
     flat = (Kc[:, 1:] == Kc[:, 1:2]).all(1)
@@ -357,6 +372,7 @@ def train(mb, cfg_path, soup, out, area, buffer, shared, spots_per_area=24, head
     for a in range(na):
         step("area %d / %d: own tiles: %d" % (a + 1, na, na_t))
         vp.PRGB = rgbs[a].astype(np.float32)
+        vp.ANIM = mb.anim_of(rgbs[a], anim[a])[0]
         cand = np.concatenate([vp.flip(vp.features(sh[:, 0], sh[:, 1:]), f) for f in range(4)])
         _, d = vp.nearest(F[a].astype(np.float32), cand.astype(np.float32))
         wa = W[a] * (d + 1e-3)
@@ -370,6 +386,7 @@ def train(mb, cfg_path, soup, out, area, buffer, shared, spots_per_area=24, head
             t = np.unique(t, axis=0)
             t = np.concatenate([t, np.repeat(t[:1], na_t - len(t), 0)])
         own.append(t)
+    vp.ANIM = None
     sh = sh[:shared].astype(np.uint8)
     own = np.stack(own).astype(np.uint8)
     rgbs = np.stack(rgbs).astype(np.int64)
