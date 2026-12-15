@@ -465,7 +465,7 @@ class TorchTracer:
         c = self.anim_cols.clone()
         if t is None:
             return c
-        ph = int(t * 8) % 4                    # the game: a step every 8 frames... at 60 Hz, 7.5 a second
+        ph = int(t * 1.875) % 4                # the game: a step every 32 frames, at 60 Hz 1.875 a second
         c[1:5] = self.anim_cols[1 + (torch.arange(4, device=self.dev) + ph) % 4]
         pulse = 0.72 + 0.28 * math.cos(2 * math.pi * t / 2.0)      # a 2 s breath
         c[5:7] = (self.anim_cols[5:7] * pulse).round()

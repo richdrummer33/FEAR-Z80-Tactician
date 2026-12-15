@@ -71,7 +71,8 @@ class TorchTracer(torch_trace.TorchTracer):
         cache = self.__dict__.setdefault("_mir_scenes", {})
         if key not in cache:
             side = ((self.P - P0) * n).sum(2)                    # T 3
-            keep = torch.nonzero((side >= -1.0).all(1)).squeeze(1)
+            # in front of the plane, and not the mirror itself (the rays start behind it)
+            keep = torch.nonzero((side >= -1.0).all(1) & ~(side.abs() < 1.0).all(1)).squeeze(1)
             from types import SimpleNamespace
             import rtx_smoke
             self.rt_scene()

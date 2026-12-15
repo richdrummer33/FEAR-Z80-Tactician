@@ -2158,7 +2158,7 @@ static void ar_stream(uint8_t n){
     }
 }
 /* The area's palette animation (pack_persp.py anim_block), in the blank:
- * every 4 frames the lamps take the next of 30 breath steps (2 s); every 8
+ * every 4 frames the lamps take the next of 30 breath steps (2 s); every 32
  * the poison's 4 entries turn their colours round one place, so the
  * ripples baked into it flow. */
 static uint8_t an_t,an_ph,an_l;
@@ -2174,7 +2174,7 @@ static void ar_anim(void){
     b=(const uint8_t *)(0x8000u+FR_AREA_OWN*32u+32u);
     f=b[0];
     if(!f)return;
-    if(!(an_t&7u))an_ph=(uint8_t)((an_ph+1u)&3u);
+    if(!(an_t&31u))an_ph=(uint8_t)((an_ph+1u)&3u);
     if(f&1u)for(k=0u;k<4u;++k)cram_word(b[1u+k],b+7u+(uint8_t)(((k+an_ph)&3u)<<1));
     if(f&2u){
         if(++an_l>=30u)an_l=0u;
