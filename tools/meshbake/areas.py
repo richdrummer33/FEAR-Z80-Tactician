@@ -382,6 +382,7 @@ def train(mb, cfg_path, soup, out, area, buffer, shared, spots_per_area=24, head
     # views' tracer left cached otherwise spills the bake into system memory
     import gc
     del views
+    getattr(mb, "_TT", {}).clear()          # meshbake caches its tracers
     gc.collect()
     try:
         import torch

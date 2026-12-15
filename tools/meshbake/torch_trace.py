@@ -352,6 +352,9 @@ class TorchTracer:
     def _trace(self, O, D, tmin=0.5):
         """Nearest hit of rays from their own origins (brute force over every
         triangle, for the few reflected rays): tri (-1 none), t, u, v."""
+        if len(O) > 16384:                                   # bounded memory
+            parts = [self._trace(O[a:a + 16384], D[a:a + 16384], tmin) for a in range(0, len(O), 16384)]
+            return tuple(torch.cat([p[k] for p in parts]) for k in range(4))
         n = len(O)
         bt = torch.full((n,), float("inf"), device=self.dev)
         bi = torch.full((n,), -1, dtype=torch.long, device=self.dev)
@@ -377,6 +380,12 @@ class TorchTracer:
             bv = torch.where(better, v.gather(1, k[:, None])[:, 0], bv)
         return bi, bt, bu, bv
 
+    def _mirror_hits(self, o2, r, P, t, n, P0):
+        """What reflected rays (from the mirror points P, along r) hit: tri,
+        distance from the mirrored eye o2 (t to the mirror + beyond), u, v."""
+        tri, t2, u, v = self._trace(P, r)
+        return tri, t + t2, u, v
+
     def _player(self):
         if self._play is None:
             f = self.o["pshadow"][0] if self.o["pshadow"] else "build/meshbake/play_shadow.npz"
@@ -399,7 +408,6 @@ class TorchTracer:
         n = torch.where(((n * d).sum(1) > 0)[:, None], -n, n)          # facing the eye
         P = o + d * t[:, None]
         r = d - 2 * (d * n).sum(1)[:, None] * n
-        tri2, t2, u2, v2 = self._trace(P, r)
         col = torch.zeros_like(d)
         # one mirrored eye per plane (a door: one or two)
         off = (P * n).sum(1)
@@ -414,10 +422,9 @@ class TorchTracer:
                 s = (grp == g).nonzero()[:, 0]
                 ng, Pg = n[s[0]], P[s[0]]
                 o2 = o - 2 * ((o - Pg) * ng).sum() * ng                 # the eye behind the mirror
-                tt = t[s] + t2[s]
-                hit = tri2[s]
+                hit, tt, u2, v2 = self._mirror_hits(o2, r[s], P[s], t[s], ng, Pg)
                 c = self._shade(o2, r[s], hit, None if hh is None else hh[s],
-                                tuv=torch.stack([torch.where(hit >= 0, tt, torch.full_like(tt, 1e9)), u2[s], v2[s]], 1))
+                                tuv=torch.stack([torch.where(hit >= 0, tt, torch.full_like(tt, 1e9)), u2, v2], 1))
                 # the player, a sprite standing at the real eye, facing the mirror's eye
                 nb = torch.stack([o2[0] - o[0], o2[1] - o[1], torch.zeros_like(o[0])])
                 nn = float(nb.norm())

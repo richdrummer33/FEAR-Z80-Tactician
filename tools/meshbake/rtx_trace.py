@@ -64,6 +64,28 @@ class TorchTracer(torch_trace.TorchTracer):
         tri, tuv = self.rt_scene().trace(o.contiguous(), d.contiguous(), tmin)
         return tri.long(), tuv
 
+    def _mirror_hits(self, o2, r, P, t, n, P0):
+        """OptiX: trace from the mirrored eye through a scene of only the
+        triangles in front of the mirror's plane (cached per plane)."""
+        key = (tuple(torch.round(n * 64).long().tolist()), int(round(float((P0 * n).sum()))))
+        cache = self.__dict__.setdefault("_mir_scenes", {})
+        if key not in cache:
+            side = ((self.P - P0) * n).sum(2)                    # T 3
+            keep = torch.nonzero((side >= -1.0).all(1)).squeeze(1)
+            from types import SimpleNamespace
+            import rtx_smoke
+            self.rt_scene()
+            args = SimpleNamespace(device=self.P.get_device(), verbose=False)
+            _, load, cuda, nvcc, inc, version, major, minor, _ = rtx_smoke.setup(args)
+            ext, ptx = rtx_smoke.build_extension(args, load, cuda, nvcc, inc, version, major, minor)
+            cache[key] = (ext.Scene(self.P[keep].contiguous(), ptx), keep)
+        sc, keep = cache[key]
+        tri, tuv = sc.trace(o2.contiguous(), r.contiguous(), 1e-3)
+        tri = tri.long()
+        hit = tri >= 0
+        tri = torch.where(hit, keep[tri.clamp_min(0)], torch.full_like(tri, -1))
+        return tri, tuv[:, 0], tuv[:, 1], tuv[:, 2]
+
     def render_hits(self, o, d, tri, tuv=None):
         hh = self.headings()
         c = torch.empty((len(d), 3), device=self.dev)
