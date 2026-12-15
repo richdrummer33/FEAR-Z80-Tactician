@@ -30,6 +30,14 @@ Data, all read through slot 2 (0x8000) with 16-bit banks:
                patch a gap byte (words on from the last patch, or from word
                0) and the word, little-endian. B = A with the patches. A gap
                over 255 takes a filler patch that rewrites A's own word.
+               With edge masks (TILES_DIR/edges.npy, FR_EDGE) the patches are
+               followed by the view's masked cells: a count, then 5 bytes a
+               cell -- the high bits (bit 0 the cell's bit 8, bit 1 P's, bit
+               2 Q's, bits 3-5 the mask's bits 8-10), then the cell, P, Q
+               and mask low bytes.
+  edge banks   with edge masks, a bank per area: the area's tile set (shared,
+               then own), 32 bytes a tile, then the mask table from
+               FR_EDGE_MOFS, 8 bytes a mask (a row a byte, bit 7 left).
 
 DESIGN_JSON "-" takes LOCK_JSON as a palettes.json with a "cram" list (32
 words), as tools/meshbake/meshbake.py fits for a textured level.
@@ -155,6 +163,32 @@ def apply_patches(words, data):
     return w, 1 + 3 * data[0]
 
 
+def edge_list(e):
+    """A view's masked cells (E, 4) int (cell, P, Q, mask; -1 unused) -> bytes."""
+    e = [r for r in np.asarray(e).tolist() if r[0] >= 0]
+    out = bytearray((len(e),))
+    for c, p, q, m in e:
+        assert c < 512 and p < 512 and q < 512 and m < 2048
+        out += bytes(((c >> 8) | ((p >> 8) << 1) | ((q >> 8) << 2) | ((m >> 8) << 3),
+                      c & 255, p & 255, q & 255, m & 255))
+    return bytes(out)
+
+
+def read_edges(data):
+    """Host model of the ROM's list reader -> [(cell, P, Q, mask)], bytes used."""
+    out = []
+    for k in range(data[0]):
+        hi, c, p, q, m = data[1 + 5 * k:6 + 5 * k]
+        out.append((c | (hi & 1) << 8, p | (hi >> 1 & 1) << 8, q | (hi >> 2 & 1) << 8, m | (hi >> 3 & 7) << 8))
+    return out, 1 + 5 * data[0]
+
+
+def mask_rows(m):
+    """(n, 64) bool -> bytes, 8 a mask, bit 7 the left pixel."""
+    r = np.asarray(m, bool).reshape(-1, 8, 8).astype(np.uint8)
+    return (r * (1 << np.arange(7, -1, -1))).sum(2).astype(np.uint8).tobytes()
+
+
 def anim_block(ar, k):
     """Area k's palette animation (tools/meshbake/areas.py, torch_trace.py
     -poison / -lamp), 135 bytes: flags (1 poison, 2 lamps); the 4 poison
@@ -226,6 +260,14 @@ def main():
         start_area = int(ar["area"][lat["start_node"]])
         vocab = np.concatenate([ar["shared"], ar["own"][start_area]])
         assert len(vocab) == len(np.load(os.path.join(a.tiles, "vocab.npy")))
+    epath = os.path.join(a.tiles, "edges.npy")
+    edges = np.load(epath, mmap_mode="r") if os.path.exists(epath) else None
+    if edges is not None:
+        assert layb is not None and ar is not None, "edge masks: written for the dither and areas"
+        ej = json.load(open(os.path.join(a.tiles, "edges.json")))
+        emasks = np.load(os.path.join(a.tiles, "edge_masks.npy"))
+        assert len(edges) == len(lay) and edges.shape[1] == ej["E"]
+        assert ej["base"] == len(vocab) and ej["base"] + 3 * ej["E"] <= 360, "built tiles: 3 sets after the tile set"
     if a.design == "-":           # fitted palettes (tools/meshbake): LOCK is palettes.json
         _cram = json.load(open(a.lock))["cram"]
         if ar is not None:
@@ -267,16 +309,33 @@ def main():
             report(v + 1, len(lay))
         nbs = [p[0] for p in pl]
         streams = [s + p for s, p in zip(streams, pl)]
+    nes = []
+    if edges is not None:
+        step("masked cells")
+        for v in range(len(lay)):
+            el = edge_list(edges[v])
+            nes.append(el[0])
+            streams[v] += el
+            report(v + 1, len(lay))
     step("decode check (every %dth view)" % max(1, len(lay) // 3000))
-    for v in range(0, len(lay), max(1, len(lay) // 3000)):     # host check
+    check = set(range(0, len(lay), max(1, len(lay) // 3000)))
+    if nes:                       # and some views with masked cells
+        check |= set(np.nonzero(np.array(nes))[0][::max(1, int(np.count_nonzero(nes)) // 3000)].tolist())
+    for v in sorted(check):     # host check
         report(v + 1, len(lay))
         w, used = decode(streams[v], table)
         assert w == lay[v].tolist(), v
         if layb is not None:
             wb, n = apply_patches(w, streams[v][used:])
-            assert wb == layb[v].tolist() and used + n == len(streams[v]), v
-        else:
-            assert used == len(streams[v]), v
+            assert wb == layb[v].tolist(), v
+            used += n
+        if edges is not None:
+            el, n = read_edges(streams[v][used:])
+            assert el == [tuple(r) for r in np.asarray(edges[v]).tolist() if r[0] >= 0], v
+            for k, (c, *_) in enumerate(el):
+                assert w[c] & 0x1FF == ej["base"] + k and wb[c] == w[c], v
+            used += n
+        assert used == len(streams[v]), v
 
     step("laying out 16 KiB banks")
     # Banks
@@ -310,6 +369,18 @@ def main():
             abytes += t + b"\xff" * (BANK - len(t))
         area_bank = index_bank
         index_bank += len(abytes) // BANK
+    ebytes = b""
+    if edges is not None:
+        # a bank per area: its tile set, then the mask table
+        mofs = len(vocab) * 32
+        mt = mask_rows(emasks)
+        assert mofs + len(mt) <= BANK, "edge bank: %d tile bytes + %d mask bytes" % (mofs, len(mt))
+        for k in range(len(ar["own"])):
+            t = b"".join(pt.encode_tile(list(r[1:])) for r in np.concatenate([ar["shared"], ar["own"][k]]))
+            assert len(t) == mofs
+            ebytes += t + mt + b"\xff" * (BANK - mofs - len(mt))
+        edge_bank = index_bank
+        index_bank += len(ebytes) // BANK
     view_bank = index_bank + ibanks
     vbanks, cur, index = [], bytearray(), bytearray()
     for s in streams:
@@ -338,6 +409,7 @@ def main():
         f.write(tbytes + b"\xff" * (tbanks * BANK - len(tbytes)))
         f.write(tiles + b"\xff" * (BANK - len(tiles)))
         f.write(abytes)
+        f.write(ebytes)
         f.write(bytes(index) + b"\xff" * (ibanks * BANK - len(index)))
         for b in vbanks:
             f.write(b)
@@ -377,6 +449,14 @@ def main():
                 "#define FR_AREA_SHARED %du" % len(ar["shared"]),
                 "#define FR_AREA_OWN %du" % ar["own"].shape[1],
                 "#define FR_AREA_START %du" % start_area]
+    if edges is not None:
+        hdr += ["/* edge masks: up to FR_EDGE built tiles a view, in three sets of"
+                " FR_EDGE VRAM slots from FR_EDGE_BASE; bank FR_EDGE_BANK + area holds the"
+                " area's tile set (32 bytes a tile) and the masks from FR_EDGE_MOFS */",
+                "#define FR_EDGE %d" % ej["E"],
+                "#define FR_EDGE_BASE %du" % ej["base"],
+                "#define FR_EDGE_BANK %du" % edge_bank,
+                "#define FR_EDGE_MOFS %d" % mofs]
     hdr += [
            "#define FR_SHORT {%s}" % ",".join("0x%04X" % w for w in table)]
     floor = lat.get("node_floor")
@@ -436,6 +516,8 @@ def main():
            "banks": {"table": table_bank, "tiles": tile_bank, "index": index_bank,
                      "views": view_bank, "view_banks": len(vbanks), "end": end_bank},
            "image_used_mib": round(end_bank * BANK / 2 ** 20, 2), "cart_mib": a.cart_mib}
+    if nes:
+        rep["masked_cells"] = {"mean": round(float(np.mean(nes)), 2), "max": int(max(nes))}
     if nbs:
         rep["b_patches"] = {"mean": round(float(np.mean(nbs)), 1),
                             "p95": int(np.percentile(nbs, 95)), "max": int(max(nbs))}

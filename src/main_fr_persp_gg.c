@@ -113,6 +113,7 @@ __sfr __at 0x7E VDP_VCOUNT;
 #define BLANK_LINE 0xA8u
 #define SHOW_LINE 0x10u
 #define WRITE_LAST 0xC0u  /* latest start that still ends before line 0x18 */
+#define PATCH_LAST 0x68u  /* latest start of B's patches in the display phase */
 #define NT_ROW0 3u
 #define NONE 0xFFFFu
 #define HEAD_MASK (FR_HEADINGS - 1u)
@@ -161,6 +162,9 @@ volatile uint8_t g_fr_wend;      /* V counter after the last name write */
 volatile uint8_t g_fr_tx[2];
 #endif
 volatile uint8_t g_fr_t[4];      /* V counter: work start, after move, after decode */
+#ifdef FR_EN_TEST
+volatile uint8_t g_ls[13],g_ls2[13];   /* test: the last late frame's lines and states */
+#endif
 volatile uint8_t g_fr_phase;     /* dither: name table on screen, 0 = A, 1 = B */
 volatile uint8_t g_fr_step;      /* step: 0 none, else sub-height 1..4 */
 volatile uint8_t g_fr_vscroll;   /* vertical scroll register on screen */
@@ -316,8 +320,366 @@ void dec_run(void) __naked {
     __endasm;
 }
 static uint16_t g_dvbank;  /* the bank of the view being decoded */
+/* --- edge masks (tools/meshbake/edgemask.py) ------------------------------ */
+/* A view may name up to FR_EDGE cells "masked": tile P where a straight
+ * line's mask is set, tile Q where it is not, P and Q flipped alike (the name
+ * entry flips the built tile, so the Z80 never flips one). The view's list
+ * follows its B patches: a count, then 5 bytes a cell: the high bits (bit 0
+ * the cell's bit 8, bit 1 P's, bit 2 Q's, bits 3-5 the mask's bits 8-10),
+ * then the cell, P, Q and mask low bytes. The tiles are built into one of three sets of FR_EDGE
+ * VRAM slots from FR_EDGE_BASE: never the set either name table shows, nor
+ * the writer's (at most two of those differ, so one set is always free); the
+ * bake writes FR_EDGE_BASE + k into the k-th masked cell's name word, and the
+ * set's offset is added in RAM. P, Q and the masks come from bank
+ * FR_EDGE_BANK + area: the area's tile set (shared tiles, then its own), 32
+ * bytes a tile from 0x8000, then the masks, 8 bytes each (a row a byte, bit 7
+ * the left pixel) from 0x8000 + FR_EDGE_MOFS. A row whose mask is all clear
+ * or all set copies Q's or P's bytes; any other row is Q ^ ((P ^ Q) & mask).
+ * Building runs in the decode's own time, display and blank alike, a tile
+ * (about 7 lines) at a time while the line counter allows; the view counts as
+ * decoded once its tiles are built. Built tiles go to VRAM with the display
+ * on too: their slots are not on screen. */
+#ifndef FR_EDGE
+#define FR_EDGE 0
+#endif
+#if FR_EDGE
+#if !FR_DITHER || FR_BLEND
+#error "edge masks: written for the dither pipeline without blend"
+#endif
+static uint8_t g_ed_raw[FR_EDGE*5]; /* the view's list, as in ROM */
+static uint8_t g_ed_n,g_ed_k;      /* tiles listed, built */
+static uint8_t g_ed_st;            /* 0 decoding ops, 1 list to read, 2 building, 3 done */
+static uint8_t g_ed_buf;           /* the decode buffer, high byte */
+static uint8_t g_ed_area;          /* the area of the view to decode (set before dec_begin) */
+static uint8_t g_ed_add;           /* the set's offset, slots */
+static uint16_t g_ed_v;            /* VRAM write address of the next tile */
+static const uint8_t *g_ed_p;      /* its entry in g_ed_raw */
+static uint16_t g_ed_bank;
+static uint8_t g_ed_sq,g_ed_sw=0xFFu,g_ed_sa=0xFFu,g_ed_sb=0xFFu;  /* sets: decoder's, writer's, tables A and B */
+volatile uint16_t g_ed_tiles;      /* test: tiles built */
+static uint16_t g_ed_sp,g_ed_q;
+/* One tile: the entry (hi, cell, P, Q, mask) at hl, to g_ed_v. */
+static void ed_tile(const uint8_t *e) __naked {
+    (void)e;
+    __asm
+    ld a,(_g_ed_v)          ; e in hl (sdcccall 1)
+    out (0xBF),a
+    ld a,(_g_ed_v+1)
+    out (0xBF),a            ; VRAM write address
+    ld c,(hl)               ; c = the high bits
+    inc hl
+    inc hl
+    ld a,(hl)               ; P: 0x8000 + P * 32
+    inc hl
+    ld b,a
+    and #7
+    rrca
+    rrca
+    rrca
+    ld e,a
+    ld a,b
+    rrca
+    rrca
+    rrca
+    and #0x1F
+    bit 1,c
+    jr z,00002$
+    or #0x20
+00002$:
+    or #0x80
+    ld d,a                  ; de = P
+    ld a,(hl)               ; Q, the same way
+    inc hl
+    ld b,a
+    and #7
+    rrca
+    rrca
+    rrca
+    ld (_g_ed_q),a
+    ld a,b
+    rrca
+    rrca
+    rrca
+    and #0x1F
+    bit 2,c
+    jr z,00003$
+    or #0x20
+00003$:
+    or #0x80
+    ld (_g_ed_q+1),a
+    ld b,(hl)               ; the mask: 0x8000 + FR_EDGE_MOFS + M * 8
+    ld a,c
+    and #0x38               ; M bits 8-10, at 3-5: (M >> 5) & 0x38
+    ld c,a
+    ld a,b
+    rlca
+    rlca
+    rlca
+    ld l,a
+    and #0xF8
+    ld b,a                  ; low byte of M * 8
+    ld a,l
+    and #7                  ; M bits 5-7 -> 0-2
+    or c                    ; | bits 8-10 -> 3-5
+    ld h,a
+    ld l,b
+    ld bc,#(0x8000+FR_EDGE_MOFS)
+    add hl,bc               ; hl = the mask
+    ld (_g_ed_sp),sp
+    ld sp,hl                ; its rows, two a pop (interrupts are off)
+    ld hl,(_g_ed_q)         ; hl = Q
+    exx
+    ld b,#4                 ; (shadow B: row pairs left)
+    exx
+00001$:
+    pop bc                  ; this row's mask (c) and the next one's (b)
+    ld a,c
+    or a
+    jr z,00011$
+    inc a
+    jr z,00012$
+    ld a,(de)
+    xor (hl)
+    and c
+    xor (hl)
+    out (0xBE),a
+    inc e
+    inc l
+    ld a,(de)
+    xor (hl)
+    and c
+    xor (hl)
+    out (0xBE),a
+    inc e
+    inc l
+    ld a,(de)
+    xor (hl)
+    and c
+    xor (hl)
+    out (0xBE),a
+    inc e
+    inc l
+    ld a,(de)
+    xor (hl)
+    and c
+    xor (hl)
+    out (0xBE),a
+    inc e
+    inc l
+    jr 00013$
+00011$:                  ; mask row 0: the Q bytes
+    ld a,(hl)
+    out (0xBE),a
+    inc l
+    ld a,(hl)
+    out (0xBE),a
+    inc l
+    ld a,(hl)
+    out (0xBE),a
+    inc l
+    ld a,(hl)
+    out (0xBE),a
+    inc l
+    ld a,e
+    add a,#4
+    ld e,a
+    jr 00013$
+00012$:                  ; mask row 0xFF: the P bytes
+    ld a,(de)
+    out (0xBE),a
+    inc e
+    ld a,(de)
+    out (0xBE),a
+    inc e
+    ld a,(de)
+    out (0xBE),a
+    inc e
+    ld a,(de)
+    out (0xBE),a
+    inc e
+    ld a,l
+    add a,#4
+    ld l,a
+00013$:
+    ld a,b
+    or a
+    jr z,00014$
+    inc a
+    jr z,00015$
+    ld a,(de)
+    xor (hl)
+    and b
+    xor (hl)
+    out (0xBE),a
+    inc e
+    inc l
+    ld a,(de)
+    xor (hl)
+    and b
+    xor (hl)
+    out (0xBE),a
+    inc e
+    inc l
+    ld a,(de)
+    xor (hl)
+    and b
+    xor (hl)
+    out (0xBE),a
+    inc e
+    inc l
+    ld a,(de)
+    xor (hl)
+    and b
+    xor (hl)
+    out (0xBE),a
+    inc e
+    inc l
+    jr 00016$
+00014$:                  ; mask row 0: the Q bytes
+    ld a,(hl)
+    out (0xBE),a
+    inc l
+    ld a,(hl)
+    out (0xBE),a
+    inc l
+    ld a,(hl)
+    out (0xBE),a
+    inc l
+    ld a,(hl)
+    out (0xBE),a
+    inc l
+    ld a,e
+    add a,#4
+    ld e,a
+    jr 00016$
+00015$:                  ; mask row 0xFF: the P bytes
+    ld a,(de)
+    out (0xBE),a
+    inc e
+    ld a,(de)
+    out (0xBE),a
+    inc e
+    ld a,(de)
+    out (0xBE),a
+    inc e
+    ld a,(de)
+    out (0xBE),a
+    inc e
+    ld a,l
+    add a,#4
+    ld l,a
+00016$:
+    exx
+    dec b
+    exx
+    jp nz,00001$
+    ld sp,(_g_ed_sp)
+    ret
+    __endasm;
+}
+/* the set the next view's tiles go in */
+static void ed_begin(uint8_t buf){
+    uint8_t s;
+    for(s=0u;s<2u;++s)if(s!=g_ed_sa&&s!=g_ed_sb&&s!=g_ed_sw)break;
+    g_ed_sq=s;g_ed_buf=buf;g_ed_st=0u;g_ed_n=g_ed_k=0u;
+    g_ed_add=(uint8_t)(s*FR_EDGE);
+    g_ed_v=(uint16_t)((uint16_t)(FR_EDGE_BASE+g_ed_add)<<5)|0x4000u;
+    g_ed_p=g_ed_raw;
+    g_ed_bank=(uint16_t)(FR_EDGE_BANK+g_ed_area);
+}
+/* Whether a step of `lines` lines fits before the decode must stop. */
+static uint8_t ed_room(uint8_t mode,uint8_t lines){
+    uint8_t v=VDP_VCOUNT;
+    if(mode==2u)return 1u;
+    if(mode==0u)return (uint8_t)(v<(uint8_t)(g_dec_stop-lines));
+    /* the blank: up to line 0x0C, as the decode (0xA0..0xFF counts as before 0) */
+    if(v>=0xA0u)return (uint8_t)((uint8_t)(0x0Cu-v)>lines);
+    return (uint8_t)(v<0x0Cu&&(uint8_t)(0x0Cu-v)>lines);
+}
+/* The list (the view's bank mapped) into RAM, and the set's offset added to
+ * the masked cells' name words (about 15 lines for 16 cells). */
+static void ed_read(void) __naked {
+    __asm
+    ld hl,(_g_bsrc)
+    ld c,(hl)
+    ld b,#0
+    inc hl
+    add hl,bc
+    add hl,bc
+    add hl,bc               ; past the B patches
+    ld a,(hl)
+    inc hl
+    ld (_g_ed_n),a
+    or a
+    ret z
+    ld c,a
+    add a,a
+    add a,a
+    add a,c
+    ld c,a                  ; n * 5 bytes
+    ld de,#_g_ed_raw
+    ldir
+    ld a,(_g_ed_n)
+    ld b,a
+    ld hl,#_g_ed_raw
+00001$:
+    ld a,(hl)               ; the cell's bit 8 -> 2 (512 bytes)
+    and #1
+    add a,a
+    ld d,a
+    inc hl
+    ld a,(hl)
+    add a,a
+    ld e,a
+    ld a,(_g_ed_buf)
+    adc a,d
+    ld d,a                  ; de = its name word
+    ld a,(_g_ed_add)
+    ex de,hl
+    add a,(hl)
+    ld (hl),a
+    jr nc,00002$
+    inc hl
+    inc (hl)
+00002$:
+    ex de,hl
+    inc hl
+    inc hl
+    inc hl
+    inc hl
+    djnz 00001$
+    ret
+    __endasm;
+}
+#ifdef FR_EN_TEST
+volatile uint8_t g_ed_tm[4];       /* test: most lines an ed_read and a tile took */
+#endif
+static void ed_build(uint8_t mode){
+    map2(g_ed_bank);
+    while(g_ed_k<g_ed_n&&ed_room(mode,12u)){
+#ifdef FR_EN_TEST
+        uint8_t t0=VDP_VCOUNT,t1;
+#endif
+        ed_tile(g_ed_p);
+#ifdef FR_EN_TEST
+        t1=(uint8_t)(VDP_VCOUNT-t0);if(t1>g_ed_tm[1])g_ed_tm[1]=t1;
+#endif
+        g_ed_p+=5;g_ed_v+=32u;
+        ++g_ed_k;
+        ++g_ed_tiles;
+    }
+}
+#define ED_AREA(a) g_ed_area=(uint8_t)((a)&0x7Fu)
+#define ED_SET(x,y) x=y
+#else
+#define ED_AREA(a)
+#define ED_SET(x,y)
+#endif
 static void dec_begin_at(uint8_t buf){
     g_ddst=(uint8_t *)((uint16_t)buf<<8);g_dend_hi=(uint8_t)(buf+2u);g_dec_done=0u;g_dvbank=g_vbank;
+#if FR_EDGE
+    ed_begin(buf);
+#endif
 }
 static void dec_begin(void){dec_begin_at(BUF0);g_wbuf_hi=BUF0;}
 /* The view pipeline (no blend): a decoder and a writer, one buffer each.
@@ -329,9 +691,34 @@ static uint8_t w_in_b;      /* the writer's A layout went into table B */
 static uint16_t q_node,l_node,q_vbank,w_vbank;
 static const uint8_t *q_bsrc,*w_bsrc;
 /* the whole view now (boot, steps) */
+#if FR_EDGE
+/* some of it, in the time left (mode 0 display on, 1 blank, 2 all): the ops,
+ * then the masked cells' list, then their tiles */
+static void dec_some(uint8_t mode){
+    if(g_ed_st==0u){
+        map2(g_dvbank);g_dec_mode=mode;dec_run();
+        if(!g_dec_done)return;
+        g_dec_done=0u;g_ed_st=1u;
+    }
+    if(g_ed_st==1u){
+        if(!ed_room(mode,24u))return;
+#ifdef FR_EN_TEST
+        {uint8_t t0=VDP_VCOUNT,t1;
+#endif
+        map2(g_dvbank);ed_read();g_ed_st=2u;
+#ifdef FR_EN_TEST
+        t1=(uint8_t)(VDP_VCOUNT-t0);if(t1>g_ed_tm[0])g_ed_tm[0]=t1;}
+#endif
+    }
+    ed_build(mode);
+    if(g_ed_k>=g_ed_n){g_dec_done=1u;g_ed_st=3u;}
+}
+static void fr_decode(void){dec_begin();dec_some(2u);}
+#else
 static void fr_decode(void){dec_begin();g_dec_mode=2u;dec_run();}
 /* some of it, in the time left (mode 0 display on, 1 blank) */
 static void dec_some(uint8_t mode){map2(g_dvbank);g_dec_mode=mode;dec_run();}
+#endif
 
 /* Dither: B's patches (count, then gap / word lo / word hi) onto the
  * decoded view in RAM; the view's bank must be in slot 2. */
@@ -2263,8 +2650,10 @@ void main(void){
 #if FR_AREAS
     ar_ta=ar_tb=area_of(pend_node);
     if((uint8_t)(ar_ta&0x7Fu)!=ar_pal)ar_palette((uint8_t)(ar_ta&0x7Fu));   /* a buffer spot of another area */
+    ED_AREA(ar_ta);
 #endif
     locate(pend_node,pend_head);fr_decode();
+    ED_SET(g_ed_sa,g_ed_sq);ED_SET(g_ed_sb,g_ed_sq);ED_SET(g_ed_sw,g_ed_sq);
     g_wtab=TAB_A;fr_write();
     map2(g_vbank);fr_patch();
     g_wtab=TAB_B;fr_write();
@@ -2296,7 +2685,11 @@ void main(void){
             /* a step: sub-height st_k (1..4), its first blank writes */
             uint8_t ok=(uint8_t)(s>=BLANK_LINE&&s<WRITE_LAST);
             if(st_need){
-                if(ok){g_wtab=st_need;fr_write();g_fr_wend=VDP_VCOUNT;st_need=0u;
+                if(ok){g_wtab=st_need;fr_write();g_fr_wend=VDP_VCOUNT;
+#if FR_EDGE
+                    if(st_need==TAB_A)g_ed_sa=g_ed_sw;else g_ed_sb=g_ed_sw;
+#endif
+                    st_need=0u;
 #if FR_AREAS
                     if((uint8_t)(ar_w&0x7Fu)!=ar_pal)ar_palette((uint8_t)(ar_w&0x7Fu));
 #endif
@@ -2308,6 +2701,7 @@ void main(void){
             if(!st_need){
                 if(st_k==4u){                 /* at rest on the new node */
                     ta_node=tb_node=pend_node;ta_head=tb_head=pend_head;
+                    ED_SET(g_ed_sa,g_ed_sw);ED_SET(g_ed_sb,g_ed_sw);
 #if FR_AREAS
                     ar_ta=ar_tb=ar_w;
 #endif
@@ -2356,10 +2750,12 @@ void main(void){
             uint8_t to_a=(uint8_t)(stage==1u?phase:w_in_b);
             g_fr_t[3]=s;
             if(to_a){g_wtab=TAB_A;fr_write();ta_node=pend_node;ta_head=pend_head;phase=0u;
+                ED_SET(g_ed_sa,g_ed_sw);
 #if FR_AREAS
                 ar_ta=ar_w;
 #endif
             }else{g_wtab=TAB_B;fr_write();tb_node=pend_node;tb_head=pend_head;phase=1u;
+                ED_SET(g_ed_sb,g_ed_sw);
 #if FR_AREAS
                 ar_tb=ar_w;
 #endif
@@ -2422,7 +2818,7 @@ step_blank_done:
 #endif
            ){
             pend_node=q_node;pend_head=q_head;w_buf=q_buf;w_vbank=q_vbank;w_bsrc=q_bsrc;
-            g_wbuf_hi=w_buf;g_dq=0u;stage=1u;
+            g_wbuf_hi=w_buf;g_dq=0u;stage=1u;ED_SET(g_ed_sw,g_ed_sq);
 #if FR_AREAS
             ar_w=ar_q;
 #endif
@@ -2482,8 +2878,10 @@ step_blank_done:
             st_k=1u;st_f=0u;st_need=0u;st_patched=0u;
 #if FR_AREAS
             ar_w=area_of(pend_node);ar_ta=ar_tb=0u;   /* mixed tables: no streaming during the step */
+            ED_AREA(ar_w);
 #endif
             locate(pend_node,pend_head);dec_begin();w_buf=BUF0;l_node=pend_node;l_head=pend_head;
+            ED_SET(g_ed_sw,g_ed_sq);
 #if FR_BLEND
             ram_ok=0u;
 #endif
@@ -2528,7 +2926,9 @@ step_blank_done:
             }
         }
 #else
-        if(stage==2u){
+        /* B's patches cost up to ~36 lines: after monsters that went
+         * first and ran long, they wait a frame (else the frame runs late) */
+        if(stage==2u&&VDP_VCOUNT<PATCH_LAST){
             map2(w_vbank);g_bsrc=w_bsrc;g_wbuf_hi=w_buf;
             fr_patch();
             stage=3u;
@@ -2547,7 +2947,7 @@ step_blank_done:
 #endif
            ){            /* the writer takes the decoded view */
             pend_node=q_node;pend_head=q_head;w_buf=q_buf;w_vbank=q_vbank;w_bsrc=q_bsrc;
-            g_wbuf_hi=w_buf;g_dq=0u;stage=1u;
+            g_wbuf_hi=w_buf;g_dq=0u;stage=1u;ED_SET(g_ed_sw,g_ed_sq);
 #if FR_AREAS
             ar_w=ar_q;
 #endif
@@ -2560,6 +2960,7 @@ step_blank_done:
             q_node=l_node=g_want;q_head=l_head=want_head;
 #if FR_AREAS
             ar_q=area_of(q_node);
+            ED_AREA(ar_q);
 #endif
             q_buf=(uint8_t)(w_buf^(BUF0^BUF1));   /* not the writer's */
             locate(q_node,q_head);
@@ -2567,7 +2968,13 @@ step_blank_done:
             g_dq=1u;
         }
         if(g_dq==1u){
+#ifdef FR_EN_TEST
+            g_ls[8]=VDP_VCOUNT;g_ls[10]=g_ed_st;
+#endif
             dec_some(0u);
+#ifdef FR_EN_TEST
+            g_ls[9]=VDP_VCOUNT;g_ls[11]=g_ed_st;
+#endif
             if(g_dec_done){g_dq=2u;q_bsrc=g_bsrc;}
         }
 #endif
@@ -2586,7 +2993,16 @@ work_done:
 #endif
         g_fr_t[2]=VDP_VCOUNT;
         g_fr_vline=VDP_VCOUNT;
-        if(!on_window(g_fr_vline))++g_fr_late;
+        if(!on_window(g_fr_vline)){++g_fr_late;
+#ifdef FR_EN_TEST
+            g_ls[0]=g_fr_t[0];g_ls[1]=g_fr_t[1];g_ls[2]=g_fr_t[2];g_ls[3]=g_en_tm[0];g_ls[4]=g_en_tm[1];g_ls[5]=stage;g_ls[6]=g_dq;g_ls[7]=en_early;
+            g_ls[12]=st_k;
+            {uint8_t k;for(k=0u;k<13u;++k)g_ls2[k]=g_ls[k];}
+#endif
+        }
+#ifdef FR_EN_TEST
+        g_ls[8]=g_ls[9]=g_ls[10]=g_ls[11]=0xEEu;
+#endif
     }
     }
 #else
