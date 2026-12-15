@@ -2132,12 +2132,18 @@ static void ar_out(const uint8_t *src) __naked {
     ret
     __endasm;
 }
+#ifdef FR_LINEPAL
+static void lp_build(const uint8_t *pal);
+#endif
 /* The area's first palette into CRAM 0-15 (in a blank). */
 static void ar_palette(uint8_t a){
     map2((uint16_t)(FR_AREA_BANK+1u+a));
     VDP_CTRL=0x00u;VDP_CTRL=0xC0u;
     g_ar_n=32u;ar_out((const uint8_t *)(0x8000u+FR_AREA_OWN*32u));
     ar_pal=a;
+#ifdef FR_LINEPAL
+    lp_build((const uint8_t *)(0x8000u+FR_AREA_OWN*32u));
+#endif
 }
 /* Up to n of the streaming area's tiles, while the blank lasts. */
 static void ar_stream(uint8_t n){
@@ -2192,6 +2198,111 @@ static void ar_track(uint16_t node){
 }
 #endif
 
+/* --- palette bands (FR_LINEPAL) ----------------------------------------------- */
+/* Experiment: the VDP line interrupt re-colours LP_K first-palette entries
+ * (CRAM LP_FIRST..) every 8 lines, so each tile row of the view has its own
+ * colours for them. Interrupts are on only while the picture is drawn
+ * (display(1) at line 0x10 to the blank at 0xA8): the blank's name writes
+ * must not be split by the handler's CRAM address. The line counter is 7,
+ * so the handler runs on lines 7, 15, 23 ... and the one on line 23+8r sets
+ * view row r's colours (the GG shows from line 24). Each record of lp_tab
+ * is the CRAM address byte, 0xC0, then the K colour words; records past
+ * the last row repeat it, for lines the picture does not show.
+ * LP_DEMO: a test ramp (rows lighter toward the top and bottom) so the
+ * bands can be seen (2: every other row redder); else every row gets the area's own colours (cost only).
+ * The build points the reset vector at 0x38 to fr_line_isr. */
+#ifdef FR_LINEPAL
+#ifndef LP_K
+#define LP_K 4
+#endif
+#ifndef LP_FIRST
+#define LP_FIRST 8
+#endif
+#ifndef LP_DEMO
+#define LP_DEMO 0
+#endif
+#define LP_REC (2u+2u*LP_K)
+#define LP_RECS 22u
+uint8_t lp_tab[LP_RECS*LP_REC];
+uint8_t *lp_ptr;
+volatile uint16_t g_lp_ints;     /* test: handler runs */
+void fr_line_isr(void) __naked {
+    __asm
+    push af
+    push hl
+    push bc
+    in a,(#0xBF)             ; acknowledge
+    ld hl,(_lp_ptr)
+    ld c,#0xBF
+    outi                     ; CRAM address
+    outi
+    dec c
+    .rept 2*LP_K
+    outi
+    .endm
+    ld (_lp_ptr),hl
+#ifdef FR_EN_TEST
+    ld hl,(_g_lp_ints)
+    inc hl
+    ld (_g_lp_ints),hl
+#endif
+    pop bc
+    pop hl
+    pop af
+    ei
+    reti
+    __endasm;
+}
+/* The rows' colours from the area's palette (in a blank, after ar_palette). */
+static void lp_build(const uint8_t *pal){
+    uint8_t r,k,*d=lp_tab;
+    for(r=0u;r<LP_RECS;++r){
+        uint8_t rr=(uint8_t)(r<18u?r:17u);
+        *d++=(uint8_t)(LP_FIRST*2u);*d++=0xC0u;
+        for(k=0u;k<2u*LP_K;k+=2u){
+            uint8_t lo=pal[LP_FIRST*2u+k],hi=pal[LP_FIRST*2u+k+1u];
+#if LP_DEMO==2
+            if(rr&1u){   /* stripes: every other row redder, to see the bands */
+                uint8_t c0=(uint8_t)(lo&15u);
+                c0=(uint8_t)(c0+6u>15u?15u:c0+6u);
+                lo=(uint8_t)((lo&0xF0u)|c0);
+            }
+#elif LP_DEMO
+            {   /* lighter by up to 3 levels toward the top and bottom rows */
+                uint8_t up=(uint8_t)(rr<9u?(9u-rr)/3u:(rr-8u)/3u);
+                uint8_t c0=(uint8_t)(lo&15u),c1=(uint8_t)(lo>>4),c2=(uint8_t)(hi&15u);
+                c0=(uint8_t)(c0+up>15u?15u:c0+up);c1=(uint8_t)(c1+up>15u?15u:c1+up);c2=(uint8_t)(c2+up>15u?15u:c2+up);
+                lo=(uint8_t)(c0|(c1<<4));hi=c2;
+            }
+#endif
+            *d++=lo;*d++=hi;
+        }
+    }
+}
+/* Handler on: from the top of the picture (interrupts off before this). */
+static void lp_on(void){
+    lp_ptr=lp_tab;
+    __asm
+    in a,(#0xBF)             ; drop a line flag raised in the blank
+    __endasm;
+    VDP_CTRL=7u;VDP_CTRL=VDP_R10;
+    VDP_CTRL=(uint8_t)(shadow_VDP_R0|R0_IE1);VDP_CTRL=VDP_R0;
+    __asm
+    ei
+    __endasm;
+}
+/* Handler off: at the blank, before any VDP write. */
+static void lp_off(void){
+    __asm
+    di
+    __endasm;
+    VDP_CTRL=shadow_VDP_R0;VDP_CTRL=VDP_R0;
+}
+#else
+#define lp_on()
+#define lp_off()
+#endif
+
 /* --- main --------------------------------------------------------------------- */
 #if FR_ENEMY
 static const uint16_t g_cram[32]=FR_EN_CRAM;   /* a few second-palette entries are the enemy's */
@@ -2230,6 +2341,10 @@ void main(void){
     for(i=0u;i<32u*28u;++i){VDP_DATA=0u;VDP_DATA=0u;}
 #if FR_AREAS
     ar_pal=ar_tiles=FR_AREA_START;
+#ifdef FR_LINEPAL
+    map2((uint16_t)(FR_AREA_BANK+1u+FR_AREA_START));
+    lp_build((const uint8_t *)(0x8000u+FR_AREA_OWN*32u));
+#endif
 #endif
 #ifdef FR_GUN
     /* the shotgun's patterns past the scenery's tiles, the puff in the spare pair */
@@ -2287,6 +2402,7 @@ void main(void){
         uint8_t en_wr=0u;
 #endif
         while(on_window(VDP_VCOUNT)){}
+        lp_off();
         display(0u);
         /* blank: a pending table write (A, then B a blank later), else the
          * other table; then the register flip and the scroll */
@@ -2430,6 +2546,7 @@ step_blank_done:
 #endif
         while(!on_window(VDP_VCOUNT)){}
         display(1u);
+        lp_on();
         g_fr_node=sh_node;g_fr_head=sh_head;g_fr_scroll=s;g_fr_phase=phase;
         /* display on: input, movement; B's patches, or the next decode */
         g_fr_t[0]=VDP_VCOUNT;

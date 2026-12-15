@@ -12,6 +12,19 @@ OBJ=$PACK/obj; rm -rf "$OBJ"; mkdir -p "$OBJ"
 "$LCC" -mz80:gg -Wl-j -Wm-yoA -Wm-yt0x00 -I"$PACK" -Isrc -Wf--opt-code-speed ${FR_CFLAGS:-} \
   -c -o "$OBJ/main.o" "$ROOT/src/${FR_MAIN:-main_freeroam_gg.c}"
 "$LCC" -mz80:gg -Wl-j -Wm-yoA -Wm-yt0x00 -o "$OBJ/base.gg" "$OBJ/main.o"
+# FR_LINEPAL: the interrupt vector at 0x38 (GBDK's jp _INT_ISR) jumps to fr_line_isr
+if grep -q "DEF _fr_line_isr " "$OBJ/base.noi" 2>/dev/null; then
+  python3 - "$OBJ/base.gg" "$OBJ/base.noi" <<'PY'
+import re, sys
+rom, noi = sys.argv[1], open(sys.argv[2]).read()
+a = int(re.search(r"DEF _fr_line_isr 0x([0-9A-Fa-f]+)", noi).group(1), 16)
+b = bytearray(open(rom, "rb").read())
+assert b[0x38] == 0xC3, "no jp at 0x38"
+b[0x39], b[0x3A] = a & 255, a >> 8
+open(rom, "wb").write(b)
+print("0x38 -> _fr_line_isr 0x%04X" % a)
+PY
+fi
 BANK=$(sed -n 's/#define FR_DATA_BANK \([0-9]*\)u/\1/p' "$PACK/fr_data.h")
 python3 "$GGX_BUILD" "$OBJ/base.gg" "$OUT" --size-mib "$SIZE" --asset "$BANK" 0 "$PACK/fr_data.bin"
 cp "$OBJ/base.noi" "${OUT%.gg}.noi" 2>/dev/null || true
