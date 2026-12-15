@@ -155,6 +155,26 @@ def apply_patches(words, data):
     return w, 1 + 3 * data[0]
 
 
+def anim_block(ar, k):
+    """Area k's palette animation (tools/meshbake/areas.py, torch_trace.py
+    -poison / -lamp), 135 bytes: flags (1 poison, 2 lamps); the 4 poison
+    entries; the lamp core and glow entries; the 4 poison colours (CRAM
+    words, in phase order); 30 steps of the lamps' breath (core, glow)."""
+    an = ar["anim"][k] if "anim" in ar else [-1] * 6
+    cram = ar["cram"][k]
+    rgb = lambda w: np.array([w & 15, (w >> 4) & 15, (w >> 8) & 15], float)
+    word = lambda c: int(c[0]) | int(c[1]) << 4 | int(c[2]) << 8
+    pz, lm = an[0] >= 0, an[4] >= 0
+    b = bytes([pz | lm << 1] + [max(int(i), 0) for i in an])
+    b += b"".join(int(cram[i] if pz else 0).to_bytes(2, "little") for i in an[:4])
+    for s in range(30):
+        pulse = 0.72 + 0.28 * math.cos(2 * math.pi * s / 30)       # torch_trace.anim_colours: a 2 s breath
+        for i in an[4:]:
+            b += (word(np.round(rgb(int(cram[i])) * pulse)) if lm else 0).to_bytes(2, "little")
+    assert len(b) == 135
+    return b
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("design")
@@ -286,6 +306,7 @@ def main():
         for k in range(nab):
             t = b"".join(pt.encode_tile(list(r[1:])) for r in ar["own"][k])
             t += b"".join(int(c).to_bytes(2, "little") for c in ar["cram"][k][:16])
+            t += anim_block(ar, k)
             abytes += t + b"\xff" * (BANK - len(t))
         area_bank = index_bank
         index_bank += len(abytes) // BANK

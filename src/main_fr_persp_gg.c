@@ -2157,6 +2157,31 @@ static void ar_stream(uint8_t n){
         if(ar_k>=FR_AREA_OWN){ar_tiles=ar_str;ar_str=0xFFu;break;}
     }
 }
+/* The area's palette animation (pack_persp.py anim_block), in the blank:
+ * every 4 frames the lamps take the next of 30 breath steps (2 s); every 8
+ * the poison's 4 entries turn their colours round one place, so the
+ * ripples baked into it flow. */
+static uint8_t an_t,an_ph,an_l;
+static void cram_word(uint8_t idx,const uint8_t *w){
+    VDP_CTRL=(uint8_t)(idx<<1);VDP_CTRL=0xC0u;
+    VDP_DATA=w[0];VDP_DATA=w[1];
+}
+static void ar_anim(void){
+    const uint8_t *b;
+    uint8_t k,f;
+    if((++an_t)&3u)return;
+    map2((uint16_t)(FR_AREA_BANK+1u+ar_pal));
+    b=(const uint8_t *)(0x8000u+FR_AREA_OWN*32u+32u);
+    f=b[0];
+    if(!f)return;
+    if(!(an_t&7u))an_ph=(uint8_t)((an_ph+1u)&3u);
+    if(f&1u)for(k=0u;k<4u;++k)cram_word(b[1u+k],b+7u+(uint8_t)(((k+an_ph)&3u)<<1));
+    if(f&2u){
+        if(++an_l>=30u)an_l=0u;
+        cram_word(b[5],b+15u+(uint8_t)(an_l<<2));
+        cram_word(b[6],b+17u+(uint8_t)(an_l<<2));
+    }
+}
 /* Display phase: stream the area of the player's spot. */
 static void ar_track(uint16_t node){
     uint8_t a;
@@ -2383,6 +2408,7 @@ step_blank_done:
 #if FR_AREAS
         /* the next area's tiles: a few a blank, the whole blank while a view waits for them */
         ar_stream((uint8_t)(g_dq==2u&&!ar_ready(ar_q)?255u:(stage==0u&&g_dq==0u?16u:8u)));
+        {uint8_t v=VDP_VCOUNT;if(v>=BLANK_LINE&&v<0xF0u)ar_anim();}
 #endif
 #if !FR_BLEND
         /* the rest of the blank: decode */

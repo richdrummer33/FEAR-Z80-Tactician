@@ -195,16 +195,19 @@ def _pal_lab(pp, rgb):
     return pp.to_lab(np.asarray(rgb, np.float64))
 
 
-def area_palette(pp, cells, gpal, rng, iters=4):
-    """First palette for one area: 14 colours fitted to the area's cells
+def area_palette(pp, cells, gpal, rng, iters=4, extra=()):
+    """First palette for one area: colours fitted to the area's cells
     (Oklab, each cell drawn by its better palette, the second palette held
     at the global one), plus the global first palette's white and sun
-    yellow (its two lightest entries). -> (16, 3) rgb15, darkest first."""
+    yellow (its two lightest entries) and `extra`, exact colours the game
+    animates (the poison's and the lamps', when the area shows them).
+    -> (16, 3) rgb15, darkest first."""
     g0, g1 = np.asarray(gpal[0], np.float64), np.asarray(gpal[1], np.float64)
     luma = np.array([0.299, 0.587, 0.114])
     fixed_i = np.argsort(-(g0 @ luma))[:2]
-    fixed = g0[fixed_i]
+    fixed = np.concatenate([g0[fixed_i], np.asarray(extra, np.float64).reshape(-1, 3)])
     free = np.delete(g0, fixed_i, 0)
+    free = free[np.argsort(-(free @ luma))][:16 - len(fixed)]
     L1 = _pal_lab(pp, g1)
     Lf = _pal_lab(pp, fixed)
     Lfree = _pal_lab(pp, free)
@@ -220,15 +223,34 @@ def area_palette(pp, cells, gpal, rng, iters=4):
         df = ((px[:, None] - Lf[None]) ** 2 * pp.WEIGHT).sum(-1).min(1)
         dv = ((px[:, None] - Lfree[None]) ** 2 * pp.WEIGHT).sum(-1).min(1)
         px = px[dv <= df]
-        Lfree = pp.kmeans(px, 14, 6, rng, init=Lfree.copy())
+        Lfree = pp.kmeans(px, len(Lfree), 6, rng, init=Lfree.copy())
     rgb_free = pp.snap(Lfree)[0]
+    seen = set(tuple(f) for f in fixed)          # distinct entries; the fixed ones stay exact
+    for i in range(len(rgb_free)):
+        while tuple(rgb_free[i]) in seen:
+            rgb_free[i] = np.maximum(rgb_free[i] - 1, 0)
+            if not rgb_free[i].any() and tuple(rgb_free[i]) in seen:
+                rgb_free[i] = rng.integers(0, 4, 3)
+        seen.add(tuple(rgb_free[i]))
     rgb = np.concatenate([rgb_free, fixed])
-    seen = set()
-    for i in range(len(rgb)):                    # distinct entries
-        while tuple(rgb[i]) in seen:
-            rgb[i] = np.maximum(rgb[i] - 1, 0)
-        seen.add(tuple(rgb[i]))
     return rgb[np.argsort(rgb @ luma, kind="stable")].astype(int)
+
+
+def anim_colours(cfg_trace):
+    """The exact colours of the scene's -poison (4) and -lamp (2), GG levels."""
+    import torch_trace as tt
+    o = tt.parse_args(list(cfg_trace))
+    pz = np.array(o["poison"][3:15], int).reshape(4, 3) if o["poison"] else np.zeros((0, 3), int)
+    lm = np.array(o["lamp"][2:8], int).reshape(2, 3) if o["lamp"] else np.zeros((0, 3), int)
+    return pz, lm
+
+
+def shows(views, cols, min_px=40):
+    """Do these views have at least min_px pixels of every colour in cols?"""
+    if len(cols) == 0:
+        return False
+    v = views.reshape(-1, 3)
+    return all(int((v == (c * 17)).all(1).sum()) >= min_px for c in cols)
 
 
 def cram_of(rgb):
@@ -240,9 +262,15 @@ def train(mb, cfg_path, soup, out, area, buffer, shared, spots_per_area=24, head
     """Sample views per area, then per-area first palettes, SHARED tiles
     every area uses and 360 - SHARED tiles of each area's own. Writes
     OUT/areas.npz and OUT/areas.json."""
+    import time
     import vocab_probe as vp
     import pack_pano as pp
-    from progress import step, report
+    from progress import step as _step, report
+    t0 = time.time()
+
+    def step(text):                    # also plainly in the bake's window (progress.py only speaks to bake_ui)
+        _step(text)
+        print("  [areas %4.0fs] %s" % (time.time() - t0, text), flush=True)
     rng = np.random.default_rng(seed)
     cfg = mb.load_cfg(cfg_path)
     nodes = mb.load_nodes(out)
@@ -264,15 +292,26 @@ def train(mb, cfg_path, soup, out, area, buffer, shared, spots_per_area=24, head
         if h % heading_step == 0:
             views[int(area[k])].append(img)
         report(n + 1, len(sel) * hd)
+        if (n + 1) % (len(sel) * hd // 10) == 0:
+            print("  [areas %4.0fs] rendered %d of %d sample views" % (time.time() - t0, n + 1, len(sel) * hd), flush=True)
     views = [np.stack(v) for v in views]
-    # palettes
-    rgbs = []
+    # palettes, with the animated colours where the area shows them
+    pz, lm = anim_colours(cfg["trace"])
+    rgbs, anim = [], np.full((na, 6), -1, np.int64)      # palette entries: poison 0-3, lamp core, glow
     for a in range(na):
         step("area %d / %d: palette" % (a + 1, na))
+        hp, hl = shows(views[a], pz), shows(views[a], lm)
+        extra = [c for c, on in ((pz, hp), (lm, hl)) if on]
+        extra = np.concatenate(extra) if extra else np.zeros((0, 3), int)
         im = views[a].astype(np.float32) * (15.0 / 255.0)
         cells = im.reshape(len(im), 18, 8, 20, 8, 3).transpose(0, 1, 3, 2, 4, 5).reshape(-1, 64, 3)
         cells = cells[rng.choice(len(cells), min(len(cells), 6000), replace=False)]
-        p0 = area_palette(pp, pp.to_lab(cells.astype(np.float64)), grgb, rng)
+        p0 = area_palette(pp, pp.to_lab(cells.astype(np.float64)), grgb, rng, extra=extra)
+        find = lambda c: int(np.nonzero((p0 == c).all(1))[0][0])
+        if hp:
+            anim[a, :4] = [find(c) for c in pz]
+        if hl:
+            anim[a, 4:] = [find(c) for c in lm]
         rgbs.append(np.stack([p0, grgb[1].astype(int)]))
     # keys and features per area, in the area's colours
     K, F, W, A = [], [], [], []
@@ -335,10 +374,20 @@ def train(mb, cfg_path, soup, out, area, buffer, shared, spots_per_area=24, head
     own = np.stack(own).astype(np.uint8)
     rgbs = np.stack(rgbs).astype(np.int64)
     np.savez(os.path.join(out, "areas.npz"), area=area.astype(np.uint8), buffer=buffer.astype(np.uint8),
-             shared=sh, own=own, rgb15=rgbs, cram=np.array([cram_of(r) for r in rgbs], np.int64))
+             shared=sh, own=own, rgb15=rgbs, cram=np.array([cram_of(r) for r in rgbs], np.int64), anim=anim)
     info = {"areas": na, "shared": int(shared), "own": int(na_t), "sample_views": [len(v) for v in views],
-            "palettes": [r[0].tolist() for r in rgbs]}
+            "palettes": [r[0].tolist() for r in rgbs], "anim_entries": anim.tolist()}
     json.dump(info, open(os.path.join(out, "areas.json"), "w"), indent=1)
+    # hand the GPU back before the bake builds its own tracer: what the sample
+    # views' tracer left cached otherwise spills the bake into system memory
+    import gc
+    del views
+    gc.collect()
+    try:
+        import torch
+        torch.cuda.empty_cache()
+    except Exception:
+        pass
     return info
 
 

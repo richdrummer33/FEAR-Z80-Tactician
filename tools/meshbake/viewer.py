@@ -67,7 +67,7 @@ class Scene:
         self.params = {"sun_az": to["sun"][0], "sun_el": to["sun"][1], "sun_k": to["sun"][2],
                        "soft": soft, "shaft_k": sh[7] if to["shaft"] else 0.0, "shaft_hard": hard,
                        "bloom": bl[0], "exposure": to["exposure"], "ambient": 1.0,
-                       "fast": True, "gg": False}
+                       "fast": True, "gg": False, "anim": True}
         self.ps = to["pshadow"]
         if self.ps:
             self.params.update({"pshadow": True, "pshadow_soft": self.ps[2] if len(self.ps) > 2 else 1.0,
@@ -135,6 +135,8 @@ class Scene:
                 if light:
                     self.focus_at = [x, y]
             z, off = self.floor_eye(x, y)
+            # the poison's ripples and the lamps' breathing (-poison, -lamp) as the game plays them
+            self.T.anim_t = time.time() % 3600 if p.get("anim") else None
             t = time.time()
             img = self.T.view(x, y, z, yaw).cpu().numpy()
             dt = time.time() - t

@@ -74,7 +74,7 @@ def parse_args(args):
          "fogsky": 0, "linfog": [0.0, 0.0, 0.0], "linfogcol": [0.62, 0.50, 0.38], "mip": None,
          "camlight": [0.0, 1.0, 0], "tone": [0.0, 1.0], "lcache": 0.0,
          "suncore": None, "bloom": None, "shaft": None, "suntint": None, "sunpath": None,
-         "shaftphase": [0.35, 0.65, 3.0], "pshadow": None}
+         "shaftphase": [0.35, 0.65, 3.0], "pshadow": None, "poison": None, "lamp": None, "mirror": None}
     fl = lambda v: [float(x) for x in v.split(",")]
     i = 0
     while i < len(args):
@@ -101,6 +101,8 @@ def parse_args(args):
             o[k] = v
         elif k == "pshadow":
             a = v.split(","); o[k] = [a[0]] + [float(x) for x in a[1:]]
+        elif k in ("poison", "lamp", "mirror"):
+            a = v.split(","); o[k] = [[int(m) for m in a[0].split(":")]] + [float(x) for x in a[1:]]
         # -ao -sunrange -lcfocus -w -h -planar -headings: C side / fixed here
     return o
 
@@ -214,6 +216,8 @@ class TorchTracer:
         self.mfb = torch.as_tensor(np.array([m[1] != 0 for m in mats]), device=dev)
         self.msun = f32([o["matsun"].get(i, 1.0) for i in range(nmat)])
         self.msat = f32([o["matsat"].get(i, o["sat"]) for i in range(nmat)])
+        self.nmat = nmat
+        self._anim_load()
         self.mw0 = f32([m[2] for m in mats]); self.mh0 = f32([m[3] for m in mats])
         levels = [build_mips(m[4]) if o["mip"] is not None else [m[4].astype(np.float32) / 255.0]
                   for m in mats]
@@ -301,6 +305,206 @@ class TorchTracer:
         self.ps = None
         if o["pshadow"]:
             self._ps_load(o["pshadow"])
+        self._anim_load()
+
+    # ------------------------------------------------- palette animation
+    # -poison MATS,WAVE,ANGLE,R,G,B x4 (GG levels 0-15): the poison's pixels
+    # show one of 4 exact colours by a ripple's phase over the floor
+    # (WAVE world units a ripple, running at ANGLE degrees); the Game Gear
+    # then turns its palette entries round, so the ripples flow.
+    # -lamp MATS,THRESH,R,G,B x2: a lamp texel lighter than THRESH shows the
+    # core colour, one lighter than THRESH * 0.6 the glow colour; the game
+    # pulses those two entries. MATS: material numbers joined by ":".
+    # anim_t: None for a bake (the exact colours, phase 0); a time in seconds
+    # for the viewer, which shows the animation as the game will.
+    anim_t = None
+
+    def _anim_load(self):
+        o = self.o
+        self.mpoison = torch.zeros(self.nmat, dtype=torch.bool, device=self.dev)
+        self.mlamp = torch.zeros(self.nmat, dtype=torch.bool, device=self.dev)
+        self.anim_cols = None
+        cols = [[0, 0, 0]] * 7
+        if o["poison"]:
+            for m in o["poison"][0]:
+                self.mpoison[m] = True
+            v = o["poison"][3:]
+            for k in range(4):
+                cols[1 + k] = v[3 * k:3 * k + 3]
+        if o["lamp"]:
+            for m in o["lamp"][0]:
+                self.mlamp[m] = True
+            v = o["lamp"][2:]
+            cols[5], cols[6] = v[0:3], v[3:6]
+        if o["poison"] or o["lamp"]:
+            self.anim_cols = torch.tensor(cols, dtype=torch.float32, device=self.dev)
+        self._mks = None
+        # -mirror MATS,K,R,G,B: surfaces that reflect (K of their colour is the
+        # reflection, tinted R,G,B: a metal's sheen), the player's sprite
+        # (the -pshadow sprites' colours) standing in the reflection
+        self.mmirror = torch.zeros(self.nmat, dtype=torch.bool, device=self.dev)
+        if o["mirror"]:
+            for m in o["mirror"][0]:
+                self.mmirror[m] = True
+        self._in_mirror = False
+        self._play = None
+
+    def _trace(self, O, D, tmin=0.5):
+        """Nearest hit of rays from their own origins (brute force over every
+        triangle, for the few reflected rays): tri (-1 none), t, u, v."""
+        n = len(O)
+        bt = torch.full((n,), float("inf"), device=self.dev)
+        bi = torch.full((n,), -1, dtype=torch.long, device=self.dev)
+        bu = torch.zeros(n, device=self.dev); bv = torch.zeros(n, device=self.dev)
+        T = len(self.P)
+        for a in range(0, T, 32):
+            e1, e2, p0 = self.E1[a:a + 32], self.E2[a:a + 32], self.P[a:a + 32, 0]
+            pv = torch.cross(D[:, None, :].expand(-1, len(e1), -1), e2[None].expand(n, -1, -1), dim=2)
+            det = (e1[None] * pv).sum(2)
+            ok = det.abs() >= 1e-9
+            idt = 1.0 / torch.where(ok, det, torch.ones_like(det))
+            tv = O[:, None, :] - p0[None]
+            u = (tv * pv).sum(2) * idt
+            qv = torch.cross(tv, e1[None].expand(n, -1, -1), dim=2)
+            v = (D[:, None, :] * qv).sum(2) * idt
+            t = (e2[None] * qv).sum(2) * idt
+            ok &= (u >= 0) & (u <= 1) & (v >= 0) & (u + v <= 1) & (t > tmin)
+            t = torch.where(ok, t, torch.full_like(t, float("inf")))
+            tm, k = t.min(1)
+            better = tm < bt
+            bt = torch.where(better, tm, bt); bi = torch.where(better, k + a, bi)
+            bu = torch.where(better, u.gather(1, k[:, None])[:, 0], bu)
+            bv = torch.where(better, v.gather(1, k[:, None])[:, 0], bv)
+        return bi, bt, bu, bv
+
+    def _player(self):
+        if self._play is None:
+            f = self.o["pshadow"][0] if self.o["pshadow"] else "build/meshbake/play_shadow.npz"
+            if not os.path.isabs(f) and not os.path.exists(f):
+                f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", f)
+            z = np.load(f)
+            assert "C" in z, "%s has no colours: make it again with tools/meshbake/player_sprites.py" % f
+            L, T = (float(v) for v in z["anchor"])
+            eye = self.o["pshadow"][4] if self.o["pshadow"] and len(self.o["pshadow"]) > 4 else 41.0
+            self._play = {"A": torch.tensor(z["A"], device=self.dev),
+                          "C": torch.tensor(z["C"], device=self.dev).float() / 255.0,
+                          "L": L, "T": T, "eye": eye, "scale": eye / (T - float(z["headrow"]))}
+        return self._play
+
+    def _mirror(self, o, d, t, t_i, hh):
+        """Colour seen in the mirror for primary samples d hitting mirror
+        triangles t_i at distance t: (n, 3)."""
+        K = self.o["mirror"]
+        n = self.N[t_i]
+        n = torch.where(((n * d).sum(1) > 0)[:, None], -n, n)          # facing the eye
+        P = o + d * t[:, None]
+        r = d - 2 * (d * n).sum(1)[:, None] * n
+        tri2, t2, u2, v2 = self._trace(P, r)
+        col = torch.zeros_like(d)
+        # one mirrored eye per plane (a door: one or two)
+        off = (P * n).sum(1)
+        key = torch.round(n * 64).long() * 100000 + torch.round(off).long()[:, None]
+        _, grp = torch.unique(key, dim=0, return_inverse=True)
+        pl = self._player()
+        keep = (self._mks, self.shaft, self.ps)
+        self._mks, self.shaft = None, None
+        self._in_mirror = True
+        try:
+            for g in range(int(grp.max()) + 1):
+                s = (grp == g).nonzero()[:, 0]
+                ng, Pg = n[s[0]], P[s[0]]
+                o2 = o - 2 * ((o - Pg) * ng).sum() * ng                 # the eye behind the mirror
+                tt = t[s] + t2[s]
+                hit = tri2[s]
+                c = self._shade(o2, r[s], hit, None if hh is None else hh[s],
+                                tuv=torch.stack([torch.where(hit >= 0, tt, torch.full_like(tt, 1e9)), u2[s], v2[s]], 1))
+                # the player, a sprite standing at the real eye, facing the mirror's eye
+                nb = torch.stack([o2[0] - o[0], o2[1] - o[1], torch.zeros_like(o[0])])
+                nn = float(nb.norm())
+                if nn > 1e-3:
+                    nb = nb / nn
+                    rt = torch.stack([-nb[1], nb[0], torch.zeros_like(nb[0])])
+                    Pb = torch.stack([o[0], o[1], o[2] - pl["eye"]])
+                    rs = r[s]
+                    den = (rs * nb).sum(1)
+                    sb = ((Pb - o2) * nb).sum() / torch.where(den.abs() > 1e-6, den, torch.ones_like(den))
+                    q = o2 + rs * sb[:, None]
+                    u = -((q - Pb) * rt).sum(1) / pl["scale"] + pl["L"]         # a mirror shows him flipped
+                    v = pl["T"] - (q[:, 2] - Pb[2]) / pl["scale"]
+                    A, C = pl["A"], pl["C"]
+                    _, Hs, Ws = A.shape
+                    ok = (den.abs() > 1e-6) & (sb > 0) & (sb < tt) & (u >= 0) & (u < Ws) & (v >= 0) & (v < Hs)
+                    if ok.any():
+                        if hh is not None:
+                            fw = self.fw[hh[s]]
+                        else:
+                            fw = self.fw[:1].expand(len(s), -1)
+                        a_view = math.atan2(-float(nb[1]), -float(nb[0]))
+                        a_face = torch.atan2(fw[:, 1], fw[:, 0])
+                        rot = torch.floor(((a_view - a_face) * (180 / math.pi) + 202.5) % 360 / 45).long() % 8
+                        sid = rot                                          # standing: frame A
+                        ui, vi = u.long().clamp(0, Ws - 1), v.long().clamp(0, Hs - 1)
+                        al = A[sid, vi, ui] * ok
+                        lit = 0.85 * self.ambcol.mean()
+                        c = c * (1 - al[:, None]) + C[sid, vi, ui] * lit * al[:, None]
+                col[s] = c
+        finally:
+            self._mks, self.shaft, self.ps = keep
+            self._in_mirror = False
+        return col * torch.tensor(K[2:5], device=self.dev)
+
+    def anim_colours(self, t=None):
+        """(7, 3) GG levels of marks 0..6 at time t (None: phase 0)."""
+        c = self.anim_cols.clone()
+        if t is None:
+            return c
+        ph = int(t * 8) % 4                    # the game: a step every 8 frames... at 60 Hz, 7.5 a second
+        c[1:5] = self.anim_cols[1 + (torch.arange(4, device=self.dev) + ph) % 4]
+        pulse = 0.72 + 0.28 * math.cos(2 * math.pi * t / 2.0)      # a 2 s breath
+        c[5:7] = (self.anim_cols[5:7] * pulse).round()
+        return c
+
+    def _anim_marks(self, o, d, t, m, px):
+        """Mark codes of shaded samples: 1..4 poison phase, 5 lamp core, 6 lamp glow."""
+        mk = torch.zeros(len(d), dtype=torch.uint8, device=self.dev)
+        if self.o["poison"]:
+            pz = self.mpoison[m]
+            if pz.any():
+                wave, ang = self.o["poison"][1], math.radians(self.o["poison"][2])
+                p = o + d[pz] * t[pz, None]
+                u = (p[:, 0] * math.cos(ang) + p[:, 1] * math.sin(ang)) / wave
+                u = u + 0.18 * torch.sin(p[:, 0] * (2.3 / wave) - p[:, 1] * (1.7 / wave))
+                y = px[pz] @ torch.tensor([0.299, 0.587, 0.114], device=self.dev)
+                u = u + 0.6 * y                    # the texture's own blotches ride on the ripple
+                mk[pz] = (1 + ((u - u.floor()) * 4).floor().clamp(0, 3)).to(torch.uint8)
+        if self.o["lamp"]:
+            lm = self.mlamp[m]
+            if lm.any():
+                y = px[lm] @ torch.tensor([0.299, 0.587, 0.114], device=self.dev)
+                th = self.o["lamp"][1]
+                v = torch.where(y > th, 5, torch.where(y > th * 0.6, 6, 0)).to(torch.uint8)
+                mk[lm] = v
+        return mk
+
+    def _finish(self, c, d, tri):
+        """Bloom, the samples to pixels, tone; then pixels most of whose
+        samples carry an animation mark take its exact colour."""
+        if self.o["bloom"]:
+            c = self._bloom(c, d, tri)
+        S = self.SS
+        c = c.reshape(self.NH, self.H, S, self.W, S, 3).mean((2, 4))
+        img = (self._tone(c) * 255 + 0.5).floor().to(torch.uint8)
+        if self._mks is not None:
+            mk = torch.cat(self._mks).reshape(self.NH, self.H, S, self.W, S).permute(0, 1, 3, 2, 4) \
+                .reshape(self.NH, self.H, self.W, S * S).long()
+            self._mks = None
+            cnt = torch.nn.functional.one_hot(mk, 7)[..., 1:].sum(3)          # NH H W 6
+            best, which = cnt.max(3)
+            on = best * 2 >= S * S
+            if on.any():
+                col = (self.anim_colours(self.anim_t) * 17).to(torch.uint8)
+                img[on] = col[1 + which[on]]
+        return img
 
     def _ps_load(self, a):
         f = a[0]
@@ -645,6 +849,8 @@ class TorchTracer:
             out[skyish] = self._sky(d[skyish])
         sel = torch.nonzero(~skyish).squeeze(1)
         if len(sel) == 0:
+            if self.anim_cols is not None and self._mks is not None:
+                self._mks.append(torch.zeros(len(out), dtype=torch.uint8, device=self.dev))
             return out
         d, t_i = d[sel], trc[sel]
         m = self.M[t_i]
@@ -716,10 +922,21 @@ class TorchTracer:
         y = 0.299 * c[:, 0] + 0.587 * c[:, 1] + 0.114 * c[:, 2]
         c = y[:, None] + (c - y[:, None]) * sat[:, None]
         out[sel] = torch.where((t >= fmax)[:, None], fogc, c)   # past the fog: fog only
+        if self.o["mirror"] and not self._in_mirror:
+            mm = self.mmirror[m]
+            if mm.any():
+                k = self.o["mirror"][1]
+                ms = sel[mm]
+                refl = self._mirror(o, d[mm], t[mm], t_i[mm], None if hh is None else hh[sel][mm])
+                out[ms] = out[ms] * (1 - k) + refl * k
         if self.shaft is not None:
             tt = torch.full((len(out),), 1e9, device=self.dev)
             tt[sel] = t
             out += self._shafts(o, dall, tt)
+        if self.anim_cols is not None and self._mks is not None:
+            mk = torch.zeros(len(out), dtype=torch.uint8, device=self.dev)
+            mk[sel] = self._anim_marks(o, d, t, m, px)
+            self._mks.append(mk)
         return out
 
     def _shafts(self, o, d, t, steps=24, reach=1400.0):
@@ -763,12 +980,10 @@ class TorchTracer:
         d = self._dirs(hh, rem // SW, rem % SW)
         c = torch.empty((len(idx), 3), device=self.dev)
         step = 1 << 21
+        self._mks = [] if self.anim_cols is not None else None
         for a in range(0, len(idx), step):
             c[a:a + step] = self._shade(o, d[a:a + step], tri[a:a + step], hh[a:a + step])
-        if self.o["bloom"]:
-            c = self._bloom(c, d, tri)
-        c = c.reshape(NH, self.H, S, self.W, S, 3).mean((2, 4))
-        return (self._tone(c) * 255 + 0.5).floor().to(torch.uint8)
+        return self._finish(c, d, tri)
 
 
 def stream_views(tracer, nodes):

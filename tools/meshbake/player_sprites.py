@@ -8,7 +8,8 @@ writes the masks to build/ (git-ignored).
 
     python3 tools/meshbake/player_sprites.py WAD [--out build/meshbake/play_shadow.npz]
 
-The npz holds A (32, H, W) float alpha (index frame*8 + rotation-1, every
+The npz holds A (32, H, W) float alpha, C (32, H, W, 3) the sprites'
+colours (for -mirror's reflection of the player) (index frame*8 + rotation-1, every
 sprite padded to one size) and anchor (32, 2): Doom's left and top offsets
 (the feet's column, and how far above the feet the top row is), plus
 headrow: the row, counted from the top of the tallest standing sprite, of
@@ -40,15 +41,17 @@ def main():
     B = max(mk.shape[0] - top for _, mk, _, top in fr.values())
     H, W = T + max(B, 0), L + R
     A = np.zeros((32, H, W), np.float32)
-    for (f, r), (_, mk, left, top) in fr.items():
+    C = np.zeros((32, H, W, 3), np.uint8)
+    for (f, r), (rgb, mk, left, top) in fr.items():
         i = "ABCD".index(f) * 8 + r - 1
         y0, x0 = T - top, L - left
         A[i, y0:y0 + mk.shape[0], x0:x0 + mk.shape[1]] = mk
+        C[i, y0:y0 + mk.shape[0], x0:x0 + mk.shape[1]] = rgb
     rows = np.nonzero(A.max((0, 2)) > 0)[0]
     top_row = int(rows[0])
     head = top_row + 4                    # the upper middle of the helmet
     os.makedirs(os.path.dirname(os.path.abspath(o.out)), exist_ok=True)
-    np.savez_compressed(o.out, A=A, anchor=np.array([L, T], np.float32), headrow=np.float32(head))
+    np.savez_compressed(o.out, A=A, C=C, anchor=np.array([L, T], np.float32), headrow=np.float32(head))
     print("%s: 32 sprites %dx%d, feet at column %d row %d, eye row %d (%d px above the feet)"
           % (o.out, W, H, L, T, head, T - head))
 

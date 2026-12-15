@@ -68,14 +68,11 @@ class TorchTracer(torch_trace.TorchTracer):
         hh = self.headings()
         c = torch.empty((len(d), 3), device=self.dev)
         step = 1 << 21
+        self._mks = [] if self.anim_cols is not None else None
         for a in range(0, len(d), step):
             b = min(a + step, len(d))
             c[a:b] = self._shade(o, d[a:b], tri[a:b], hh[a:b], None if tuv is None else tuv[a:b])
-        if self.o["bloom"]:
-            c = self._bloom(c, d, tri)
-        S = self.SS
-        c = c.reshape(self.NH, self.H, S, self.W, S, 3).mean((2, 4))
-        return (self._tone(c) * 255 + 0.5).floor().to(torch.uint8)
+        return self._finish(c, d, tri)
 
     @torch.no_grad()
     def node(self, x, y, z):
