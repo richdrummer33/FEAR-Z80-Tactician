@@ -2093,6 +2093,80 @@ static void error_screen(void){
     for(;;){}
 }
 
+/* --- areas (tools/meshbake/areas.py) ---------------------------------------- */
+/* Each area has its own first palette and tiles FR_AREA_SHARED..359 (its
+ * own); tiles below are shared. A spot in a buffer (bit 7 of its area byte)
+ * shows a view on the shared tiles only, so while both name tables hold
+ * buffer views the next area's tiles stream into VRAM unseen, a few a blank.
+ * A view outside the buffer waits until its area's tiles are whole. The
+ * palette changes in the blank that writes the first view of its area. */
+#ifndef FR_AREAS
+#define FR_AREAS 0
+#endif
+#if FR_AREAS
+uint8_t ar_pal;          /* area whose palette is in CRAM */
+uint8_t ar_tiles;        /* area whose own tiles are whole in VRAM, 0xFF none */
+uint8_t ar_str=0xFFu;    /* area streaming, 0xFF none */
+uint8_t ar_k;            /* its tiles written */
+uint8_t ar_ta,ar_tb;     /* area bytes of the views in tables A and B */
+uint8_t ar_q,ar_w;       /* of the decoded view, of the writer's */
+static uint8_t ar_want=0xFFu;   /* of the player's spot */
+static uint16_t ar_wnode=0xFFFFu;
+volatile uint8_t g_ar_wait;     /* test: frames a view waited for its tiles */
+static uint8_t ar_ws;           /* frames the decoded view has waited */
+static uint8_t area_of(uint16_t node){
+    map2(FR_AREA_BANK);
+    return *(const uint8_t *)(0x8000u+node);
+}
+static uint8_t ar_ready(uint8_t b){
+    return (uint8_t)((b&0x80u)||b==ar_tiles);
+}
+static uint8_t g_ar_n;
+static void ar_out(const uint8_t *src) __naked {
+    (void)src;
+    __asm
+    ld a,(_g_ar_n)          ; src in hl (sdcccall 1)
+    ld b,a
+    ld c,#0xBE
+    otir
+    ret
+    __endasm;
+}
+/* The area's first palette into CRAM 0-15 (in a blank). */
+static void ar_palette(uint8_t a){
+    map2((uint16_t)(FR_AREA_BANK+1u+a));
+    VDP_CTRL=0x00u;VDP_CTRL=0xC0u;
+    g_ar_n=32u;ar_out((const uint8_t *)(0x8000u+FR_AREA_OWN*32u));
+    ar_pal=a;
+}
+/* Up to n of the streaming area's tiles, while the blank lasts. */
+static void ar_stream(uint8_t n){
+    uint8_t v;
+    if(ar_str==0xFFu)return;
+    /* a table shows the old area's own tiles: wait, unless a view has been
+     * waiting long (a jump past the buffer: a moment of wrong tiles, not a hang) */
+    if(!(ar_ta&ar_tb&0x80u)&&ar_ws<20u)return;
+    map2((uint16_t)(FR_AREA_BANK+1u+ar_str));
+    while(n){
+        v=VDP_VCOUNT;
+        if(v<BLANK_LINE||v>=0xE8u)break;
+        if(!ar_k)ar_tiles=0xFFu;
+        vram_addr((uint16_t)((FR_AREA_SHARED+(uint16_t)ar_k)<<5));
+        g_ar_n=32u;ar_out((const uint8_t *)(0x8000u+((uint16_t)ar_k<<5)));
+        ++ar_k;--n;
+        if(ar_k>=FR_AREA_OWN){ar_tiles=ar_str;ar_str=0xFFu;break;}
+    }
+}
+/* Display phase: stream the area of the player's spot. */
+static void ar_track(uint16_t node){
+    uint8_t a;
+    if(node!=ar_wnode){ar_wnode=node;ar_want=area_of(node);}
+    a=(uint8_t)(ar_want&0x7Fu);
+    if(a!=ar_tiles&&a!=ar_str){ar_str=a;ar_k=0u;}
+    else if(a==ar_tiles&&ar_str!=0xFFu&&!ar_k)ar_str=0xFFu;   /* back before a tile went out */
+}
+#endif
+
 /* --- main --------------------------------------------------------------------- */
 #if FR_ENEMY
 static const uint16_t g_cram[32]=FR_EN_CRAM;   /* a few second-palette entries are the enemy's */
@@ -2129,6 +2203,9 @@ void main(void){
     for(i=0u;i<FR_TILES*32u;++i)VDP_DATA=((const uint8_t *)0x8000u)[i];
     vram_addr(0x3800u);
     for(i=0u;i<32u*28u;++i){VDP_DATA=0u;VDP_DATA=0u;}
+#if FR_AREAS
+    ar_pal=ar_tiles=FR_AREA_START;
+#endif
 #ifdef FR_GUN
     /* the shotgun's patterns past the scenery's tiles, the puff in the spare pair */
     vram_addr((uint16_t)(0x2000u+((uint16_t)FR_GUN_PAT<<5)));
@@ -2158,6 +2235,10 @@ void main(void){
 #endif
     ta_node=tb_node=pend_node=g_want;ta_head=tb_head=pend_head=heading_now();
     l_node=ta_node;l_head=ta_head;
+#if FR_AREAS
+    ar_ta=ar_tb=area_of(pend_node);
+    if((uint8_t)(ar_ta&0x7Fu)!=ar_pal)ar_palette((uint8_t)(ar_ta&0x7Fu));   /* a buffer spot of another area */
+#endif
     locate(pend_node,pend_head);fr_decode();
     g_wtab=TAB_A;fr_write();
     map2(g_vbank);fr_patch();
@@ -2191,6 +2272,9 @@ void main(void){
             uint8_t ok=(uint8_t)(s>=BLANK_LINE&&s<WRITE_LAST);
             if(st_need){
                 if(ok){g_wtab=st_need;fr_write();g_fr_wend=VDP_VCOUNT;st_need=0u;
+#if FR_AREAS
+                    if((uint8_t)(ar_w&0x7Fu)!=ar_pal)ar_palette((uint8_t)(ar_w&0x7Fu));
+#endif
 #if FR_ENEMY
                     en_wr=1u;g_en_vnode=pend_node;g_en_vhead=pend_head;
 #endif
@@ -2199,6 +2283,9 @@ void main(void){
             if(!st_need){
                 if(st_k==4u){                 /* at rest on the new node */
                     ta_node=tb_node=pend_node;ta_head=tb_head=pend_head;
+#if FR_AREAS
+                    ar_ta=ar_tb=ar_w;
+#endif
                     st_k=0u;phase^=1u;g_step_busy=0u;g_fr_step=0u;set_vscroll(0);   /* both tables hold it: keep alternating */
                     ++g_fr_swaps;
                     goto step_shown;
@@ -2243,8 +2330,18 @@ void main(void){
              * agree, waited for ever) */
             uint8_t to_a=(uint8_t)(stage==1u?phase:w_in_b);
             g_fr_t[3]=s;
-            if(to_a){g_wtab=TAB_A;fr_write();ta_node=pend_node;ta_head=pend_head;phase=0u;}
-            else{g_wtab=TAB_B;fr_write();tb_node=pend_node;tb_head=pend_head;phase=1u;}
+            if(to_a){g_wtab=TAB_A;fr_write();ta_node=pend_node;ta_head=pend_head;phase=0u;
+#if FR_AREAS
+                ar_ta=ar_w;
+#endif
+            }else{g_wtab=TAB_B;fr_write();tb_node=pend_node;tb_head=pend_head;phase=1u;
+#if FR_AREAS
+                ar_tb=ar_w;
+#endif
+            }
+#if FR_AREAS
+            if((uint8_t)(ar_w&0x7Fu)!=ar_pal)ar_palette((uint8_t)(ar_w&0x7Fu));
+#endif
             if(stage==1u)w_in_b=(uint8_t)!to_a;
             g_fr_wend=VDP_VCOUNT;
 #if FR_ENEMY
@@ -2283,15 +2380,26 @@ step_blank_done:
         g_bl[1]=VDP_VCOUNT;
 #endif
 #endif
+#if FR_AREAS
+        /* the next area's tiles: a few a blank, the whole blank while a view waits for them */
+        ar_stream((uint8_t)(g_dq==2u&&!ar_ready(ar_q)?255u:(stage==0u&&g_dq==0u?16u:8u)));
+#endif
 #if !FR_BLEND
         /* the rest of the blank: decode */
 #if FR_STEPS
         if(st_k){if(!g_dec_done)dec_some(1u);}else
 #endif
         if(g_dq==1u){dec_some(1u);if(g_dec_done){g_dq=2u;q_bsrc=g_bsrc;}}
-        if(stage==0u&&g_dq==2u){
+        if(stage==0u&&g_dq==2u
+#if FR_AREAS
+           &&ar_ready(ar_q)
+#endif
+           ){
             pend_node=q_node;pend_head=q_head;w_buf=q_buf;w_vbank=q_vbank;w_bsrc=q_bsrc;
             g_wbuf_hi=w_buf;g_dq=0u;stage=1u;
+#if FR_AREAS
+            ar_w=ar_q;
+#endif
         }
 #endif
         while(!on_window(VDP_VCOUNT)){}
@@ -2332,6 +2440,11 @@ step_blank_done:
             else if(st_k==3u&&!st_need&&!st_patched){map2(g_vbank);fr_patch();st_patched=1u;}
             goto work_done;
         }
+#if FR_AREAS
+        if(g_step_req&&stage==0u&&ta_node==tb_node&&ta_head==tb_head&&!ar_ready(area_of(g_want))){
+            ar_track(g_want);goto work_done;                         /* a step into an area not loaded: later */
+        }
+#endif
         if(g_step_req&&stage==0u&&ta_node==tb_node&&ta_head==tb_head){
             int16_t dz=(int16_t)zq(g_want)-(int16_t)zq(ta_node);   /* 2 units a count */
             uint8_t az=(uint8_t)(dz<0?-dz:dz);
@@ -2341,6 +2454,9 @@ step_blank_done:
             st_d=(int8_t)(((int16_t)-dz*2*FR_STEP_PX_X16+(dz<0?8:-8))/16);
             st_len=(uint8_t)((az*2u*FR_STEP_SUBF+7u)/8u);if(st_len<2u)st_len=2u;
             st_k=1u;st_f=0u;st_need=0u;st_patched=0u;
+#if FR_AREAS
+            ar_w=area_of(pend_node);ar_ta=ar_tb=0u;   /* mixed tables: no streaming during the step */
+#endif
             locate(pend_node,pend_head);dec_begin();w_buf=BUF0;l_node=pend_node;l_head=pend_head;
 #if FR_BLEND
             ram_ok=0u;
@@ -2391,9 +2507,24 @@ step_blank_done:
             fr_patch();
             stage=3u;
         }
-        if(stage==0u&&g_dq==2u){            /* the writer takes the decoded view */
+#if FR_AREAS
+        ar_track(g_want);
+        if(g_dq==2u&&!ar_ready(ar_q)){
+            ++g_ar_wait;if(ar_ws<255u)++ar_ws;
+            /* waiting for tiles that will not come: the player turned back */
+            if((uint8_t)(ar_q&0x7Fu)!=ar_str){g_dq=0u;l_node=0xFFFFu;}
+        }else ar_ws=0u;
+#endif
+        if(stage==0u&&g_dq==2u
+#if FR_AREAS
+           &&ar_ready(ar_q)
+#endif
+           ){            /* the writer takes the decoded view */
             pend_node=q_node;pend_head=q_head;w_buf=q_buf;w_vbank=q_vbank;w_bsrc=q_bsrc;
             g_wbuf_hi=w_buf;g_dq=0u;stage=1u;
+#if FR_AREAS
+            ar_w=ar_q;
+#endif
         }
         if(g_dq==0u&&(g_want!=l_node||want_head!=l_head)
 #if FR_STEPS
@@ -2401,6 +2532,9 @@ step_blank_done:
 #endif
            ){
             q_node=l_node=g_want;q_head=l_head=want_head;
+#if FR_AREAS
+            ar_q=area_of(q_node);
+#endif
             q_buf=(uint8_t)(w_buf^(BUF0^BUF1));   /* not the writer's */
             locate(q_node,q_head);
             dec_begin_at(q_buf);q_vbank=g_dvbank;

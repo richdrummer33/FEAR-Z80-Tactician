@@ -149,7 +149,8 @@ def signature(soup,cfg,out,o,seed):
     if sky: files.append(cfg.parent/sky)
     if o.reuse_tiles:
         files += [seed/'palettes.json',seed/'vocab.npy']
-    return {'version':1,'backend':'optix','scene':o.scene,'files':{str(p):digest(p) for p in files},'tiles':o.tiles,'max_b':o.max_b,'gain':0.05,'reuse_tiles':o.reuse_tiles,'sample_spots':o.sample_spots,'tilefit':o.tilefit,'batch':o.batch}
+    return {'version':1,'backend':'optix','scene':o.scene,'files':{str(p):digest(p) for p in files},'tiles':o.tiles,'max_b':o.max_b,'gain':0.05,'reuse_tiles':o.reuse_tiles,'sample_spots':o.sample_spots,'tilefit':o.tilefit,'batch':o.batch,
+            **({'areas':[o.areas,o.area_min,o.area_buffer,o.area_shared],'areas_py':digest(HERE/'areas.py')} if o.areas else {})}
 
 def validate_nodes(mb,cfg,out):
     nodes=mb.load_nodes(str(out)); lat=json.loads((out/'lattice.json').read_text()); c=mb.load_cfg(str(cfg))
@@ -185,6 +186,13 @@ def bake(o, mb, wsl, soup,cfg,out,seed,cart,spots,nodes,lat,c):
     require(0<=done<=len(nodes),'Invalid checkpoint')
     if done and done<len(nodes):
         require(all((out/f).is_file() for f in ('layouts.npy','layouts_b.npy','bake_stats.npy','view_hash.npy')),'Checkpoint incomplete; do not resume.')
+    if o.areas and not (out/'areas.npz').is_file():
+        import areas as A
+        stage(f'Areas: split into up to {o.areas}, their own palettes and tiles')
+        area,buf,info=A.split(lat,o.areas,o.area_min,o.area_buffer)
+        print(json.dumps(info),flush=True)
+        A.draw(lat,area,buf,str(out/'areas.png'))
+        A.train(mb,str(cfg),str(soup),str(out),area,buf,o.area_shared)
     hd=c['headings']; start=lat['start_node']*hd
     if done<len(nodes):
         stage(f'OptiX bake | {done:,}/{len(nodes):,} spots complete')
@@ -270,6 +278,10 @@ def main():
     ap.add_argument('--reuse-tiles',action='store_true'); ap.add_argument('--tiles',type=int,default=360); ap.add_argument('--sample-spots',type=int,default=0)
     ap.add_argument('--cart-mib',type=int,choices=[0,64,128,256,512,1024],default=0); ap.add_argument('--motion',choices=['auto','classic','doom','doom-blend'],default='auto')
     ap.add_argument('--max-b',type=int,default=64); ap.add_argument('--tilefit',choices=['cuda','cpu'],default='cuda'); ap.add_argument('--batch',type=int,default=64); ap.add_argument('--limit',type=int,default=0)
+    ap.add_argument('--areas',type=int,default=0,help='split into up to N areas with their own first palette and tiles (0: off)')
+    ap.add_argument('--area-min',type=int,default=500,help='areas: fewest spots an area may have')
+    ap.add_argument('--area-buffer',type=float,default=60.0,help='areas: world units each side of a border on shared tiles only')
+    ap.add_argument('--area-shared',type=int,default=200,help='areas: tiles every area shares (the rest, of 360, are each area\'s own)')
     ap.add_argument('--ab-spots',type=int,default=3); ap.add_argument('--ab-headings',type=int,default=4); ap.add_argument('--skip-ab',action='store_true'); ap.add_argument('--no-pack',action='store_true')
     o=ap.parse_args(); require(sys.platform=='win32','Native Windows Python required.')
     if o.mode=='smoke':

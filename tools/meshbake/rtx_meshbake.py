@@ -519,9 +519,13 @@ def pick_device(want):
 
 
 class PairSnap:
-    def __init__(self, out, gain, max_b, device=None):
-        set_palettes(out)
-        self.vocab = np.load(os.path.join(out, "vocab.npy"))
+    def __init__(self, out, gain, max_b, device=None, vocab=None, prgb=None):
+        """vocab, prgb: a tile set and palettes of its own (areas.py), not OUT's."""
+        if prgb is not None:
+            vp.PRGB = np.asarray(prgb, np.float32)
+        else:
+            set_palettes(out)
+        self.vocab = np.load(os.path.join(out, "vocab.npy")) if vocab is None else np.asarray(vocab)
         self.K = len(self.vocab)
         assert self.K <= 384, "dither needs VRAM 0x3000 for the B table"
         VF = vp.features(self.vocab[:, 0], self.vocab[:, 1:])
@@ -688,7 +692,20 @@ def bake(o):
     nv = len(nodes) * hd
     dev = pick_device(o.device)
     print("pair-snap on", dev if dev is not None else "cpu (numpy)", flush=True)
-    ps = PairSnap(o.out, o.gain, o.max_b, dev)
+    import areas as areas_mod
+    ar = areas_mod.load(o.out)
+    if ar is None:
+        ps = PairSnap(o.out, o.gain, o.max_b, dev)
+        fit_of = None
+    else:
+        # one fitter per area, and one per area for its buffer views (shared tiles only)
+        na = len(ar["own"])
+        fitters = [PairSnap(o.out, o.gain, o.max_b, dev, areas_mod.vocab_of(ar, a), ar["rgb15"][a])
+                   for a in range(na)]
+        fitters += [PairSnap(o.out, o.gain, o.max_b, dev, ar["shared"], ar["rgb15"][a]) for a in range(na)]
+        fit_of = (ar["area"].astype(np.int64) + na * ar["buffer"].astype(np.int64))
+        ps = fitters[0]
+        print("areas: %d, %d buffer spots" % (na, int(ar["buffer"].sum())), flush=True)
     pa, pb = os.path.join(o.out, "layouts.npy"), os.path.join(o.out, "layouts_b.npy")
     ph = os.path.join(o.out, "view_hash.npy")
     prog = os.path.join(o.out, "bake_progress.json")
@@ -726,10 +743,17 @@ def bake(o):
         nonlocal batch, bid
         if not batch:
             return
-        wa, wb, e1, ep, nb = ps.run(np.stack(batch))
         ids = np.array(bid)
-        LA[ids], LB[ids] = wa, wb
-        ST[ids] = np.stack([e1, ep, nb], 1)
+        if fit_of is None:
+            groups = [(ps, np.arange(len(ids)))]
+        else:
+            f = fit_of[ids // hd]
+            groups = [(fitters[k], np.nonzero(f == k)[0]) for k in np.unique(f)]
+        imgs = np.stack(batch)
+        for fp, sel in groups:
+            wa, wb, e1, ep, nb = fp.run(imgs[sel])
+            LA[ids[sel]], LB[ids[sel]] = wa, wb
+            ST[ids[sel]] = np.stack([e1, ep, nb], 1)
         batch, bid = [], []
 
     for k, h, img in stream_views(o.soup, cfg, todo, os.path.join(o.out, "bake_nodes.txt"),

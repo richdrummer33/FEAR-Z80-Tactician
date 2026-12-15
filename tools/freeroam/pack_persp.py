@@ -197,8 +197,19 @@ def main():
     if layb is not None:
         assert len(vocab) <= 384, "dither needs VRAM 0x3000 for the B name table"
     assert len(lay) == nnodes * H, (len(lay), nnodes * H)
+    # areas (tools/meshbake/areas.py): each area its own first palette and
+    # tiles SHARED..359; boot loads the start area's
+    apath = os.path.join(a.tiles, "areas.npz")
+    ar = dict(np.load(apath)) if os.path.exists(apath) else None
+    if ar is not None:
+        assert len(ar["area"]) == nnodes and len(ar["area"]) <= BANK
+        start_area = int(ar["area"][lat["start_node"]])
+        vocab = np.concatenate([ar["shared"], ar["own"][start_area]])
+        assert len(vocab) == len(np.load(os.path.join(a.tiles, "vocab.npy")))
     if a.design == "-":           # fitted palettes (tools/meshbake): LOCK is palettes.json
         _cram = json.load(open(a.lock))["cram"]
+        if ar is not None:
+            _cram = [int(c) for c in ar["cram"][start_area][:16]] + list(_cram[16:])
         pal = type("FittedPalettes", (), {"cram": lambda self: _cram})()
     else:
         pal = pt.Palettes(a.design, a.lock)
@@ -265,6 +276,19 @@ def main():
     table_bank = a.data_bank
     tile_bank = table_bank + tbanks
     index_bank = tile_bank + 1
+    abytes = b""
+    if ar is not None:
+        # one bank: the area byte per node (area | 0x80 in a buffer); then a
+        # bank per area: its own tiles, then its first palette (16 CRAM words)
+        nab = len(ar["own"])
+        abytes = (ar["area"].astype(np.uint8) | (ar["buffer"].astype(np.uint8) << 7)).tobytes()
+        abytes += b"\xff" * (BANK - len(abytes))
+        for k in range(nab):
+            t = b"".join(pt.encode_tile(list(r[1:])) for r in ar["own"][k])
+            t += b"".join(int(c).to_bytes(2, "little") for c in ar["cram"][k][:16])
+            abytes += t + b"\xff" * (BANK - len(t))
+        area_bank = index_bank
+        index_bank += len(abytes) // BANK
     view_bank = index_bank + ibanks
     vbanks, cur, index = [], bytearray(), bytearray()
     for s in streams:
@@ -292,6 +316,7 @@ def main():
     with open(os.path.join(a.out, "fr_data.bin"), "wb") as f:
         f.write(tbytes + b"\xff" * (tbanks * BANK - len(tbytes)))
         f.write(tiles + b"\xff" * (BANK - len(tiles)))
+        f.write(abytes)
         f.write(bytes(index) + b"\xff" * (ibanks * BANK - len(index)))
         for b in vbanks:
             f.write(b)
@@ -321,6 +346,17 @@ def main():
            "#define FR_SIG_BANK %du" % sig_bank,
            "#define FR_END_BANK %du" % end_bank,
            "#define FR_CRAM {%s}" % ",".join("0x%04X" % w for w in cram),
+           "#define FR_AREAS %d" % (len(ar["own"]) if ar is not None else 0)]
+    if ar is not None:
+        hdr += ["/* areas: FR_AREA_BANK holds the area byte of each node (bit 7: a buffer"
+                " spot, its views on tiles 0..FR_AREA_SHARED-1 only); area k's own tiles"
+                " (FR_AREA_OWN, VRAM slots FR_AREA_SHARED..) and first palette are bank"
+                " FR_AREA_BANK + 1 + k */",
+                "#define FR_AREA_BANK %du" % area_bank,
+                "#define FR_AREA_SHARED %du" % len(ar["shared"]),
+                "#define FR_AREA_OWN %du" % ar["own"].shape[1],
+                "#define FR_AREA_START %du" % start_area]
+    hdr += [
            "#define FR_SHORT {%s}" % ",".join("0x%04X" % w for w in table)]
     floor = lat.get("node_floor")
     if floor is not None and layb is not None and len(set(round(z / 2) for z in floor)) > 1:

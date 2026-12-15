@@ -580,6 +580,14 @@ def main():
     cram = list(pals["cram"])
     pal1 = np.array([[c & 15, (c >> 4) & 15, (c >> 8) & 15] for c in cram[16:32]], float)
     vocab = np.load(os.path.join(a.bake, "vocab.npy"))
+    ar = None
+    if D.get("FR_AREAS", 0):
+        # areas (tools/meshbake/areas.py): VRAM boots with the start area's
+        # tiles and first palette; every area's second-palette tiles take the remap
+        z = np.load(os.path.join(a.bake, "areas.npz"))
+        ar = {k: z[k] for k in z.files}
+        vocab = np.concatenate([ar["shared"], ar["own"][D["FR_AREA_START"]]])
+        cram[:16] = [int(c) for c in ar["cram"][D["FR_AREA_START"]][:16]]
     if a.free.startswith("auto:"):
         free, frac = pick_free(pal1, vocab, a.bake, int(a.free[5:]))
     else:
@@ -621,6 +629,16 @@ def main():
         if pix != list(row[1:]):
             data[t0 + 32 * t:t0 + 32 * t + 32] = encode_tile([pix[8 * y:8 * y + 8] for y in range(8)])
             npal1 += 1
+    if ar is not None:
+        for k, own in enumerate(ar["own"]):
+            t1 = (D["FR_AREA_BANK"] + 1 + k - base) * BANK
+            for t, row in enumerate(own):
+                if row[0] != 1:
+                    continue
+                pix = [remap[int(v)] for v in row[1:]]
+                if pix != list(row[1:]):
+                    data[t1 + 32 * t:t1 + 32 * t + 32] = encode_tile([pix[8 * y:8 * y + 8] for y in range(8)])
+                    npal1 += 1
     print("tiles: %d of the second palette's changed" % npal1)
     report["palette"]["tiles_changed"] = npal1
 
