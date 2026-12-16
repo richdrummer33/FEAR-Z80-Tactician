@@ -113,6 +113,7 @@ __sfr __at 0x7E VDP_VCOUNT;
 #define BLANK_LINE 0xA8u
 #define SHOW_LINE 0x10u
 #define WRITE_LAST 0xC0u  /* latest start that still ends before line 0x18 */
+#define NEW_LAST 0x90u    /* latest start of a new view's decode in the display phase */
 #define PATCH_LAST 0x68u  /* latest start of B's patches in the display phase */
 #define NT_ROW0 3u
 #define NONE 0xFFFFu
@@ -151,6 +152,10 @@ volatile uint8_t g_fr_scroll;    /* scroll register on screen */
 volatile uint16_t g_fr_frames;   /* frames since boot */
 volatile uint16_t g_fr_swaps;    /* views shown */
 volatile uint8_t g_fr_vline;     /* V counter when the frame's work ended */
+#ifdef FR_EN_TEST
+volatile uint16_t g_pf[5];
+volatile uint8_t g_dbg[6];      /* test: frames decoding, decoded+waiting, writing, building, idle */
+#endif
 volatile uint8_t g_fr_late;      /* frames whose work ran into the blank */
 volatile uint8_t g_fr_dlate;     /* test: frames whose blank ran into the picture */
 volatile uint8_t g_bl[2];        /* test: lines at en_blank's start and end */
@@ -190,7 +195,7 @@ uint8_t g_wtab=0x78u;      /* fr_write's table: VDP write command high byte */
 uint8_t *g_ddst;
 uint8_t g_dec_mode;
 #if FR_ENEMY
-#define DEC_STOP 0x9C   /* the enemies' line check and a few lines of theirs fit after it */
+#define DEC_STOP 0x98   /* the enemies' line check and a few lines of theirs fit after it */
 #else
 #define DEC_STOP 0xA0
 #endif
@@ -338,7 +343,10 @@ static uint16_t g_dvbank;  /* the bank of the view being decoded */
  * Building runs in the decode's own time, display and blank alike, a tile
  * (about 7 lines) at a time while the line counter allows; the view counts as
  * decoded once its tiles are built. Built tiles go to VRAM with the display
- * on too: their slots are not on screen. */
+ * on too: their slots are not on screen. While a newer view is already
+ * wanted, or the player is turning, a view is not worth the building: its masked cells not
+ * built yet take tile Q as it is (same flip and palette) and it goes out;
+ * once the player settles on a view shown so, it is decoded again, built. */
 #ifndef FR_EDGE
 #define FR_EDGE 0
 #endif
@@ -357,6 +365,10 @@ static const uint8_t *g_ed_p;      /* its entry in g_ed_raw */
 static uint16_t g_ed_bank;
 static uint8_t g_ed_sq,g_ed_sw=0xFFu,g_ed_sa=0xFFu,g_ed_sb=0xFFu;  /* sets: decoder's, writer's, tables A and B */
 volatile uint16_t g_ed_tiles;      /* test: tiles built */
+volatile uint16_t g_ed_fbs;        /* test: views shown first with plain tiles */
+static uint8_t g_ed_lazy;          /* a newer view is wanted: no building, plain Q tiles */
+static uint8_t ed_lz;              /* this frame's g_ed_lazy, for the blank's decode */
+static uint8_t g_ed_fb;            /* the decoded view has plain tiles for its masked cells */
 static uint16_t g_ed_sp,g_ed_q;
 /* One tile: the entry (hi, cell, P, Q, mask) at hl, to g_ed_v. */
 static void ed_tile(const uint8_t *e) __naked {
@@ -581,7 +593,7 @@ static void ed_tile(const uint8_t *e) __naked {
 static void ed_begin(uint8_t buf){
     uint8_t s;
     for(s=0u;s<2u;++s)if(s!=g_ed_sa&&s!=g_ed_sb&&s!=g_ed_sw)break;
-    g_ed_sq=s;g_ed_buf=buf;g_ed_st=0u;g_ed_n=g_ed_k=0u;
+    g_ed_sq=s;g_ed_buf=buf;g_ed_st=0u;g_ed_n=g_ed_k=0u;g_ed_fb=0u;
     g_ed_add=(uint8_t)(s*FR_EDGE);
     g_ed_v=(uint16_t)((uint16_t)(FR_EDGE_BASE+g_ed_add)<<5)|0x4000u;
     g_ed_p=g_ed_raw;
@@ -651,6 +663,54 @@ static void ed_read(void) __naked {
     ret
     __endasm;
 }
+/* A newer view is wanted: the cells not built yet take Q as it is (the low 9
+ * bits of the name word; flip and palette stay), and building stops. */
+static void ed_fall(void) __naked {
+    __asm
+    ld hl,(_g_ed_p)
+    ld a,(_g_ed_k)
+    ld b,a
+    ld a,(_g_ed_n)
+    sub b
+    ret z
+    ld b,a
+00010$:
+    ld c,(hl)               ; the high bits
+    ld a,c
+    and #1
+    add a,a
+    ld d,a
+    inc hl
+    ld a,(hl)
+    add a,a
+    ld e,a
+    ld a,(_g_ed_buf)
+    adc a,d
+    ld d,a                  ; de = its name word
+    inc hl
+    inc hl
+    ld a,(hl)               ; Q low byte
+    ld (de),a
+    inc de
+    ld a,c
+    rrca
+    rrca
+    and #1                  ; Q bit 8
+    ld c,a
+    ld a,(de)
+    and #0xFE
+    or c
+    ld (de),a
+    inc hl
+    inc hl
+    djnz 00010$
+    ld a,(_g_ed_k)
+    ld (_g_ed_n),a          ; nothing more to build
+    ld a,#1
+    ld (_g_ed_fb),a
+    ret
+    __endasm;
+}
 #ifdef FR_EN_TEST
 volatile uint8_t g_ed_tm[4];       /* test: most lines an ed_read and a tile took */
 #endif
@@ -671,9 +731,11 @@ static void ed_build(uint8_t mode){
 }
 #define ED_AREA(a) g_ed_area=(uint8_t)((a)&0x7Fu)
 #define ED_SET(x,y) x=y
+#define IF_EDGE(x) x
 #else
 #define ED_AREA(a)
 #define ED_SET(x,y)
+#define IF_EDGE(x)
 #endif
 static void dec_begin_at(uint8_t buf){
     g_ddst=(uint8_t *)((uint16_t)buf<<8);g_dend_hi=(uint8_t)(buf+2u);g_dec_done=0u;g_dvbank=g_vbank;
@@ -688,6 +750,9 @@ static void dec_begin(void){dec_begin_at(BUF0);g_wbuf_hi=BUF0;}
  * newest view asked for. */
 static uint8_t g_dq,q_buf,w_buf=BUF0,q_head,l_head;
 static uint8_t w_in_b;      /* the writer's A layout went into table B */
+#if FR_EDGE
+static uint8_t q_fb,w_fb;   /* the decoder's / writer's view has plain tiles for masked cells */
+#endif
 static uint16_t q_node,l_node,q_vbank,w_vbank;
 static const uint8_t *q_bsrc,*w_bsrc;
 /* the whole view now (boot, steps) */
@@ -710,6 +775,7 @@ static void dec_some(uint8_t mode){
         t1=(uint8_t)(VDP_VCOUNT-t0);if(t1>g_ed_tm[0])g_ed_tm[0]=t1;}
 #endif
     }
+    if(g_ed_lazy)ed_fall();
     ed_build(mode);
     if(g_ed_k>=g_ed_n){g_dec_done=1u;g_ed_st=3u;}
 }
@@ -2811,14 +2877,19 @@ step_blank_done:
 #if FR_STEPS
         if(st_k){if(!g_dec_done)dec_some(1u);}else
 #endif
-        if(g_dq==1u){dec_some(1u);if(g_dec_done){g_dq=2u;q_bsrc=g_bsrc;}}
+        if(g_dq==1u){
+            IF_EDGE(g_ed_lazy=ed_lz;)
+            dec_some(1u);
+            IF_EDGE(g_ed_lazy=0u;)
+            if(g_dec_done){g_dq=2u;q_bsrc=g_bsrc;IF_EDGE(q_fb=g_ed_fb;)}
+        }
         if(stage==0u&&g_dq==2u
 #if FR_AREAS
            &&ar_ready(ar_q)
 #endif
            ){
             pend_node=q_node;pend_head=q_head;w_buf=q_buf;w_vbank=q_vbank;w_bsrc=q_bsrc;
-            g_wbuf_hi=w_buf;g_dq=0u;stage=1u;ED_SET(g_ed_sw,g_ed_sq);
+            g_wbuf_hi=w_buf;g_dq=0u;stage=1u;ED_SET(g_ed_sw,g_ed_sq);ED_SET(w_fb,q_fb);
 #if FR_AREAS
             ar_w=ar_q;
 #endif
@@ -2947,12 +3018,18 @@ step_blank_done:
 #endif
            ){            /* the writer takes the decoded view */
             pend_node=q_node;pend_head=q_head;w_buf=q_buf;w_vbank=q_vbank;w_bsrc=q_bsrc;
-            g_wbuf_hi=w_buf;g_dq=0u;stage=1u;ED_SET(g_ed_sw,g_ed_sq);
+            g_wbuf_hi=w_buf;g_dq=0u;stage=1u;ED_SET(g_ed_sw,g_ed_sq);ED_SET(w_fb,q_fb);
 #if FR_AREAS
             ar_w=ar_q;
 #endif
         }
-        if(g_dq==0u&&(g_want!=l_node||want_head!=l_head)
+#if FR_EDGE
+        /* settled on a view shown with plain tiles: decode it again, built */
+        if(stage==0u&&g_dq==0u&&w_fb&&g_want==l_node&&want_head==l_head){w_fb=0u;l_node=0xFFFFu;}
+#endif
+        /* a new view starts early enough to end the frame on time (after
+         * monsters that went first and ran long, it waits a frame) */
+        if(g_dq==0u&&(g_want!=l_node||want_head!=l_head)&&VDP_VCOUNT<NEW_LAST
 #if FR_STEPS
            &&!g_step_req
 #endif
@@ -2967,16 +3044,41 @@ step_blank_done:
             dec_begin_at(q_buf);q_vbank=g_dvbank;
             g_dq=1u;
         }
+#if FR_EDGE
+#endif
         if(g_dq==1u){
 #ifdef FR_EN_TEST
-            g_ls[8]=VDP_VCOUNT;g_ls[10]=g_ed_st;
+            g_ls[8]=VDP_VCOUNT;IF_EDGE(g_ls[10]=g_ed_st;)
+#endif
+#if FR_EDGE
+            /* turning: the next view is a few frames off, so this one is not built */
+            g_ed_lazy=ed_lz=(uint8_t)(g_want!=l_node||want_head!=l_head||g_vw);
 #endif
             dec_some(0u);
-#ifdef FR_EN_TEST
-            g_ls[9]=VDP_VCOUNT;g_ls[11]=g_ed_st;
+#if FR_EDGE
+            g_ed_lazy=0u;
 #endif
-            if(g_dec_done){g_dq=2u;q_bsrc=g_bsrc;}
+#ifdef FR_EN_TEST
+            g_ls[9]=VDP_VCOUNT;IF_EDGE(g_ls[11]=g_ed_st;)
+#endif
+            if(g_dec_done){g_dq=2u;q_bsrc=g_bsrc;
+#if FR_EDGE
+                q_fb=g_ed_fb;
+#ifdef FR_EN_TEST
+                if(q_fb)++g_ed_fbs;
+#endif
+#endif
+            }
         }
+#endif
+#ifdef FR_EN_TEST
+#if !FR_BLEND
+        if(g_dq==1u){++g_pf[0];IF_EDGE(if(g_ed_st>=2u)++g_pf[3];)}
+        if(g_dq==2u)++g_pf[1];
+        if(stage)++g_pf[2];
+        if(!g_dq&&!stage)++g_pf[4];
+        g_dbg[0]=g_dq;g_dbg[1]=stage;IF_EDGE(g_dbg[2]=w_fb;g_dbg[3]=g_ed_st;)g_dbg[4]=(uint8_t)(g_want==l_node);g_dbg[5]=(uint8_t)(want_head==l_head);
+#endif
 #endif
 #if FR_STEPS
 work_done:

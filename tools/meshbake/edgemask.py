@@ -195,17 +195,17 @@ def mask_fit(ts, T, M, chunk=24, same_flip=False):
     return outP, outQ, outM, outE
 
 
-def choose(e1, ep, em, max_b=64, max_e=24, gain=0.05, mgain=0.05):
+def choose(e1, ep, em, max_b=64, max_e=24, gain=0.05, mgain=0.05, weight=None):
     """Per view (rows of 360): which cells are single (0), a dither pair (1)
     or masked (2). Masks go first to the cells they help most (against the
-    cell's best without them); the dither budget then goes to the rest, as
+    cell's best without them, times weight if given); the dither budget then goes to the rest, as
     the bake does. -> kind (n, 360) uint8, err (n, 360)."""
     n = e1.shape[0]
     base = torch.minimum(e1, torch.where(e1 - ep >= gain, ep, e1))
     g = base - em
     kind = torch.zeros(e1.shape, dtype=torch.uint8, device=e1.device)
     if max_e:
-        gm = torch.where(g >= mgain, g, torch.full_like(g, -float("inf")))
+        gm = torch.where(g >= mgain, g if weight is None else g * weight, torch.full_like(g, -float("inf")))
         r = torch.argsort(torch.argsort(-gm, dim=1, stable=True), dim=1)
         kind[(gm > -float("inf")) & (r < max_e)] = 2
     gp = torch.where((kind == 0) & (e1 - ep >= gain), e1 - ep, torch.full_like(e1, -float("inf")))
@@ -288,35 +288,55 @@ class EdgeSnap:
     def __init__(self, ts, masks, E=16, base=312, gain=0.05, max_b=64, pre=48):
         self.ts, self.E, self.base, self.gain, self.max_b, self.pre = ts, E, base, gain, max_b, pre
         self.M = torch.as_tensor(masks, device=ts.dev)
+        self.lut = MaskLut(masks)
         K = ts.K
         ci = np.arange(4 * K)
         slot, f = ci % K, ci // K
         self.words = torch.from_numpy((slot | ((f & 1) << 9) | ((f >> 1) << 10) |
                                        (ts.vocab[slot, 0].astype(np.int64) << 11)).astype(np.int64)).to(ts.dev)
 
-    def run(self, imgs):
+    def run(self, imgs, geo=None, free=True, bonus=4.0):
         """(n, H, W, 3) uint8 -> A words (n, 360), B words, edges (n, E, 4)
-        int16 (cell, P, Q, mask; -1 unused), single err, err per view."""
+        int16 (cell, P, Q, mask; -1 unused), single err, err per view.
+        geo: (n, H, W) surface ids (node_geom): a cell split by a straight
+        boundary between two surfaces takes exactly that line (fitted with
+        it alone) and goes ahead of the rest (its gain times bonus); free:
+        other cells may still take the best line for their pixels."""
         ts, n = self.ts, len(imgs)
         T = ts.truth(imgs)
         s1, e1, a, b, ep = pair_fit(ts, T)
         e1, ep = e1.reshape(n, 360), ep.reshape(n, 360)
         base = torch.where(e1 - ep >= self.gain, ep, e1)
-        # only the worst cells can take masks: fit those
-        top = torch.topk(base, min(self.pre, 360), 1).indices                     # n pre
-        rows = (torch.arange(n, device=ts.dev)[:, None] * 360 + top).reshape(-1)
-        P, Q, m, f, em_ = mask_fit_tile(ts, T[rows], self.M)
         em = torch.full_like(e1, float("inf")).reshape(-1)
-        em[rows] = em_
+        cP = torch.zeros(n * 360, dtype=torch.long, device=ts.dev)
+        cQ, cm, cf = cP.clone(), cP.clone(), cP.clone()
+        rank = None
+        if free:
+            # only the worst cells can take free masks: fit those
+            top = torch.topk(base, min(self.pre, 360), 1).indices                 # n pre
+            rows = (torch.arange(n, device=ts.dev)[:, None] * 360 + top).reshape(-1)
+            P, Q, m, f, em_ = mask_fit_tile(ts, T[rows], self.M)
+            em[rows] = em_
+            cP[rows], cQ[rows], cm[rows], cf[rows] = P, Q, m, f
+        if geo is not None:
+            gm = self.geo_masks(geo)                                              # n*360, -1 none
+            rows = torch.nonzero(gm >= 0).squeeze(1)
+            if len(rows):
+                P, Q, m, f, eg = mask_fit_fixed(ts, T[rows], self.M, gm[rows], self.lut)
+                ok = eg < float("inf")
+                rows, P, Q, m, f, eg = rows[ok], P[ok], Q[ok], m[ok], f[ok], eg[ok]
+                em[rows] = eg
+                cP[rows], cQ[rows], cm[rows], cf[rows] = P, Q, m, f
+                rank = torch.zeros(n * 360, device=ts.dev)
+                rank[rows] = 1.0
+                rank = rank.reshape(n, 360)
         em = em.reshape(n, 360)
-        kind, err = choose(e1, ep, em, self.max_b, self.E, self.gain, self.gain)
+        kind, err = choose(e1, ep, em, self.max_b, self.E, self.gain, self.gain,
+                           None if rank is None else 1.0 + (bonus - 1.0) * rank)
         W = self.words
         wa = torch.where(kind == 1, W[a].reshape(n, 360), W[s1].reshape(n, 360))
         wb = torch.where(kind == 1, W[b].reshape(n, 360), wa)
         edges = torch.full((n, self.E, 4), -1, dtype=torch.int32, device=ts.dev)
-        cP = torch.zeros(n * 360, dtype=torch.long, device=ts.dev)
-        cQ, cm, cf = cP.clone(), cP.clone(), cP.clone()
-        cP[rows], cQ[rows], cm[rows], cf[rows] = P, Q, m, f
         mk = kind == 2
         k = (torch.cumsum(mk.int(), 1) - 1).clamp_min(0)
         pal = torch.from_numpy(ts.vocab[:, 0].astype(np.int64)).to(ts.dev)[cP.reshape(n, 360)]
@@ -330,6 +350,115 @@ class EdgeSnap:
                                      cm.reshape(n, 360)[vi, ci]], 1).int()
         return (wa.cpu().numpy().astype(np.uint16), wb.cpu().numpy().astype(np.uint16),
                 edges.cpu().numpy().astype(np.int16), e1.mean(1).cpu().numpy(), err.mean(1).cpu().numpy())
+
+    def geo_masks(self, geo):
+        """(n, H, W) surface ids -> per cell (n*360) the table mask of the
+        boundary between its two surfaces (pixel centres), -1 if the cell
+        has one surface, more than two, or a split no table line gives."""
+        g = torch.as_tensor(np.ascontiguousarray(geo), device=self.ts.dev).long()
+        n = len(g)
+        c = g.reshape(n, 18, 8, 20, 8).permute(0, 1, 3, 2, 4).reshape(n * 360, 64)
+        lo, hi = c.min(1).values, c.max(1).values
+        two = (lo != hi) & ((c == lo[:, None]) | (c == hi[:, None])).all(1)
+        out = torch.full((n * 360,), -1, dtype=torch.long, device=c.device)
+        rows = torch.nonzero(two).squeeze(1)
+        if len(rows):
+            out[rows] = self.lut.find(c[rows] == hi[rows, None])
+        return out
+
+
+class MaskLut:
+    """Table masks by their bits: find(mask) -> index, or -1 (either
+    polarity: the table keeps one of a mask and its complement)."""
+
+    def __init__(self, masks):
+        m = torch.as_tensor(np.asarray(masks)).bool()
+        self.keys, self.idx = torch.sort(self.key(m))
+
+    @staticmethod
+    def key(m):
+        m = m.bool()
+        m = torch.where(m[:, -1:], ~m, m)                     # canon: last pixel clear
+        w = (1 << torch.arange(63, dtype=torch.int64, device=m.device))
+        return (m[:, :63].long() * w).sum(1)
+
+    def find(self, m):
+        k = self.key(m)
+        keys, idx = self.keys.to(k.device), self.idx.to(k.device)
+        j = torch.searchsorted(keys, k).clamp_max(len(keys) - 1)
+        return torch.where(keys[j] == k, idx[j], torch.full_like(k, -1))
+
+
+def mask_fit_fixed(ts, T, M, mi, lut, chunk=256):
+    """Best P, Q per cell for its given mask (table index mi, screen space),
+    over the four flips (the flipped cell takes the flipped mask, if the
+    table has it). -> P, Q, mask index (tile space), flip, err/px (inf: no
+    flip had its mask)."""
+    n = len(T)
+    best = [torch.full((n,), float("inf"), device=T.device)] + [torch.zeros(n, dtype=torch.long, device=T.device) for _ in range(4)]
+    base = torch.arange(ts.K, device=T.device)
+    pals = [base[ts.pal[:ts.K] == p] for p in range(2)]
+    Ms = M[mi].float()
+    for f in range(4):
+        Tf = flip_cells(T, f)
+        mf = lut.find(flip_cells(Ms[..., None], f)[..., 0] > 0.5)
+        okf = mf >= 0
+        Mt = M[mf.clamp_min(0)].float()                          # the table's polarity
+        for sel in pals:
+            if not len(sel):
+                continue
+            C = ts.C[sel]
+            for s in range(0, n, chunk):
+                t, mm = Tf[s:s + chunk], Mt[s:s + chunk]
+                E = ((t[:, None] - C[None]) ** 2).sum(-1)        # c k 64
+                D1 = (E * mm[:, None]).sum(-1)
+                D0 = E.sum(-1) - D1
+                v1, i1 = D1.min(1)
+                v0, i0 = D0.min(1)
+                e = torch.where(okf[s:s + chunk], v1 + v0, torch.full_like(v1, float("inf")))
+                b = [x[s:s + chunk] for x in best]
+                w = e < b[0]
+                for x, y in zip(b, (e, sel[i1], sel[i0], mf[s:s + chunk], torch.full_like(i1, f))):
+                    x.copy_(torch.where(w, y, x))
+    e, P, Q, m, f = best
+    return P, Q, m, f, e / 64.0
+
+
+# --------------------------------------------------------------------------
+# geometry: which surface each pixel shows
+
+def surface_ids(t):
+    """Per triangle of the tracer's scene: a surface id, one per plane and
+    material (a wall, a floor, a door, a texture strip of its own)."""
+    if getattr(t, "_em_sid", None) is None:
+        P = t.P.double()
+        nrm = torch.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0], dim=1)
+        nrm = nrm / nrm.norm(dim=1, keepdim=True).clamp_min(1e-12)
+        first = torch.gather(nrm, 1, (nrm.abs() > 1e-6).float().argmax(1, keepdim=True))
+        nrm = torch.where(first < 0, -nrm, nrm)
+        d = (nrm * P[:, 0]).sum(1)
+        key = torch.cat([(nrm * 1000).round(), (d * 4).round()[:, None], t.M.double()[:, None]], 1)
+        _, sid = torch.unique(key, dim=0, return_inverse=True)
+        t._em_sid = torch.cat([sid, sid.new_tensor([-1])])     # tri -1 (nothing hit) -> last
+    return t._em_sid
+
+
+@torch.no_grad()
+def node_geom(t, x, y, z, render=True):
+    """The tracer's node() (64 headings) and the surface id each pixel's
+    samples mostly hit. -> (64, H, W, 3) uint8 or None, (64, H, W) int64."""
+    if getattr(t, "sunsteps", None):
+        t._sun_for(float(x))
+    o = torch.tensor([x, y, z], dtype=torch.float32, device=t.dev)
+    if getattr(t, "ps", None) is not None:
+        t._ps_node(o)
+    d = t.directions()
+    tri, tuv = t.optix_hits(o, d)
+    img = t.render_hits(o, d, tri, tuv).cpu().numpy() if render else None
+    S = t.SS
+    sid = surface_ids(t)[tri]
+    sid = sid.reshape(t.NH, t.H, S, t.W, S).permute(0, 1, 3, 2, 4).reshape(t.NH, t.H, t.W, S * S)
+    return img, torch.mode(sid, 3).values.cpu().numpy()
 
 
 def draw_words(ts, wa, wb, edges, masks, base=312):

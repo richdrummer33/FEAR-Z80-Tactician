@@ -9,7 +9,7 @@ masks. For a runtime test (pack_persp.py with --edges), not for a ROM to
 keep: the real bake fits every view (rtx_meshbake.py bake --edges).
 
     rtx_env.bat tools/meshbake/edgemask_testbake.py BAKE OUT MASKS.npy
-        [--center GX GY] [--radius 10] [--E 16] [--all]
+        [--center GX GY] [--radius 10] [--E 16] [--all] [--geo BONUS]
 
 MASKS.npy: (n, 64) bool, the mask table (edgemask_masks.py).
 """
@@ -39,6 +39,8 @@ def main():
     ap.add_argument("--radius", type=int, default=10)
     ap.add_argument("--E", type=int, default=16)
     ap.add_argument("--all", action="store_true", help="refit every spot (the full bake)")
+    ap.add_argument("--geo", type=float, default=0.0,
+                    help="geometry first: cells split by a surface boundary take its exact line, gain times GEO")
     o = ap.parse_args()
     dev = torch.device("cuda")
     os.makedirs(o.out, exist_ok=True)
@@ -115,8 +117,12 @@ def main():
         if (a, b) not in snaps:
             v = z["shared"] if b else np.concatenate([z["shared"], z["own"][a]])
             snaps[(a, b)] = em.EdgeSnap(em.TileSet(v, z["rgb15"][a], z["anim"][a], dev), masks, o.E, base)
-        imgs = t.node(*nodes[s][1:]).cpu().numpy()
-        wa, wb, ed, e1, err = snaps[(a, b)].run(imgs)
+        if o.geo:
+            imgs, geo = em.node_geom(t, *nodes[s][1:])
+            wa, wb, ed, e1, err = snaps[(a, b)].run(imgs, geo, bonus=o.geo)
+        else:
+            imgs = t.node(*nodes[s][1:]).cpu().numpy()
+            wa, wb, ed, e1, err = snaps[(a, b)].run(imgs)
         LA[s * 64:(s + 1) * 64] = wa
         LB[s * 64:(s + 1) * 64] = wb
         edges[s * 64:(s + 1) * 64] = ed
@@ -128,7 +134,7 @@ def main():
     edges.flush()
     np.save(os.path.join(o.out, "edge_masks.npy"), masks)
     st = np.array(stats)
-    rep = {"E": o.E, "base": base, "slots": slots, "masks": len(masks), "spots": spots,
+    rep = {"E": o.E, "geo": o.geo, "base": base, "slots": slots, "masks": len(masks), "spots": spots,
            "single_err": float(st[:, 0].mean()), "err": float(st[:, 1].mean()), "masked_per_view": float(st[:, 2].mean())}
     json.dump(rep, open(os.path.join(o.out, "edges.json"), "w"))
     print(json.dumps({k: v for k, v in rep.items() if k != "spots"}))
