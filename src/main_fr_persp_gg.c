@@ -1597,6 +1597,7 @@ static ent_e ent_l[4][ENT_W];
 static uint8_t ent_n[4];
 static uint8_t ent_sh[2]={0u,1u};        /* the list table 0 (0x3800) / 1 (0x3000) shows */
 static uint8_t ent_ref[FR_ENT_NSLOT];   /* bit k: list k uses the slot */
+static uint16_t ent_sword[FR_ENT_NSLOT]; /* a slot's name word: its tile, palette of the scenery it was blended on */
 static uint8_t ent_rel;                  /* lists to release (bits) */
 static uint8_t ent_cmap[360];
 static uint8_t ent_map[2][360];          /* at rest: cell -> index + 1 in the list table t shows */
@@ -2050,7 +2051,7 @@ static void ent_tile(const ent_e *e){
     map2((uint16_t)(FR_ENT_SCN_BANK+((e->sw>>9)&7u)));
     memcpy(ent_s,(const void *)(0x8000u+((e->sw&0x1FFu)<<5)),32u);
     ENT_TT(0)
-    map2(e->bank);
+    map2((e->sw&0x0800u)?e->bank:(uint16_t)(e->bank+FR_ENT_P0_OFF));   /* the record in the cell's palette */
     ent_dp=fr_ent_dith+(uint8_t)((e->lev&0x1Fu)<<3);
     ent_src=(const uint8_t *)e->addr;
     ent_vaddr=(uint16_t)(fr_ent_slot[e->slot]<<5)|0x4000u;
@@ -2158,7 +2159,10 @@ static uint8_t ent_share(uint8_t k,ent_e *e,const ent_e *q){
 static void ent_fill(uint8_t k,ent_e *e,const ent_e *q1,const ent_e *q2){
     if(ent_share(k,e,q1)||ent_share(k,e,q2))return;
     e->slot=ent_alloc(k);
-    if(e->slot!=0xFFu)ent_tile(e);
+    if(e->slot!=0xFFu){
+        ent_sword[e->slot]=(uint16_t)(fr_ent_slot[e->slot]|(e->sw&0x0800u));   /* the scenery's palette */
+        ent_tile(e);
+    }
 }
 /* the shown entry of table t at e's cell, or 0 */
 static const ent_e *ent_at(uint8_t t,const ent_e *e){
@@ -2199,7 +2203,7 @@ static void nt_put(uint8_t tab,uint8_t row,uint8_t col,uint16_t w){
     }
 #endif
 }
-#define ENT_WORD(s) ((uint16_t)(fr_ent_slot[s]|0x0800u))
+#define ENT_WORD(s) (ent_sword[s])
 /* the buffer's words at list k's cells: the slots (on) or the scenery */
 static uint8_t nm_buf;                  /* a decode buffer's high byte */
 static uint8_t nm_mask;                 /* mode 3: the list's reference bit */
@@ -2282,12 +2286,11 @@ static void ent_bufw(void) __naked {
     ld l,2 (ix)
     ld h,#0
     add hl,hl
-    ld de,#_fr_ent_slot
+    ld de,#_ent_sword
     add hl,de
     ld e,(hl)
     inc hl
     ld a,(hl)
-    or #0x08
     pop hl
     ld (hl),e
     inc hl
@@ -2587,13 +2590,11 @@ static void ent_names_new(void) __naked {
     ld l,2 (ix)
     ld h,#0
     add hl,hl
-    ld de,#_fr_ent_slot
+    ld de,#_ent_sword
     add hl,de
     ld e,(hl)
     inc hl
-    ld a,(hl)
-    or #0x08
-    ld d,a
+    ld d,(hl)
     call _ent_nput_a
 00009$:
     ld de,#10

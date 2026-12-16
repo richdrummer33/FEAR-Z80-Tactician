@@ -506,12 +506,22 @@ def dissolve_levels(top):
             for h in range(128)]
 
 
-FOG = (5, 8, 12)        # px: below the first not drawn, then A frame only at 25%, A only whole, both
+# The far fade by distance. FOG_RANGE: units where a monster stops showing at
+# all (a 56-unit monster is ~HK / units px tall: measured h * len in the ROM,
+# ~24000 with len in 1/64 cell of ~12 units). FOG_FRAC: fractions of that range
+# where it goes from nothing to A frame only at 25%, to A only whole, to both.
+FOG_RANGE = 900.0
+FOG_FRAC = (0.90, 0.75, 0.66)
+HK = 4500.0
 
 
-def fog_levels(fog=FOG):
+def fog_levels(rng=FOG_RANGE, frac=FOG_FRAC):
     """wanted height px -> 0 not drawn, 1 A frame only at half its pixels, 2 A only, 3 both frames"""
-    return [0 if h < fog[0] else 1 if h < fog[1] else 2 if h < fog[2] else 3 for h in range(128)]
+    out = []
+    for h in range(128):
+        d = HK / h if h else 1e9
+        out.append(0 if d > frac[0] * rng else 1 if d > frac[1] * rng else 2 if d > frac[2] * rng else 3)
+    return out
 
 
 def dither_rows():
@@ -519,13 +529,23 @@ def dither_rows():
     return [sum(0x80 >> x for x in range(8) if BAYER[y & 3][x & 3] < L) for L in range(17) for y in range(8)]
 
 
+def recolour_record(r, cmap):
+    """a --tiles record with its colour bytes mapped through cmap (index -> index)"""
+    n = r[0]
+    out = bytearray(r[:2 + 2 * n])
+    for k in range(n):
+        o = 2 + 2 * n + 40 * k
+        c = r[o:o + 32]
+        rows = [[sum(((c[4 * y + p] >> (7 - x)) & 1) << p for p in range(4)) for x in range(8)] for y in range(8)]
+        out += encode_tile([[cmap[v] for v in row] for row in rows]) + r[o + 32:o + 40]
+    return bytes(out)
+
+
 def scenery_variants(vocab, remap, pal0, pal1, free, n):
     """the scenery tiles as a blended cell needs them: second palette, no
     flips. Variant v = name word bits 9-11 (H flip, V flip, palette): bank v
-    holds tile t at 32 t. A first-palette tile's colours go to their nearest
-    second-palette entry (not the enemies' own)."""
-    keep = [i for i in range(16) if i not in free]
-    near0 = [min(keep, key=lambda j: ((pal1[j] - pal0[i]) ** 2).sum()) for i in range(16)]
+    holds tile t at 32 t. A first-palette cell stays in the first palette: the
+    enemy's record has a copy in those colours (FR_ENT_P0_OFF)."""
     out = bytearray()
     for v in range(8):
         hf, vf, p1 = v & 1, (v >> 1) & 1, (v >> 2) & 1
@@ -534,7 +554,7 @@ def scenery_variants(vocab, remap, pal0, pal1, free, n):
             row = vocab[t]
             pix = np.array([remap[int(x)] if row[0] == 1 else int(x) for x in row[1:]]).reshape(8, 8)
             if not p1:
-                pix = np.array([near0[int(x)] for x in np.array(row[1:])]).reshape(8, 8)
+                pix = np.array([int(x) for x in row[1:]]).reshape(8, 8)   # the cell keeps the first palette
             if hf:
                 pix = pix[:, ::-1]
             if vf:
@@ -806,6 +826,11 @@ def main():
     idx_bank = b0 + len(extra) // BANK
     ibytes = bytearray()
     rbanks, cur = [], bytearray()
+    rbanks0, cur0 = [], bytearray()     # --tiles: the same records in the first palette's colours
+    p0map = None
+    if a.tiles:
+        pal0 = np.array([[c & 15, (c >> 4) & 15, (c >> 8) & 15] for c in cram[:16]], float)
+        p0map = [int(((pal0 - pal[i]) ** 2 * [3, 4, 2]).sum(1).argmin()) for i in range(16)]
     nrec = sum(len(l) * t["nrot"] * len(t["frames"]) for t, (l, _) in zip(types, built))
     nidx = (nrec * 4 + BANK - 1) // BANK
     rec_bank0 = idx_bank + nidx
@@ -825,18 +850,25 @@ def main():
                 if len(cur) + len(r) > BANK:
                     rbanks.append(bytes(cur) + b"\xff" * (BANK - len(cur)))
                     cur = bytearray()
+                    if a.tiles:
+                        rbanks0.append(bytes(cur0) + b"\xff" * (BANK - len(cur0)))
+                        cur0 = bytearray()
                 bk = rec_bank0 + len(rbanks)
                 ibytes += bytes((bk & 255, bk >> 8, (0x8000 + len(cur)) & 255, (0x8000 + len(cur)) >> 8))
                 cur += r
+                if a.tiles:
+                    cur0 += recolour_record(r, p0map)
     if cur:
         rbanks.append(bytes(cur) + b"\xff" * (BANK - len(cur)))
+        if a.tiles:
+            rbanks0.append(bytes(cur0) + b"\xff" * (BANK - len(cur0)))
     extra += bytes(ibytes) + b"\xff" * (nidx * BANK - len(ibytes))
-    for rb in rbanks:
+    n_rbanks = len(rbanks)
+    for rb in rbanks + rbanks0:
         extra += rb
     scn_bank = None
     if a.tiles:
         assert ar is None, "--tiles: areas not supported yet"
-        pal0 = np.array([[c & 15, (c >> 4) & 15, (c >> 8) & 15] for c in cram[:16]], float)
         scn_bank = b0 + len(extra) // BANK
         extra += scenery_variants(vocab, remap, pal0, pal, free, D.get("FR_TILES", 384))
     end = b0 + len(extra) // BANK
@@ -915,6 +947,8 @@ def main():
                    " FR_ENT_SCN_BANK + (name word >> 9 & 7), tile t at 32 t */",
                    "#define FR_EN_TILES 1",
                    "#define FR_ENT_SCN_BANK %du" % scn_bank,
+                   "/* a record's copy in the first palette's colours: its bank + this */",
+                   "#define FR_ENT_P0_OFF %du" % n_rbanks,
                    "#define FR_ENT_NSLOT %du" % len(slots),
                    arr("uint16_t", "fr_ent_slot", slots),
                    "/* wanted height px -> kept 0..16 (dissolve) */",
