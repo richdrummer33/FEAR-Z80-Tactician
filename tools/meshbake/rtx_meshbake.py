@@ -960,14 +960,21 @@ def preview(o):
     vocab = np.load(os.path.join(o.out, "vocab.npy"))
     LA = np.load(os.path.join(o.out, "layouts.npy"), mmap_mode="r")
     LB = np.load(os.path.join(o.out, "layouts_b.npy"), mmap_mode="r")
+    import areas as areas_mod
+    ar = areas_mod.load(o.out)            # --areas: each view in its own area's tiles and palette
+    hd = json.load(open(os.path.join(o.out, "lattice.json")))["headings"] if ar is not None else 1
     pdir = os.path.join(o.out, "preview")
     os.makedirs(pdir, exist_ok=True)
     rows = []
     step("drawing %d preview views" % len(o.views))
     for n_, v in enumerate(o.views):
         report(n_, len(o.views))
-        a = render_words(LA[v], vocab, prgb)
-        b = render_words(LB[v], vocab, prgb)
+        voc, pr = vocab, prgb
+        if ar is not None:
+            k = int(ar["area"][v // hd])
+            voc, pr = areas_mod.vocab_of(ar, k), np.array(ar["rgb15"][k], np.float32)
+        a = render_words(LA[v], voc, pr)
+        b = render_words(LB[v], voc, pr)
         avg = ((a.astype(np.uint16) + b) // 2).astype(np.uint8)
         tp = os.path.join(o.out, "truth", "view-%07d.png" % v)
         truth = np.asarray(Image.open(tp)) if os.path.exists(tp) else np.zeros_like(a)
