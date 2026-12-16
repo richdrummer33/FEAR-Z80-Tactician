@@ -161,6 +161,23 @@ def split(lat, max_areas=8, min_spots=500, buffer_units=48.0):
     roots = sorted({find(int(r)) for r in lab}, key=lambda r: -sizes[r])
     remap = {r: k for k, r in enumerate(roots)}
     area = np.array([remap[find(int(r))] for r in lab], np.int64)
+    # open ground has few narrow places, so the watershed can leave fewer
+    # areas than max_areas: then cut the biggest area across its long axis
+    # (at the median, so the halves are even) while both halves keep
+    # min_spots
+    while area.max() + 1 < max_areas:
+        cnt = np.bincount(area)
+        big = int(cnt.argmax())
+        if cnt[big] < 2 * min_spots:
+            break
+        idx = np.nonzero(area == big)[0]
+        p = xy[idx].astype(np.float64)
+        p -= p.mean(0)
+        ax = np.linalg.svd(p, full_matrices=False)[2][0]
+        proj = p @ ax
+        area[idx[proj > np.median(proj)]] = area.max() + 1
+    order_ = np.argsort(-np.bincount(area), kind="stable")
+    area = np.argsort(order_)[area]
     # buffer: geodesic distance from the border, within buffer_units
     steps = buffer_units / float(lat["spacing"])
     dist = np.full(n, np.inf)
