@@ -98,9 +98,10 @@ class TorchTracer(torch_trace.TorchTracer):
         return self._finish(c, d, tri)
 
     @torch.no_grad()
-    def node(self, x, y, z):
+    def node(self, x, y, z, pitch=None):
         if self.backend == "torch":
-            return super().node(x, y, z)
+            return super().node(x, y, z, pitch)
+        self.set_pitch(pitch)
         if self.backend != "optix":
             raise ValueError("Unknown backend: " + self.backend)
         if self.sunsteps:

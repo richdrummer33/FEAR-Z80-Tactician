@@ -53,6 +53,19 @@ GPU only (the C tracer ignores them):
                        K per 1000 units through it, brighter toward the sun.
                        BLUR (default 1): box-3 blurs of the grid; 0 leaves
                        it sharp and marches finer (a harder edge)
+  -fill AZ,EL,R,G,B    an extra light with no shadow (a cool sky fill, the
+                       Asylum renderer's 2nd and 3rd lights); repeatable;
+                       lights n.l on the triangle's face toward the eye
+  -hfog Z0,Z1,K,R,G,B  height fog (the mist under the cliffs): 0 at world
+                       height Z0, K at Z1 and below, toward R,G,B; rays that
+                       miss and look down get it by how steeply they do
+  -grade G,R,G,B,PIV,C the Asylum renderer's grade on lit surfaces (before
+                       fog): times G, a tint R,G,B, contrast C about PIV
+
+Per-heading pitch: node(..., pitch=px) with px one value a heading (pixels,
++ looks up) shifts each view's horizon down by px rows: a y-shear (off-axis
+lens), so the Game Gear can slide the same picture by hardware vertical
+scroll to ease between pitches.
 """
 import math
 import os
@@ -74,7 +87,8 @@ def parse_args(args):
          "fogsky": 0, "linfog": [0.0, 0.0, 0.0], "linfogcol": [0.62, 0.50, 0.38], "mip": None,
          "camlight": [0.0, 1.0, 0], "tone": [0.0, 1.0], "lcache": 0.0,
          "suncore": None, "bloom": None, "shaft": None, "suntint": None, "sunpath": None,
-         "shaftphase": [0.35, 0.65, 3.0], "pshadow": None, "poison": None, "lamp": None, "mirror": None}
+         "shaftphase": [0.35, 0.65, 3.0], "pshadow": None, "poison": None, "lamp": None, "mirror": None,
+         "fill": [], "hfog": None, "grade": None}
     fl = lambda v: [float(x) for x in v.split(",")]
     i = 0
     while i < len(args):
@@ -101,6 +115,10 @@ def parse_args(args):
             o[k] = v
         elif k == "pshadow":
             a = v.split(","); o[k] = [a[0]] + [float(x) for x in a[1:]]
+        elif k == "fill":
+            o[k] = o[k] + [fl(v)]
+        elif k in ("hfog", "grade"):
+            o[k] = fl(v)
         elif k in ("poison", "lamp", "mirror"):
             a = v.split(","); o[k] = [[int(m) for m in a[0].split(":")]] + [float(x) for x in a[1:]]
         # -ao -sunrange -lcfocus -w -h -planar -headings: C side / fixed here
@@ -243,12 +261,14 @@ class TorchTracer:
         # sun and sky
         self._set_sun(o["sun"][0])
         self.suncol, self.ambcol = f32(o["suncol"]), f32(o["ambcol"])
+        self._set_fills()
         if o["suncore"]:
             self.suncore = f32(o["suncore"])
         self.fogcol, self.lfcol = f32(o["fogcol"]), f32(o["linfogcol"])
         self.ps = None
         if o["pshadow"]:
             self._ps_load(o["pshadow"])
+        self.pitch = torch.zeros(headings, device=dev)          # per heading, px (+ up)
         self.skyimg = None
         if o["sky"]:
             from PIL import Image
@@ -299,6 +319,7 @@ class TorchTracer:
         self.sunsteps = None
         self._set_sun(o["sun"][0])
         self.suncol, self.ambcol = f32(o["suncol"]), f32(o["ambcol"])
+        self._set_fills()
         if o["suncore"]:
             self.suncore = f32(o["suncore"])
         self.fogcol, self.lfcol = f32(o["fogcol"]), f32(o["linfogcol"])
@@ -653,17 +674,26 @@ class TorchTracer:
         return out.cpu().numpy()
 
     @torch.no_grad()
-    def view(self, x, y, z, yaw):
-        """One view at any yaw (degrees, the headings' sense): (H, W, 3) uint8."""
+    def view(self, x, y, z, yaw, pitch=0.0):
+        """One view at any yaw (degrees, the headings' sense) and pitch (px,
+        + up): (H, W, 3) uint8."""
         keep = self.fw, self.rt, self.NH
         th = torch.tensor([math.radians(yaw)], device=self.dev)
         self.fw = torch.stack([torch.cos(th), -torch.sin(th), torch.zeros_like(th)], 1)
         self.rt = torch.stack([-torch.sin(th), -torch.cos(th), torch.zeros_like(th)], 1)
         self.NH = 1
         try:
-            return self.node(x, y, z)[0]
+            return self.node(x, y, z, [pitch])[0]
         finally:
             self.fw, self.rt, self.NH = keep
+
+    def _set_fills(self):
+        self.fills = []
+        for fa in self.o["fill"]:
+            az, el = math.radians(fa[0]), math.radians(fa[1])
+            v = [math.cos(el) * math.cos(az), -math.cos(el) * math.sin(az), math.sin(el)]
+            self.fills.append((torch.tensor(v, dtype=torch.float32, device=self.dev),
+                               torch.tensor(fa[2:5], dtype=torch.float32, device=self.dev)))
 
     def _set_sun(self, azd):
         az, el, self.sunk = (math.radians(azd), math.radians(self.o["sun"][1]), self.o["sun"][2])
@@ -679,7 +709,7 @@ class TorchTracer:
 
     # ---------------------------------------------------------------- rays
     def _dirs(self, h, iy, ix):
-        a, b = self.ga[ix], self.gb[iy]
+        a, b = self.ga[ix], self.gb[iy] + self.pitch[h] / self.F
         fw, rt = self.fw[h], self.rt[h]
         # pano_trace.c's order: norm(fw + (rt*a + up*b)), norm = mul(1/sqrt(dot))
         dx = fw[:, 0] + rt[:, 0] * a
@@ -727,7 +757,7 @@ class TorchTracer:
         Z3 = torch.cat([z, torch.full_like(X3[..., 3:], eps)], -1)
         Zs = torch.where(M3, Z3.clamp_min(eps), torch.ones_like(Z3))
         sx = (X3 / Zs * self.F + self.W * 0.5) * S - 0.5        # sample-index coordinates
-        sy = (self.H * 0.5 - Y3 / Zs * self.F) * S - 0.5
+        sy = (self.H * 0.5 + self.pitch[:NH, None, None] - Y3 / Zs * self.F) * S - 0.5
         big = 1e9
         x0 = torch.where(M3, sx, torch.full_like(sx, big)).amin(-1)
         x1 = torch.where(M3, sx, torch.full_like(sx, -big)).amax(-1)
@@ -822,6 +852,11 @@ class TorchTracer:
         w = frac[:, None].expand(NH, n).reshape(-1) * k * g.clamp_min(0) ** pw
         return c + w[:, None] * col
 
+    def _grade(self, x):
+        g, r, gg, b, piv, con = self.o["grade"]
+        x = x * g * torch.tensor([r, gg, b], device=self.dev)
+        return ((x - piv) * con + piv).clamp_min(0)
+
     def _camlight(self, t):
         near, lo, bands = self.o["camlight"]
         if near <= 0:
@@ -854,6 +889,11 @@ class TorchTracer:
         skyish = miss | self.msky[m]
         if skyish.any():
             out[skyish] = self._sky(d[skyish])
+            if self.o["hfog"]:
+                ds = d[skyish]
+                hf = (-ds[:, 2] * 3).clamp(0, 1) * self.o["hfog"][2]
+                fc = torch.tensor(self.o["hfog"][3:6], device=self.dev)
+                out[skyish] = out[skyish] + (fc - out[skyish]) * hf[:, None]
         sel = torch.nonzero(~skyish).squeeze(1)
         if len(sel) == 0:
             if self.anim_cols is not None and self._mks is not None:
@@ -912,12 +952,18 @@ class TorchTracer:
                     A = A.clone()
                     A[lit] = A[lit] * (1 - (K - 1) * occ).clamp_min(0)
         L = A[:, None] * self.ambcol + (Sn * self.msun[m])[:, None] * self.suncol
+        if self.fills:
+            nf = torch.where(((n * d).sum(1) > 0)[:, None], -n, n)       # the face toward the eye
+            for fd, fc in self.fills:
+                L = L + (nf @ fd).clamp_min(0)[:, None] * fc
         L = torch.where(has[:, None], L, torch.ones_like(L))
         oo = self.o
         fogc = self._sky_img(d) if (oo["fogsky"] and self.skyimg is not None) else self.fogcol.expand(len(d), 3)
         d0, fmax = oo["fog"]
         f = (torch.log(1 + t / d0) / math.log(1 + fmax / d0)).clamp_max(1)
         x = px * L * oo["exposure"]
+        if oo["grade"]:
+            x = self._grade(x)
         if oo["tone"][1] >= 1:
             x = x.clamp_max(1)
         c = x + (fogc - x) * f[:, None]
@@ -925,6 +971,11 @@ class TorchTracer:
             l0, l1, lm = oo["linfog"]
             lf = ((t - l0) / (l1 - l0)).clamp(0, 1) * lm
             c = c + (self.lfcol - c) * lf[:, None]
+        if oo["hfog"]:
+            z0, z1, hk = oo["hfog"][:3]
+            hz = o[2] + d[:, 2] * t
+            hf = ((z0 - hz) / (z0 - z1)).clamp(0, 1) * hk
+            c = c + (torch.tensor(oo["hfog"][3:6], device=self.dev) - c) * hf[:, None]
         sat = self.msat[m]
         y = 0.299 * c[:, 0] + 0.587 * c[:, 1] + 0.114 * c[:, 2]
         c = y[:, None] + (c - y[:, None]) * sat[:, None]
@@ -971,9 +1022,18 @@ class TorchTracer:
         phase = a + b * cosg ** pw                              # brighter looking toward the sun
         return (acc / steps * te / 1000.0 * k * phase)[:, None] * self.suncol
 
+    def set_pitch(self, pitch):
+        """Per-heading pitch in px (+ looks up), or None for level."""
+        if pitch is None:
+            self.pitch.zero_()
+        else:
+            p = torch.as_tensor(np.asarray(pitch, np.float32), device=self.dev).reshape(-1)
+            self.pitch[:len(p)] = p
+
     @torch.no_grad()
-    def node(self, x, y, z):
+    def node(self, x, y, z, pitch=None):
         """All headings of one node: (NH, H, W, 3) uint8 tensor on the device."""
+        self.set_pitch(pitch)
         if self.sunsteps:
             self._sun_for(float(x))
         o = torch.tensor([x, y, z], dtype=torch.float32, device=self.dev)
@@ -995,7 +1055,8 @@ class TorchTracer:
 
 def stream_views(tracer, nodes):
     """Like meshbake.stream_views: yields (node id, heading, (H,W,3) uint8)."""
-    for k, x, y, z in nodes:
-        imgs = tracer.node(x, y, z).cpu().numpy()
+    for nd in nodes:
+        k, x, y, z = nd[:4]
+        imgs = tracer.node(x, y, z, nd[4] if len(nd) > 4 else None).cpu().numpy()
         for h in range(tracer.NH):
             yield k, h, imgs[h]
