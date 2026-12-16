@@ -1610,6 +1610,7 @@ uint8_t ent_dirty=1u;                    /* the monsters changed: rebuild at res
  * layout (after the patches); 3 rebuild both tables at rest; 4 its names */
 static uint8_t ej,ej_k,ej_la=0xFFu,ej_lb=0xFFu,ej_buf,ej_nm,ej_ov,ej_rs,ej_bw,ej_np;
 #ifdef FR_EN_TEST
+volatile uint8_t g_ent_cut;               /* test: views sent with their far monsters later */
 volatile uint16_t g_ent_built;           /* test: tiles built */
 volatile uint8_t g_ent_tmax;             /* most lines a cell step took */
 volatile uint8_t g_ent_wn;               /* cells wanted, last compose */
@@ -1643,8 +1644,10 @@ static const uint8_t *ent_rec(uint16_t r){
 #endif
 #define ENT_FOG_HALF 8u       /* the far fade's first step: half the pixels (A only: a quarter) */
 #define ENT_SLACK 12u         /* lines kept back from every estimate */
-#define ENT_ONE_LINES 76u     /* a monster placed for another view */
-#define ENT_PLACE_LINES 48u   /* a monster placed for the projections' own view */
+#define ENT_DEC_ROOM 14u      /* more while a decode waits behind the jobs */
+#define ENT_ONE_LINES 44u     /* a monster placed for another view */
+#define ENT_PLACE_LINES 16u   /* a monster placed for the projections' own view */
+#define ENT_DELTA_LINES 26u   /* the step between the two views, once a view */
 #define ENT_REST_LINES 60u    /* the rest job's lists from the compose */
 #define ENT_FIN_LINES 30u     /* a compose's list for A */
 #define ENT_RESTORE_LINES 24u /* A's cells out of the buffer */
@@ -1652,7 +1655,7 @@ static const uint8_t *ent_rec(uint16_t r){
 #define ENT_BCOPY_LINES 40u   /* B's list from A's, in motion */
 #define ENT_NAMES_LINES 64u   /* a half of one table's names queued */
 #define ENT_FLUSH_LINES 64u   /* one table's queued names out */
-#define ENT_TILE_LINES 32u    /* one cell's tile, at most */
+#define ENT_TILE_LINES 18u    /* one cell's tile, at most (asm: ~12-15) */
 #define ENT_PAIR_LINES 76u    /* a rest cell: its tile for each table */
 #ifndef ENT_B_OWN_REST
 #define ENT_B_OWN_REST 0      /* 1: at rest B gets its own blends (exact dither, half the rate) */
@@ -1662,8 +1665,16 @@ static const uint8_t *ent_rec(uint16_t r){
 #else
 #define ENT_REST_ITEM_LINES 44u
 #endif
+static uint8_t ent_bl;                    /* the blank's spare lines are the jobs' too */
 static uint8_t ent_room(uint8_t lines){
     uint8_t v=VDP_VCOUNT;
+    if(ent_bl){
+        /* lines to SHOW_LINE; the counter runs 0..0xDA then 0xD5..0xFF (the
+         * first 0xD5..0xDA read as the second: less room, never more) */
+        uint8_t left=v<SHOW_LINE?(uint8_t)(SHOW_LINE-v):v>=0xD5u?(uint8_t)(0u-v+SHOW_LINE):v>=BLANK_LINE?(uint8_t)(0xDAu-v+0x2Bu+SHOW_LINE):0u;
+        return (uint8_t)(left>(uint8_t)(ENT_SLACK+lines));
+    }
+    if(g_dq==1u)lines+=ENT_DEC_ROOM;   /* the decode after the jobs: room to stop at its line */
     return (uint8_t)(on_window(v)&&v<(uint8_t)(g_dec_stop-ENT_SLACK-lines));
 }
 /* asm helpers over a list (entries of 10 bytes: row col slot lev sw bank addr) */
@@ -1829,6 +1840,8 @@ static void ent_cells(void) __naked {
     __endasm;
 }
 static uint8_t c_ord[EN_NO],c_no,c_j,c_ph,c_jump;
+#define ENT_NB 4u
+static uint8_t c_bnd[ENT_NB],c_nb;   /* w_n after each of the first monsters: where a list may be cut */
 static uint16_t c_dv;                    /* the projections' view df, dr were found for */
 #ifdef FR_EN_TEST
 static uint8_t c_t0;
@@ -1859,13 +1872,17 @@ static void ent_cpy(ent_e *a,const ent_e *b,uint8_t n){
 static void ent_cbegin(uint16_t node,uint8_t head){
     static uint8_t i,j;
     static uint16_t ol;
-    c_node=node;c_head=head;c_j=0u;c_ph=0u;w_n=0u;c_dv=0xFFFFu;
+    c_node=node;c_head=head;c_j=0u;c_ph=0u;w_n=0u;c_dv=0xFFFFu;c_nb=0u;
     c_no=0u;
-    for(i=0u;i<EN_NO;++i){
-        if(!e_vis[i])continue;
-        ol=en[i].len;
+    {
+    const uint8_t *vp=e_vis;
+    const en_t *op=en;
+    for(i=0u;i<EN_NO;++i,++vp,++op){
+        if(!*vp)continue;
+        ol=op->len;
         for(j=c_no;j&&en[c_ord[j-1u]].len>ol;--j)c_ord[j]=c_ord[j-1u];
         c_ord[j]=i;++c_no;
+    }
     }
 }
 /* some of the compose, a monster at a time while there is room: 1 when done */
@@ -1896,11 +1913,12 @@ static uint8_t ent_cstep(void){
             t0=VDP_VCOUNT;
 #endif
             ent_cells();
+            if(c_nb<ENT_NB&&w_n&&(!c_nb||w_n>c_bnd[c_nb-1u]))c_bnd[c_nb++]=w_n;
             ENT_TT(10)
             if(cs_full)goto full;
             continue;
         }
-        if(!ent_room(node==g_en_vnode?ENT_PLACE_LINES:ENT_ONE_LINES))return 0u;
+        if(!ent_room(node==g_en_vnode?ENT_PLACE_LINES:c_dv!=g_en_vnode?(uint8_t)(ENT_ONE_LINES+ENT_DELTA_LINES):ENT_ONE_LINES))return 0u;
 #ifdef FR_EN_TEST
         t0=VDP_VCOUNT;
 #endif
@@ -1975,26 +1993,143 @@ full:
 #endif
     return 1u;
 }
-/* the blend: 32 bytes to VRAM at ent_vaddr, enemy ent_src (32 colour bytes,
- * slot 2), scenery ent_s (RAM), row masks ent_m: s ^ ((s ^ e) & m) */
+/* One cell's tile (asm): the scenery tile its name word shows (bank
+ * FR_ENT_SCN_BANK + word bits 9-11, pre-flipped, in its own palette) to ent_s,
+ * then each row: m = the record's mask & the dither row; s ^ ((s ^ e) & m) to
+ * the slot's VRAM. Rows with m 0 or 0xFF go out as the scenery or the enemy. */
+static const uint16_t ent_scnb=FR_ENT_SCN_BANK;
+static const uint16_t ent_p0off=FR_ENT_P0_OFF;
 static const uint8_t *ent_src;
 static const uint8_t *ent_dp;
-static uint16_t ent_vaddr;
 static uint8_t ent_s[32];
-static void ent_blend(void) __naked {
+static void ent_tile(const ent_e *e) __naked {
+    (void)e;
     __asm
-    ld hl,(_ent_vaddr)
+    inc hl
+    inc hl
+    ld a,(hl)               ; slot -> its VRAM address
+    push hl
+    ld l,a
+    ld h,#0
+    add hl,hl
+    ld de,#_fr_ent_slot
+    add hl,de
+    ld a,(hl)
+    inc hl
+    ld h,(hl)
+    ld l,a
+    add hl,hl
+    add hl,hl
+    add hl,hl
+    add hl,hl
+    add hl,hl
+    set 6,h
     ld c,#0xBF
     out (c),l
     out (c),h
+    pop hl
+    inc hl
+    ld a,(hl)               ; lev -> the dither rows
+    and #0x1F
+    add a,a
+    add a,a
+    add a,a
+    push hl
+    ld e,a
+    ld d,#0
+    ld hl,#_fr_ent_dith
+    add hl,de
+    ld (_ent_dp),hl
+    pop hl
+    inc hl
+    ld e,(hl)               ; sw
+    inc hl
+    ld d,(hl)
+    inc hl
+    ld c,(hl)               ; bank
+    inc hl
+    ld b,(hl)
+    inc hl
+    ld a,(hl)               ; addr
+    inc hl
+    ld h,(hl)
+    ld l,a
+    ld (_ent_src),hl
+    bit 3,d                 ; first-palette scenery: the record's copy in those colours
+    jr nz,00010$
+    ld hl,(_ent_p0off)
+    add hl,bc
+    ld b,h
+    ld c,l
+00010$:
+    push bc
+    ld a,d                  ; the scenery's variant bank
+    rrca
+    and #7
+    ld l,a
+    ld h,#0
+    ld bc,(_ent_scnb)
+    add hl,bc
+    ld a,h
+    ld (#0x3FF8),a
+    ld a,l
+    ld (_MAP_FRAME2),a
+    ld a,d                  ; its tile at 0x8000 + 32 t
+    and #1
+    ld h,a
+    ld l,e
+    add hl,hl
+    add hl,hl
+    add hl,hl
+    add hl,hl
+    add hl,hl
+    set 7,h
+    ld de,#_ent_s
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    ldi
+    pop bc
+    ld a,b
+    ld (#0x3FF8),a
+    ld a,c
+    ld (_MAP_FRAME2),a
     exx
     ld hl,(_ent_src)
     ld bc,#32
     add hl,bc               ; the mask rows
-    ld de,(_ent_dp)         ; the dissolve rows
+    ld de,(_ent_dp)         ; the dither rows
     exx
-    ld hl,(_ent_src)
-    ld de,#_ent_s
+    ld de,(_ent_src)
+    ld hl,#_ent_s
     ld b,#8
 00001$:
     exx
@@ -2003,64 +2138,81 @@ static void ent_blend(void) __naked {
     inc hl
     inc de
     exx
+    or a
+    jr z,00002$
+    inc a
+    jr z,00003$
+    dec a
     ld c,a
     ld a,(de)
     xor (hl)
     and c
-    ex de,hl
     xor (hl)
-    ex de,hl
     out (0xBE),a
     inc hl
     inc de
     ld a,(de)
     xor (hl)
     and c
-    ex de,hl
     xor (hl)
-    ex de,hl
     out (0xBE),a
     inc hl
     inc de
     ld a,(de)
     xor (hl)
     and c
-    ex de,hl
     xor (hl)
-    ex de,hl
     out (0xBE),a
     inc hl
     inc de
     ld a,(de)
     xor (hl)
     and c
-    ex de,hl
     xor (hl)
-    ex de,hl
     out (0xBE),a
     inc hl
     inc de
     djnz 00001$
     ret
+00002$:
+    ld a,(hl)               ; the scenery's byte (30 cycles apart: the VDP keeps up)
+    out (0xBE),a
+    inc hl
+    inc de
+    ld a,(hl)               ; the scenery's byte (30 cycles apart: the VDP keeps up)
+    out (0xBE),a
+    inc hl
+    inc de
+    ld a,(hl)               ; the scenery's byte (30 cycles apart: the VDP keeps up)
+    out (0xBE),a
+    inc hl
+    inc de
+    ld a,(hl)               ; the scenery's byte (30 cycles apart: the VDP keeps up)
+    out (0xBE),a
+    inc hl
+    inc de
+    djnz 00001$
+    ret
+00003$:
+    ld a,(de)               ; the enemy's byte
+    out (0xBE),a
+    inc de
+    inc hl
+    ld a,(de)               ; the enemy's byte
+    out (0xBE),a
+    inc de
+    inc hl
+    ld a,(de)               ; the enemy's byte
+    out (0xBE),a
+    inc de
+    inc hl
+    ld a,(de)               ; the enemy's byte
+    out (0xBE),a
+    inc de
+    inc hl
+    djnz 00001$
+    ret
     __endasm;
-}
-static void ent_tile(const ent_e *e){
-#ifdef FR_EN_TEST
-    uint8_t t0=VDP_VCOUNT;
-#endif
-    map2((uint16_t)(FR_ENT_SCN_BANK+((e->sw>>9)&7u)));
-    memcpy(ent_s,(const void *)(0x8000u+((e->sw&0x1FFu)<<5)),32u);
-    ENT_TT(0)
-    map2((e->sw&0x0800u)?e->bank:(uint16_t)(e->bank+FR_ENT_P0_OFF));   /* the record in the cell's palette */
-    ent_dp=fr_ent_dith+(uint8_t)((e->lev&0x1Fu)<<3);
-    ent_src=(const uint8_t *)e->addr;
-    ent_vaddr=(uint16_t)(fr_ent_slot[e->slot]<<5)|0x4000u;
-    ENT_TT(1)
-    ent_blend();
-    ENT_TT(2)
-#ifdef FR_EN_TEST
-    ++g_ent_built;
-#endif
 }
 static void ent_release(void) __naked {
     __asm
@@ -2162,6 +2314,9 @@ static void ent_fill(uint8_t k,ent_e *e,const ent_e *q1,const ent_e *q2){
     if(e->slot!=0xFFu){
         ent_sword[e->slot]=(uint16_t)(fr_ent_slot[e->slot]|(e->sw&0x0800u));   /* the scenery's palette */
         ent_tile(e);
+#ifdef FR_EN_TEST
+        ++g_ent_built;
+#endif
     }
 }
 /* the shown entry of table t at e's cell, or 0 */
@@ -2333,6 +2488,39 @@ static void ent_start_a(uint8_t buf,uint16_t node,uint8_t head){
     ent_cbegin(node,head);
     ej=5u;ej_buf=buf;ej_ov=0u;
 }
+static uint8_t ej_bnd[ENT_NB],ej_nb;
+/* The view first: a decoded view whose monsters are late goes out with the
+ * nearest ones done (whole monsters, at least the nearest); the others come
+ * with the next view, or the rest job. */
+static uint8_t ent_wait;
+#ifndef ENT_DEADLINE
+#define ENT_DEADLINE 1u       /* frames a decoded view waits for all its monsters */
+#endif
+#ifndef ENT_VIEW_FIRST
+#define ENT_VIEW_FIRST 0      /* 1: the view first (needs code room: over 32 KiB with the test build) */
+#endif
+#if ENT_VIEW_FIRST
+static void ent_cut(void){
+    uint8_t k,b;
+    if(ej==5u){
+        if(!c_nb)return;                     /* not even the nearest yet */
+        nm_l=w_e;nm_n=w_n;nm_map=ent_cmap;nm_on=0u;ent_mapw();
+        c_j=c_no;c_ph=0u;ej=8u;ent_dirty=1u;
+#ifdef FR_EN_TEST
+        ++g_ent_cut;
+#endif
+        return;
+    }
+    if(ej==1u&&!ej_ov&&ej_k<w_n){
+        for(b=0u,k=0u;k<ej_nb&&ej_bnd[k]<=ej_k;++k)b=ej_bnd[k];
+        if(!b)return;
+        w_n=b;ent_n[ej_la]=b;ent_dirty=1u;
+#ifdef FR_EN_TEST
+        ++g_ent_cut;
+#endif
+    }
+}
+#endif
 static void ent_finish_a(void){
     static uint8_t i,buf;
     static ent_e *e;
@@ -2343,6 +2531,8 @@ static void ent_finish_a(void){
     ent_overlay(buf,ej_la,2u);
     ent_n[ej_la]=w_n;
     ej=1u;ej_k=0u;ej_buf=buf;ej_ov=0u;ej_rs=0u;ent_dirty=0u;
+    for(i=0u;i<ENT_NB;++i)ej_bnd[i]=c_bnd[i];
+    ej_nb=c_nb;
 #ifdef FR_EN_TEST
     ++g_ent_jobs[0];
 #endif
@@ -2671,14 +2861,18 @@ static void ent_work(uint8_t hidden){
     }
     ent_release();
     if(ej==5u&&ent_cstep())ej=8u;
-    if(ej==8u&&ent_room(ENT_FIN_LINES))ent_finish_a();
+    if(ej==8u&&(g_dq!=1u||ej_buf!=q_buf)&&ent_room(ENT_FIN_LINES))ent_finish_a();   /* its buffer decoded */
     if(ej==6u&&ent_cstep()){ej=7u;return;}
     if(ej==7u&&ent_room(ENT_REST_LINES))ent_finish_rest();
     while(ej&&ej<4u&&ej_k<w_n&&ent_room(ej==3u?ENT_REST_ITEM_LINES:ENT_TILE_LINES)){
 #ifdef FR_EN_TEST
         v=VDP_VCOUNT;
 #endif
-        if(ej==1u)ent_fill(ej_la,ent_l[ej_la]+ej_k,0,0);
+        if(ej==1u){
+            /* the shown tables' cell, when it is this very blend: kept */
+            ent_e *a=ent_l[ej_la]+ej_k;
+            ent_fill(ej_la,a,ent_at(0u,a),ent_at(1u,a));
+        }
         else if(ej==2u){
             if(ent_l[ej_la][ej_k].lev&0x80u)ent_l[ej_lb][ej_k].slot=0xFFu;   /* A only */
             else ent_fill(ej_lb,ent_l[ej_lb]+ej_k,ent_l[ej_la]+ej_k,0);
@@ -3727,6 +3921,10 @@ step_blank_done:
         if(st_k){if(!g_dec_done)dec_some(1u);}else
 #endif
         if(g_dq==1u){dec_some(1u);if(g_dec_done){g_dq=2u;q_bsrc=g_bsrc;}}
+#if FR_EN_TILES
+        /* the blank's spare lines: the monsters' jobs (VRAM is free now) */
+        {uint8_t v=VDP_VCOUNT;if(v>=BLANK_LINE||v<SHOW_LINE){ent_bl=1u;ent_work((uint8_t)(phase?0u:1u));ent_bl=0u;}}
+#endif
         if(stage==0u&&g_dq==2u
 #if FR_AREAS
            &&ar_ready(ar_q)
@@ -3771,10 +3969,16 @@ step_blank_done:
 #ifdef FR_EN_TEST
         g_ent_lt[4]=g_ent_lt[5]=g_ent_lt[6]=g_ent_lt[7]=0u;
 #endif
-        /* a decoded view's enemy cells, first thing (a compose is ~100 lines) */
-        if(stage==0u&&g_dq==2u){
+        /* a decoding view's enemy cells, first thing (a compose is ~100 lines):
+         * the compose needs only the spot, so it runs beside the decode; the
+         * cells' scenery is read once the decode is done */
+        if(g_dq!=2u)ent_wait=0u;
+        if(stage==0u&&g_dq){
             /* the decoded view waits for its monsters: they come first */
             if(!((ej==1u||ej==5u||ej==8u)&&ej_buf==q_buf))ent_start_a(q_buf,q_node,q_head);
+#if ENT_VIEW_FIRST
+            if(g_dq==2u){if(ent_wait<255u)++ent_wait;if(ent_wait>ENT_DEADLINE)ent_cut();}
+#endif
 #ifdef FR_EN_TEST
             g_ent_lt[4]=ej;g_ent_lt[5]=VDP_VCOUNT;
 #endif
@@ -3868,7 +4072,8 @@ step_blank_done:
              * when short of time), then B's patches; B's cells in ent_work */
             if(ENT_A_READY()&&!ej_rs){
                 if(ent_room(ENT_RESTORE_LINES)){ent_overlay(w_buf,ej_la,0u);ej_rs=1u;}
-            }else
+            }
+            if(!ENT_A_READY()||ej_rs)   /* the patches in the same frame when the restore made it */
 #endif
             {
                 map2(w_vbank);g_bsrc=w_bsrc;g_wbuf_hi=w_buf;
