@@ -31,7 +31,7 @@
   "-ao", "40,0.5,12",
   "-mip", "0",
   "-lcache", "4",
-  "-lcfocus", "0,1500,1200",
+  "-lcfocus", "0,1200,1500",
   "-tone", "0.06,0.85"
  ],
  "sky_image": "asylum_sky.png",
