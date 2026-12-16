@@ -206,6 +206,12 @@ def main():
                     help="steps: screen px the content moves per world unit of eye height")
     ap.add_argument("--step-subf", type=int, default=3,
                     help="steps: frames per sub-height per 8 world units")
+    ap.add_argument("--no-steps", action="store_true",
+                    help="no step animation between heights (a sloped level: every spot differs a little)")
+    ap.add_argument("--pitch-hold", type=int, default=6,
+                    help="pitch: frames a new target must hold before the camera follows (the lag)")
+    ap.add_argument("--pitch-ease", type=int, default=3,
+                    help="pitch: the camera closes 1/2^N of the gap a frame")
     a = ap.parse_args()
     lat = json.load(open(os.path.join(a.lattice, "lattice.json")))
     H = lat["headings"]
@@ -380,7 +386,7 @@ def main():
     hdr += [
            "#define FR_SHORT {%s}" % ",".join("0x%04X" % w for w in table)]
     floor = lat.get("node_floor")
-    if floor is not None and layb is not None and len(set(round(z / 2) for z in floor)) > 1:
+    if floor is not None and layb is not None and not a.no_steps and len(set(round(z / 2) for z in floor)) > 1:
         zq = [round(z / 2) for z in floor]
         zq = [z - min(zq) for z in zq]
         assert max(zq) < 256, "floor range over 510 units"
@@ -391,6 +397,21 @@ def main():
                 "#define FR_STEP_PX_X16 %du" % round(a.step_px * 16),
                 "#define FR_STEP_SUBF %du" % a.step_subf,
                 "static const uint8_t fr_zq[%d]={%s};" % (len(zq), ",".join(map(str, zq)))]
+    npitch = lat.get("node_pitch")
+    if npitch:
+        assert len(npitch) == nnodes and H % 4 == 0 and (H // 4) & (H // 4 - 1) == 0
+        words = []
+        for c in npitch:
+            assert all(-8 <= v <= 7 for v in c), c
+            words.append(sum((v & 15) << (4 * k) for k, v in enumerate(c)))
+        hdr += ["/* pitch: each view baked looking up/down FR_PITCH_PX px a step; a node's"
+                " four cardinal steps as signed nibbles (heading 0 lowest) */",
+                "#define FR_PITCH 1",
+                "#define FR_PITCH_PX %d" % lat["pitch_px"],
+                "#define FR_PITCH_HSHIFT %d" % ((H // 4).bit_length() - 1),
+                "#define FR_PITCH_HOLD %du" % a.pitch_hold,
+                "#define FR_PITCH_EASE %d" % a.pitch_ease,
+                "static const uint16_t fr_pitch[%d]={%s};" % (len(words), ",".join("0x%X" % w for w in words))]
     hdr += ["#endif", ""]
     open(os.path.join(a.out, "fr_data.h"), "w").write("\n".join(hdr))
 

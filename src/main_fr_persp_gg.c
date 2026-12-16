@@ -134,7 +134,10 @@ __sfr __at 0x7E VDP_VCOUNT;
 #ifndef FR_STRAFE_TACC
 #define FR_STRAFE_TACC FR_STRAFE
 #endif
-#define FR_EDGE_ROWS (FR_BOB_PX16 > 0)  /* map rows 2 and 21 repeat the view's edge rows */
+#ifndef FR_PITCH
+#define FR_PITCH 0
+#endif
+#define FR_EDGE_ROWS (FR_BOB_PX16 > 0 || FR_PITCH)  /* map rows 2 and 21 repeat the view's edge rows */
 
 /* --- GG-X slot 2 -------------------------------------------------------- */
 #define GGX_HI (*(volatile uint8_t *)0x3FF8u)
@@ -566,8 +569,54 @@ static uint8_t g_step_ok;    /* main loop idle: a step may start */
 static uint8_t g_step_req;   /* move() entered a node at another height */
 static uint8_t g_step_busy;  /* step in progress: input ignored */
 #endif
-#if FR_STEPS || FR_BOB_PX16
+#if FR_PITCH
+/* Pitch (FR_PITCH, a sloped level): each view is baked looking up or down
+ * (a y-shear of FR_PITCH_PX px a step, + up), the step from its node's four
+ * cardinal steps (fr_pitch: a signed nibble each for headings 0, H/4, H/2,
+ * 3H/4) blended by heading -- the bake's own formula (asylum/lattice.py).
+ * The camera's pitch g_pd (px x16) follows the target late and eased, like
+ * GoldenEye on a slope; the picture on screen is slid by the hardware
+ * vertical scroll by what it was baked at less g_pd, up to the one repeated
+ * edge row (8 px) above and below. */
+static int16_t g_pd;          /* camera pitch shown, px x 16 (+ up) */
+static int8_t g_pt,g_plast;   /* target px; last wanted, for the hold */
+static uint8_t g_phold;
+static int8_t g_poff;         /* scroll added for the pitch */
+volatile int8_t g_fr_pitch;   /* test: camera pitch, px */
+static int8_t pitch_px(uint16_t node,uint8_t head){
+    uint16_t w=fr_pitch[node];
+    uint8_t seg=(uint8_t)(head/(FR_HEADINGS/4u)),f=(uint8_t)(head%(FR_HEADINGS/4u));
+    int8_t a=(int8_t)((uint8_t)(w>>(seg*4u))<<4)>>4;
+    int8_t b=(int8_t)((uint8_t)(w>>(((seg+1u)&3u)*4u))<<4)>>4;
+    int16_t t=(int16_t)a*(int16_t)(FR_HEADINGS/4u-f)+(int16_t)b*(int16_t)f;
+    return (int8_t)(((t+(int16_t)(FR_HEADINGS/8u))>>FR_PITCH_HSHIFT)*FR_PITCH_PX);
+}
+/* once a frame: the camera's pitch toward the spot and heading wanted */
+static void pitch_follow(uint16_t node,uint8_t head){
+    int8_t t=pitch_px(node,head);
+    int16_t d;
+    if(t!=g_plast){g_plast=t;g_phold=FR_PITCH_HOLD;}
+    if(g_phold)--g_phold;else g_pt=t;
+    d=(int16_t)g_pt*16-g_pd;
+    if(d){
+        int16_t m=d>>FR_PITCH_EASE;
+        if(!m)m=d>0?1:-1;
+        g_pd+=m;
+    }
+    g_fr_pitch=(int8_t)((g_pd+8)>>4);
+}
+/* in the blank, once the view on screen is known */
+static void pitch_off(uint16_t node,uint8_t head){
+    int16_t o=(int16_t)pitch_px(node,head)-((g_pd+8)>>4);
+    g_poff=(int8_t)(o>8?8:o<-8?-8:o);
+}
+#endif
+#if FR_STEPS || FR_BOB_PX16 || FR_PITCH
 static void set_vscroll(int8_t v){
+#if FR_PITCH
+    v+=g_poff;
+    if(v>8)v=8;else if(v<-8)v=-8;
+#endif
     VDP_CTRL=(uint8_t)(v<0?224+v:v);
     VDP_CTRL=VDP_R9;
     g_fr_vscroll=(uint8_t)(v<0?224+v:v);
@@ -2463,6 +2512,9 @@ step_shown:
 #if FR_STEPS
 step_blank_done:
 #endif
+#if FR_PITCH
+        pitch_off(sh_node,sh_head);
+#endif
         s=scroll_for(sh_head);
         set_scroll(s);
 #if FR_BOB_PX16
@@ -2470,6 +2522,11 @@ step_blank_done:
         if(!st_k)
 #endif
         set_vscroll(g_bob_v);
+#elif FR_PITCH
+#if FR_STEPS
+        if(!st_k)
+#endif
+        set_vscroll(0);
 #endif
         ++g_fr_frames;
 #if FR_ENEMY
@@ -2533,6 +2590,9 @@ step_blank_done:
 #endif
         g_fr_t[1]=VDP_VCOUNT;
         want_head=heading_now();
+#if FR_PITCH
+        pitch_follow(g_want,want_head);
+#endif
 #if FR_ENEMY
         /* monsters starved by the view's decode go first this frame */
         en_early=(uint8_t)(e_starve>=EN_STARVE||g_fire_req);

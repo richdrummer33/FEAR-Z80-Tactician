@@ -19,6 +19,9 @@ SCENES = {
     'pool': ('e1m1.soup', 'e1m1_poolroom.json', 'pool4', 64, 48),
     'route': ('e1m1_route.soup', 'e1m1_route.json', 'route16', 256, 96),
     'route12': ('e1m1_route.soup', 'e1m1_route12.json', 'route12', 512, 96),
+    # Rich's Asylum map (never committed): --asylum-src the extracted AsylumRenderer\assets\Asylum
+    # folder the first time; soup and lattice (asylum/lattice.py, with pitch) are made here
+    'asylum': ('asylum.soup', 'asylum_outdoor.json', 'asylum_lattice', 256, 96),
 }
 
 def require(ok, message):
@@ -105,6 +108,16 @@ def prepare(o, wsl):
             source = wsl.windows(wsl.root()+'/build/meshbake/'+soupname)
             if source.is_file(): print('Copying existing DOOM soup from WSL:',source,flush=True); copy_atomic(source,soup)
         except (OSError, subprocess.CalledProcessError): pass
+    if o.scene == 'asylum':
+        if not soup.is_file():
+            require(bool(o.asylum_src), 'No Asylum soup yet: pass --asylum-src PATH (the extracted AsylumRenderer\\assets\\Asylum folder)')
+            stage('Asylum OBJ -> soup')
+            subprocess.run([sys.executable,str(HERE/'asylum'/'obj_to_soup.py'),str(Path(o.asylum_src).resolve()),str(soup)],check=True)
+        if not (out/'lattice.json').exists() or not (out/'nodes.txt').exists():
+            stage('Asylum lattice (walkable area and pitch)')
+            try: import numba  # noqa: F401
+            except ImportError: subprocess.run([sys.executable,'-m','pip','install','numba'],check=True)
+            subprocess.run([sys.executable,str(HERE/'asylum'/'lattice.py'),str(soup),str(cfg),str(out)],check=True)
     if not soup.is_file() and not o.soup and soupname != 'e1m1.soup':
         # Use the project's original door editing tool, never a synthetic mesh.
         base = soup.with_name('e1m1.soup')
@@ -256,8 +269,9 @@ def pack(o,mb,wsl,cfg,out,cart,nodes,lat,c):
     from bake_ui import fit_cap, MOTION
     # Use WSL copy of packer/runtime and native Windows output folder via /mnt/...
     target=wsl.path(out); packdir=target+'/pack'; rom=target+'/'+o.scene+'_rtx.gg'
-    motion=('doom' if o.scene=='route12' else 'classic') if o.motion=='auto' else o.motion
-    cmd=['python3','-u','tools/freeroam/pack_persp.py','-',target+'/palettes.json',target,target,packdir,'--cart-mib',str(cart),'--start',str(c['start'][0]),str(-c['start'][1]),str(c['start'][2]),'--walk','128','--strafe','96','--turn','2.6','--sprint','2']+MOTION[motion]
+    motion=('doom' if o.scene in ('route12','asylum') else 'classic') if o.motion=='auto' else o.motion
+    extra=['--no-steps'] if lat.get('node_pitch') else []
+    cmd=['python3','-u','tools/freeroam/pack_persp.py','-',target+'/palettes.json',target,target,packdir,'--cart-mib',str(cart),'--start',str(c['start'][0]),str(-c['start'][1]),str(c['start'][2]),'--walk','128','--strafe','96','--turn','2.6','--sprint','2']+MOTION[motion]+extra
     for attempt in range(4):
         code, tail=wsl.run(cmd,capture=True)
         if code==0: break
@@ -273,6 +287,7 @@ def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('mode',nargs='?',choices=['ab','bake','pack','smoke','redo'],default='ab')
     ap.add_argument('--from',dest='src',help='redo: the finished bake to start from (copied to --out; it stays as it is)')
+    ap.add_argument('--asylum-src',help='asylum: the extracted OBJ folder (first run only)')
     ap.add_argument('--scene',choices=SCENES,default='route12'); ap.add_argument('--soup'); ap.add_argument('--cfg'); ap.add_argument('--out'); ap.add_argument('--seed')
     ap.add_argument('--wsl-distro',default=''); ap.add_argument('--wsl-repo',default=os.getenv('FEAR_WSL_REPO',''))
     ap.add_argument('--reuse-tiles',action='store_true'); ap.add_argument('--tiles',type=int,default=360); ap.add_argument('--sample-spots',type=int,default=0)

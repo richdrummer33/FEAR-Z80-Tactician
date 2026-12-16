@@ -312,7 +312,8 @@ def stream_views(soup, cfg, nodes, tmp, extra=(), tracer="c"):
         yield from torch_trace.stream_views(tt, nodes)
         return
     with open(tmp, "w") as f:
-        for k, x, y, z in nodes:
+        for k, x, y, z, *pv in nodes:
+            assert not pv or not any(pv[0]), "pitched views need the GPU tracer"
             f.write("%d %.3f %.3f %.3f\n" % (k, x, y, z))
     hd = cfg["headings"]
     cmd = [tracer_bin(), soup, tmp, "-", "-planar", str(cfg["focal"]), "-headings", str(hd),
@@ -329,14 +330,37 @@ def stream_views(soup, cfg, nodes, tmp, extra=(), tracer="c"):
         p.wait()
 
 
-def load_nodes(out):
-    return [(int(a), float(b), float(c), float(d))
-            for a, b, c, d in (l.split() for l in open(os.path.join(out, "nodes.txt")))]
+def heading_pitch_px(card, headings, px):
+    """A node's four cardinal pitch steps (signed, for headings 0, H/4, H/2,
+    3H/4) -> each heading's pitch in px (+ up). The Game Gear runtime's
+    pitch_px() (src/main_fr_persp_gg.c) is the same integer formula."""
+    q = headings // 4
+    sh = q.bit_length() - 1
+    assert 1 << sh == q, "headings must be 4 x a power of two"
+    out = []
+    for h in range(headings):
+        seg, f = h // q, h % q
+        t = card[seg] * (q - f) + card[(seg + 1) % 4] * f
+        out.append(((t + q // 2) >> sh) * px)
+    return out
+
+
+def load_nodes(out, pitch=False):
+    """[(id, x, y, z)], or with pitch and a lattice with node_pitch
+    (asylum/lattice.py) [(id, x, y, z, per-heading pitch px)]."""
+    nodes = [(int(a), float(b), float(c), float(d))
+             for a, b, c, d in (l.split() for l in open(os.path.join(out, "nodes.txt")))]
+    if pitch:
+        lat = json.load(open(os.path.join(out, "lattice.json")))
+        if lat.get("node_pitch"):
+            hd, px = lat["headings"], lat["pitch_px"]
+            nodes = [n + (heading_pitch_px(c, hd, px),) for n, c in zip(nodes, lat["node_pitch"])]
+    return nodes
 
 
 def sample(o):
     cfg = load_cfg(o.cfg)
-    nodes = load_nodes(o.out)
+    nodes = load_nodes(o.out, pitch=True)
     pick = np.unique(np.linspace(0, len(nodes) - 1, min(o.nodes, len(nodes))).round().astype(int))
     sel = [nodes[i] for i in pick]
     hd = cfg["headings"]
@@ -711,7 +735,7 @@ class BakeCache:
 
 def bake(o):
     cfg = load_cfg(o.cfg)
-    nodes = load_nodes(o.out)
+    nodes = load_nodes(o.out, pitch=True)
     hd = cfg["headings"]
     nv = len(nodes) * hd
     dev = pick_device(o.device)
@@ -844,7 +868,7 @@ def rebake(o):
     layout; the rest are fitted again. Resumable: redo_progress.json counts
     the spots of o.only done."""
     cfg = load_cfg(o.cfg)
-    nodes = load_nodes(o.out)
+    nodes = load_nodes(o.out, pitch=True)
     hd = cfg["headings"]
     dev = pick_device(o.device)
     ps = PairSnap(o.out, o.gain, o.max_b, dev)
