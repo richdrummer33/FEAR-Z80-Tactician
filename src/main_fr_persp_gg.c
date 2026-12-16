@@ -868,6 +868,12 @@ static void bob(void){
  * turn comes, so a far, dormant one costs one A_Look every 10 tics.
  */
 #define EN_NO (FR_EN_N+FR_EN_BALLS)
+#ifndef FR_EN_TILES
+#define FR_EN_TILES 0
+#endif
+#if FR_EN_TILES && (FR_BLEND || FR_AREAS)
+#error "enemy tiles: no FR_BLEND or FR_AREAS yet"
+#endif
 #ifndef EN_ROT_SIGN
 #define EN_ROT_SIGN 1   /* flips the rotation sense */
 #endif
@@ -960,6 +966,9 @@ static uint8_t e_vis[EN_NO];       /* en[i].vis, in a byte array the compose can
  * SAT takes from sx / vyf every blank: no compose, and the task slot goes
  * to the next projection instead */
 static uint8_t e_krot[EN_NO],e_kst[EN_NO],e_kl[EN_NO],e_kl2[EN_NO];
+#if FR_EN_TILES
+static uint8_t e_kx[EN_NO],e_ky[EN_NO];      /* the cell of its anchor, last projection */
+#endif
 #define EN_TYPES (sizeof fr_en_tbase/sizeof fr_en_tbase[0])
 static uint16_t e_lb[EN_TYPES][18]; /* fr_en_tbase + lod * nrot * nfr: no multiply in the compose */
 static uint8_t e_ro[EN_TYPES][8];   /* rotation * nfr */
@@ -1462,7 +1471,11 @@ static int16_t en_place(en_t *o,int16_t f,int16_t r,uint8_t sh){
      * drawn smaller than it would be: keep its middle where the real one's
      * is (the feet alone put its head at the middle of the screen) */
     {
+#if FR_EN_TILES
+        int16_t hm=(int16_t)fr_en_ttop[o->type];      /* drawn at the top rung, dissolving */
+#else
         int16_t hm=(int16_t)fr_en_ttop[o->type]<<1;
+#endif
         if(h>hm)o->vyf-=(h-hm)>>1;
     }
     if(h>127)h=127;
@@ -1559,6 +1572,1172 @@ static void en_project(uint8_t i){
     o->vis=1u;
 }
 
+#if FR_EN_TILES
+/* --- enemies as background tiles (pack_enemy.py --tiles) -------------------
+ * No monster sprites. Each frame of a type at each rung of its ladder is a
+ * record of 8x8 cells (colour + mask). On screen a cell becomes a tile the
+ * Z80 builds in a slot: (enemy AND mask) OR (scenery AND NOT mask), one per
+ * name table (the dither's A and B layouts can differ under it), so the
+ * monster stands in the picture: no flicker, no 8-a-line limit, locked to the
+ * scenery. Above the top rung it dissolves (an ordered dither of the mask).
+ *
+ * Lists of cells (row, col, slot, the scenery word under it, the record cell)
+ * are shown, one a table, or being built. A new view's cells are built from
+ * its decoded buffer before the writer takes it (the A layout), and again for
+ * the cells B's patches change; the buffer carries the slots' name words
+ * into the table (fr_write), and loses them after. A change with the view
+ * standing (a pose, a step, a projection) rebuilds the lists against the
+ * tables' own scenery (read back from VRAM) and swaps the names into each
+ * table while it is the one not on screen. */
+#define ENT_W 24u
+typedef struct{uint8_t row,col,slot,lev;uint16_t sw,bank,addr;}ent_e;
+#define ENT_CELL(e) ((uint16_t)(((uint16_t)(e)->row<<4)+((uint16_t)(e)->row<<2)+(e)->col))
+#define ENT_NA(e) ((uint16_t)(((uint16_t)(3u+(e)->row)<<6)+((uint16_t)(6u+(e)->col)<<1)))
+static ent_e ent_l[4][ENT_W];
+static uint8_t ent_n[4];
+static uint8_t ent_sh[2]={0u,1u};        /* the list table 0 (0x3800) / 1 (0x3000) shows */
+static uint8_t ent_ref[FR_ENT_NSLOT];   /* bit k: list k uses the slot */
+static uint8_t ent_rel;                  /* lists to release (bits) */
+static uint8_t ent_cmap[360];
+static uint8_t ent_map[2][360];          /* at rest: cell -> index + 1 in the list table t shows */
+static uint8_t ent_kept[ENT_W];
+static uint8_t ent_a0;                   /* where the next slot search starts */
+static uint8_t w_n;
+static ent_e w_e[ENT_W];                 /* the compose's cells (sw to be filled) */
+uint8_t ent_dirty=1u;                    /* the monsters changed: rebuild at rest */
+/* the job: 0 none; 1 a new view's A layout (from the buffer); 2 its B
+ * layout (after the patches); 3 rebuild both tables at rest; 4 its names */
+static uint8_t ej,ej_k,ej_la=0xFFu,ej_lb=0xFFu,ej_buf,ej_nm,ej_ov,ej_rs,ej_bw,ej_np;
+#ifdef FR_EN_TEST
+volatile uint16_t g_ent_built;           /* test: tiles built */
+volatile uint8_t g_ent_tmax;             /* most lines a cell step took */
+volatile uint8_t g_ent_wn;               /* cells wanted, last compose */
+volatile uint16_t g_ent_jobs[4];         /* jobs started: A, B, rest */
+volatile uint8_t g_ent_drop;             /* cells left out for want of a slot */
+#endif
+#ifdef FR_EN_TEST
+volatile uint8_t g_ent_tt[16];
+volatile uint8_t g_ent_lt[8];      /* test: this frame: job and line before ent_work, after it */       /* test: most lines: scenery copy, set-up, blend, compose */
+#define ENT_TT(k) {uint8_t t1=VDP_VCOUNT,d=(uint8_t)(t1-t0);if(t1>=t0&&t1<0xD0u&&d>g_ent_tt[k])g_ent_tt[k]=d;t0=t1;}
+#else
+#define ENT_TT(k)
+#endif
+static en_t T;                           /* a monster placed for another spot */
+static uint16_t ent_rbank;
+static const uint8_t *ent_rec(uint16_t r){
+    const uint16_t *e;
+    uint16_t addr;
+    map2((uint16_t)(FR_EN_IDX_BANK+(r>>12)));
+    e=(const uint16_t *)(0x8000u+((r&0x0FFFu)<<2));
+    ent_rbank=e[0];addr=e[1];
+    map2(ent_rbank);
+    return (const uint8_t *)addr;
+}
+/* the cells wanted in view (node, head): nearest monster first, a cell
+ * taken by a nearer one is its. From the round robin's projections (the
+ * view last written): another spot moves them as en_shift does, another
+ * heading by their bearing, and the wall columns go with them. */
+#ifndef ENT_B_OWN
+#define ENT_B_OWN 0           /* 1: B's own blends in motion too (twice the work a view) */
+#endif
+#define ENT_FOG_HALF 8u       /* the far fade's first step: half the pixels (A only: a quarter) */
+#define ENT_SLACK 12u         /* lines kept back from every estimate */
+#define ENT_ONE_LINES 76u     /* a monster placed for another view */
+#define ENT_PLACE_LINES 48u   /* a monster placed for the projections' own view */
+#define ENT_REST_LINES 60u    /* the rest job's lists from the compose */
+#define ENT_FIN_LINES 30u     /* a compose's list for A */
+#define ENT_RESTORE_LINES 24u /* A's cells out of the buffer */
+#define ENT_STARTB_LINES 20u  /* B's job set up after its patches */
+#define ENT_BCOPY_LINES 40u   /* B's list from A's, in motion */
+#define ENT_NAMES_LINES 64u   /* a half of one table's names queued */
+#define ENT_FLUSH_LINES 64u   /* one table's queued names out */
+#define ENT_TILE_LINES 32u    /* one cell's tile, at most */
+#define ENT_PAIR_LINES 76u    /* a rest cell: its tile for each table */
+#ifndef ENT_B_OWN_REST
+#define ENT_B_OWN_REST 0      /* 1: at rest B gets its own blends (exact dither, half the rate) */
+#endif
+#if ENT_B_OWN_REST
+#define ENT_REST_ITEM_LINES ENT_PAIR_LINES
+#else
+#define ENT_REST_ITEM_LINES 44u
+#endif
+static uint8_t ent_room(uint8_t lines){
+    uint8_t v=VDP_VCOUNT;
+    return (uint8_t)(on_window(v)&&v<(uint8_t)(g_dec_stop-ENT_SLACK-lines));
+}
+/* asm helpers over a list (entries of 10 bytes: row col slot lev sw bank addr) */
+static const ent_e *nm_l;               /* the list */
+static uint8_t nm_n;                    /* its length */
+static uint8_t *nm_map;                 /* a cell map */
+static uint8_t nm_on;                   /* map: 1 index + 1, 0 clear */
+/* map[cell] = index + 1 (nm_on) or 0 for every entry */
+static void ent_mapw(void) __naked {
+    __asm
+    push ix
+    ld ix,(_nm_l)
+    ld a,(_nm_n)
+    or a
+    jr z,00009$
+    ld b,a
+    ld c,#1
+00001$:
+    ld l,0 (ix)
+    ld h,#0
+    add hl,hl
+    add hl,hl
+    ld d,h
+    ld e,l
+    add hl,hl
+    add hl,hl
+    add hl,de               ; row*20
+    ld e,1 (ix)
+    ld d,#0
+    add hl,de
+    ld de,(_nm_map)
+    add hl,de
+    ld a,(_nm_on)
+    or a
+    jr z,00002$
+    ld a,c
+00002$:
+    ld (hl),a
+    ld de,#10
+    add ix,de
+    inc c
+    djnz 00001$
+00009$:
+    pop ix
+    ret
+    __endasm;
+}
+/* the cells of one record (asm): cs_n cells, offsets at cs_p, colour+mask
+ * blocks of 40 at cs_cl, anchored at (cs_ac, cs_ar); the ones on screen, in
+ * front of the walls (cs_cm at col - cs_dcol) and not taken go to w_e */
+static int8_t cs_ac,cs_ar,cs_dcol;
+static uint8_t cs_n,cs_lev,cs_r,cs_full;
+static const uint8_t *cs_p,*cs_cl,*cs_cm;
+#define ENT_C8(v) ((int8_t)((v)<-64?-64:(v)>84?84:(v)))
+static void ent_cells(void) __naked {
+    __asm
+    xor a
+    ld (_cs_full),a
+    ld a,(_cs_n)
+    or a
+    ret z
+    ld b,a
+00001$:
+    ld hl,(_cs_p)
+    ld a,(_cs_ac)
+    add a,(hl)
+    ld c,a                  ; col
+    inc hl
+    ld a,(_cs_ar)
+    add a,(hl)
+    ld e,a                  ; row
+    inc hl
+    ld (_cs_p),hl
+    ld a,c
+    cp #20
+    jp nc,00008$
+    ld a,e
+    cp #18
+    jp nc,00008$
+    ld (_cs_r),a
+    ld a,(_cs_dcol)
+    ld d,a
+    ld a,c
+    sub d
+    cp #20
+    jp nc,00008$            ; behind a wall column off the projection
+    ld hl,(_cs_cm)
+    add a,l
+    ld l,a
+    jr nc,00002$
+    inc h
+00002$:
+    ld a,(hl)
+    or a
+    jp z,00008$
+    ld l,e
+    ld h,#0
+    add hl,hl
+    add hl,hl
+    ld d,h
+    ld e,l
+    add hl,hl
+    add hl,hl
+    add hl,de               ; row*20
+    ld e,c
+    ld d,#0
+    add hl,de
+    ld de,#_ent_cmap
+    add hl,de
+    ld a,(hl)
+    or a
+    jp nz,00008$            ; a nearer one has it
+    ld a,(_w_n)
+    cp #24
+    jp nc,00009$
+    ld (hl),#1
+    ld l,a
+    ld h,#0
+    add hl,hl
+    ld d,h
+    ld e,l
+    add hl,hl
+    add hl,hl
+    add hl,de               ; w_n*10
+    ld de,#_w_e
+    add hl,de
+    ld a,(_cs_r)
+    ld (hl),a
+    inc hl
+    ld (hl),c
+    inc hl
+    ld (hl),#0xFF
+    inc hl
+    ld a,(_cs_lev)
+    ld (hl),a
+    inc hl
+    inc hl
+    inc hl
+    ld a,(_ent_rbank)
+    ld (hl),a
+    inc hl
+    ld a,(_ent_rbank+1)
+    ld (hl),a
+    inc hl
+    ld de,(_cs_cl)
+    ld (hl),e
+    inc hl
+    ld (hl),d
+    ld hl,#_w_n
+    inc (hl)
+00008$:
+    ld hl,(_cs_cl)
+    ld de,#40
+    add hl,de
+    ld (_cs_cl),hl
+    dec b
+    jp nz,00001$
+    ret
+00009$:
+    ld a,#1
+    ld (_cs_full),a
+    ret
+    __endasm;
+}
+static uint8_t c_ord[EN_NO],c_no,c_j,c_ph,c_jump;
+static uint16_t c_dv;                    /* the projections' view df, dr were found for */
+#ifdef FR_EN_TEST
+static uint8_t c_t0;
+#define ENT_ONE_T() {uint8_t v=VDP_VCOUNT;if(c_t0&&v>=c_t0&&v<0xD0u&&(uint8_t)(v-c_t0)>g_ent_tt[7])g_ent_tt[7]=(uint8_t)(v-c_t0);c_t0=v;}
+#endif
+static uint16_t c_node;
+static uint8_t c_head;
+/* n list entries from b to a (ldir) */
+static ent_e *cp_d;
+static const ent_e *cp_s;
+static uint16_t cp_n;
+static void ent_cpy_a(void) __naked {
+    __asm
+    ld bc,(_cp_n)
+    ld a,b
+    or c
+    ret z
+    ld de,(_cp_d)
+    ld hl,(_cp_s)
+    ldir
+    ret
+    __endasm;
+}
+static void ent_cpy(ent_e *a,const ent_e *b,uint8_t n){
+    cp_d=a;cp_s=b;cp_n=(uint16_t)(((uint16_t)n<<3)+((uint16_t)n<<1));
+    ent_cpy_a();
+}
+static void ent_cbegin(uint16_t node,uint8_t head){
+    static uint8_t i,j;
+    static uint16_t ol;
+    c_node=node;c_head=head;c_j=0u;c_ph=0u;w_n=0u;c_dv=0xFFFFu;
+    c_no=0u;
+    for(i=0u;i<EN_NO;++i){
+        if(!e_vis[i])continue;
+        ol=en[i].len;
+        for(j=c_no;j&&en[c_ord[j-1u]].len>ol;--j)c_ord[j]=c_ord[j-1u];
+        c_ord[j]=i;++c_no;
+    }
+}
+/* some of the compose, a monster at a time while there is room: 1 when done */
+static uint8_t ent_cstep(void){
+    static uint8_t i,k,n,yph,ls,lev,fr,t,lod,sh,hh;
+    static int16_t ac,ar,x,vyf,dcol,f,rr,df,dr,rel;
+    static uint16_t rec,nx,ny,bear,node;
+    static uint8_t head;
+    static const uint8_t *p,*cd,*cl;
+    static const en_t *o;
+#ifdef FR_EN_TEST
+    uint8_t t0=VDP_VCOUNT;
+#endif
+    node=c_node;head=c_head;
+#ifdef FR_EN_TEST
+    c_t0=0u;
+#endif
+    for(;c_j<c_no;++c_j){
+#ifdef FR_EN_TEST
+        ENT_ONE_T();
+#endif
+        if(c_ph){
+            /* the cells of the monster placed last time */
+            if(!ent_room((uint8_t)(8u+cs_n+cs_n+(cs_n>>1))))return 0u;
+            c_ph=0u;
+            map2(ent_rbank);
+#ifdef FR_EN_TEST
+            t0=VDP_VCOUNT;
+#endif
+            ent_cells();
+            ENT_TT(10)
+            if(cs_full)goto full;
+            continue;
+        }
+        if(!ent_room(node==g_en_vnode?ENT_PLACE_LINES:ENT_ONE_LINES))return 0u;
+#ifdef FR_EN_TEST
+        t0=VDP_VCOUNT;
+#endif
+        if(node!=g_en_vnode&&c_dv!=g_en_vnode){
+            /* the step from the projections' view to this one, once a view */
+            int16_t dgx,dgy;
+            c_dv=g_en_vnode;
+            node_xy(node,&nx,&ny);
+            dgx=(int16_t)(nx-e_vgx);dgy=(int16_t)(ny-e_vgy);
+            if(dgx<=-4||dgx>=4||dgy<=-4||dgy>=4){c_jump=1u;goto full;}   /* a jump: the projections will place them */
+            c_jump=0u;
+            dgx<<=6;dgy<<=6;
+            df=((dgx*e_vcs)>>7)+((dgy*e_vsn)>>7);
+            dr=((dgy*e_vcs)>>7)-((dgx*e_vsn)>>7);
+        }
+        if(node!=g_en_vnode&&c_jump)goto full;
+        ENT_TT(12)
+        i=c_ord[c_j];o=en+i;
+        if(!o->vis)continue;
+        if(node==g_en_vnode){x=o->sx;vyf=o->vyf;hh=o->h;bear=o->bear;}
+        else{
+            sh=e_sh[i];
+            f=e_f[i]-(df>>sh);rr=e_r[i]-(dr>>sh);
+            if(f<(sh==2u?3:1)||f>255||rr>f+(f>>1)||rr<-f-(f>>1))continue;
+            T.type=o->type;T.z=o->z;
+            if(en_place(&T,f,rr,sh)==NOPLACE)continue;
+            ENT_TT(14)
+            x=T.sx;vyf=T.vyf;hh=T.h;bear=T.bear;
+        }
+        if(head!=g_en_vhead){
+            rel=(int16_t)((bear-((uint16_t)head<<FR_HEADING_SHIFT))&511u);
+            if(rel>=256)rel-=512;
+            if(rel<-FR_EN_TANX_HALF||rel>FR_EN_TANX_HALF)continue;
+            x=fr_en_tanx[(uint8_t)(rel+FR_EN_TANX_HALF)];
+        }
+        ENT_TT(8)
+        dcol=(x-o->px+4+64)>>3;dcol-=8;          /* view columns it moved since its projection */
+        t=o->type;
+        ls=fr_en_lodsel[((uint16_t)t<<7)+hh];
+        if(ls==0xFFu)continue;
+        lev=(ls&0x80u)?fr_en_dis[hh]:16u;
+        if(!lev)continue;
+        {
+            /* the far fade: A frame only (bit 7) at half its pixels, then whole */
+            uint8_t g=fr_en_fog[hh];
+            if(!g)continue;
+            if(g==1u)lev=(uint8_t)(ENT_FOG_HALF|0x80u);
+            else if(g==2u)lev|=0x80u;
+        }
+        lod=(uint8_t)(ls&0x7Fu);
+        fr=st_fr[o->st];if(fr>=fr_en_tnfr[t])fr=0u;
+        rec=e_lb[t][lod]+e_ro[t][o->rot]+fr;
+        p=ent_rec(rec);
+        n=p[0];yph=p[1];cd=p+2;cl=p+2+((uint16_t)n<<1);
+        ENT_TT(9)
+        ac=(x+4)>>3;
+        ar=(vyf-(int16_t)yph+4+64)>>3;ar-=8;
+        cs_ac=ENT_C8(ac);cs_ar=ENT_C8(ar);cs_dcol=ENT_C8(dcol);
+        cs_cm=o->cm;cs_lev=lev;cs_n=n;cs_p=cd;cs_cl=cl;
+        ENT_TT(11)
+        c_ph=1u;--c_j;                         /* its cells next (the loop steps c_j back) */
+    }
+full:
+#ifdef FR_EN_TEST
+    ENT_ONE_T();
+#endif
+    nm_l=w_e;nm_n=w_n;nm_map=ent_cmap;nm_on=0u;ent_mapw();   /* the taken-cell map cleared */
+    c_j=c_no;
+#ifdef FR_EN_TEST
+    g_ent_wn=w_n;
+    ENT_TT(3)
+#endif
+    return 1u;
+}
+/* the blend: 32 bytes to VRAM at ent_vaddr, enemy ent_src (32 colour bytes,
+ * slot 2), scenery ent_s (RAM), row masks ent_m: s ^ ((s ^ e) & m) */
+static const uint8_t *ent_src;
+static const uint8_t *ent_dp;
+static uint16_t ent_vaddr;
+static uint8_t ent_s[32];
+static void ent_blend(void) __naked {
+    __asm
+    ld hl,(_ent_vaddr)
+    ld c,#0xBF
+    out (c),l
+    out (c),h
+    exx
+    ld hl,(_ent_src)
+    ld bc,#32
+    add hl,bc               ; the mask rows
+    ld de,(_ent_dp)         ; the dissolve rows
+    exx
+    ld hl,(_ent_src)
+    ld de,#_ent_s
+    ld b,#8
+00001$:
+    exx
+    ld a,(de)
+    and (hl)
+    inc hl
+    inc de
+    exx
+    ld c,a
+    ld a,(de)
+    xor (hl)
+    and c
+    ex de,hl
+    xor (hl)
+    ex de,hl
+    out (0xBE),a
+    inc hl
+    inc de
+    ld a,(de)
+    xor (hl)
+    and c
+    ex de,hl
+    xor (hl)
+    ex de,hl
+    out (0xBE),a
+    inc hl
+    inc de
+    ld a,(de)
+    xor (hl)
+    and c
+    ex de,hl
+    xor (hl)
+    ex de,hl
+    out (0xBE),a
+    inc hl
+    inc de
+    ld a,(de)
+    xor (hl)
+    and c
+    ex de,hl
+    xor (hl)
+    ex de,hl
+    out (0xBE),a
+    inc hl
+    inc de
+    djnz 00001$
+    ret
+    __endasm;
+}
+static void ent_tile(const ent_e *e){
+#ifdef FR_EN_TEST
+    uint8_t t0=VDP_VCOUNT;
+#endif
+    map2((uint16_t)(FR_ENT_SCN_BANK+((e->sw>>9)&7u)));
+    memcpy(ent_s,(const void *)(0x8000u+((e->sw&0x1FFu)<<5)),32u);
+    ENT_TT(0)
+    map2(e->bank);
+    ent_dp=fr_ent_dith+(uint8_t)((e->lev&0x1Fu)<<3);
+    ent_src=(const uint8_t *)e->addr;
+    ent_vaddr=(uint16_t)(fr_ent_slot[e->slot]<<5)|0x4000u;
+    ENT_TT(1)
+    ent_blend();
+    ENT_TT(2)
+#ifdef FR_EN_TEST
+    ++g_ent_built;
+#endif
+}
+static void ent_release(void) __naked {
+    __asm
+    ld a,(_ent_rel)
+    or a
+    ret z
+    ld e,a
+    cpl
+    ld c,a
+    ld hl,#_ent_ref
+    ld a,(_ent_nslot)
+    ld b,a
+00001$:
+    ld a,(hl)
+    and c
+    ld (hl),a
+    inc hl
+    djnz 00001$
+    ld hl,#_ent_n
+    ld b,#4
+00002$:
+    srl e
+    jr nc,00003$
+    ld (hl),#0
+00003$:
+    inc hl
+    djnz 00002$
+    xor a
+    ld (_ent_rel),a
+    ret
+    __endasm;
+}
+static uint8_t ent_free_list(void){
+    uint8_t k;
+    for(k=0u;k<4u;++k)if(k!=ent_sh[0]&&k!=ent_sh[1]&&k!=ej_la&&k!=ej_lb)return k;
+    return 0xFFu;
+}
+static const uint8_t ent_nslot=FR_ENT_NSLOT;
+static uint8_t ent_f0;          /* ent_find0: a free slot after ent_a0, or 0xFF */
+static void ent_find0(void) __naked {
+    __asm
+    ld a,(_ent_a0)
+    inc a
+    ld e,a
+    ld a,(_ent_nslot)
+    sub e
+    jr z,00002$             ; a0 was the last: from 0
+    jr c,00002$
+    ld c,a
+    ld b,#0
+    ld d,#0
+    ld hl,#_ent_ref
+    add hl,de
+    xor a
+    cpir
+    jr z,00005$
+00002$:
+    ld hl,#_ent_ref         ; from 0 to a0 (inclusive)
+    ld a,(_ent_a0)
+    inc a
+    ld c,a
+    ld b,#0
+    xor a
+    cpir
+    jr z,00005$
+    ld a,#0xFF
+    ld (_ent_f0),a
+    ret
+00005$:
+    dec hl                  ; the zero found
+    ld de,#_ent_ref
+    or a
+    sbc hl,de
+    ld a,l
+    ld (_ent_f0),a
+    ret
+    __endasm;
+}
+static uint8_t ent_alloc(uint8_t list){
+    uint8_t s;
+    ent_find0();s=ent_f0;
+    if(s!=0xFFu){ent_ref[s]=(uint8_t)(1u<<list);ent_a0=s;return s;}
+#ifdef FR_EN_TEST
+    ++g_ent_drop;
+#endif
+    return 0xFFu;
+}
+#define ENT_SAME(a,b) ((a)->sw==(b)->sw&&(a)->addr==(b)->addr&&(a)->bank==(b)->bank&&(a)->lev==(b)->lev)
+/* list k's cell e, built or shared: a cell of list o with the same key
+ * (o 0xFF none) gives its slot */
+/* list k's cell e takes q's slot when q shows the same (q may be 0) */
+static uint8_t ent_share(uint8_t k,ent_e *e,const ent_e *q){
+    if(q&&q->slot!=0xFFu&&ENT_SAME(q,e)){e->slot=q->slot;ent_ref[q->slot]|=(uint8_t)(1u<<k);return 1u;}
+    return 0u;
+}
+static void ent_fill(uint8_t k,ent_e *e,const ent_e *q1,const ent_e *q2){
+    if(ent_share(k,e,q1)||ent_share(k,e,q2))return;
+    e->slot=ent_alloc(k);
+    if(e->slot!=0xFFu)ent_tile(e);
+}
+/* the shown entry of table t at e's cell, or 0 */
+static const ent_e *ent_at(uint8_t t,const ent_e *e){
+    uint8_t j=ent_map[t][ENT_CELL(e)];
+    return j?ent_l[ent_sh[t]]+(uint8_t)(j-1u):(const ent_e *)0;
+}
+static void ent_map_set(uint8_t t,uint8_t on){
+    nm_l=ent_l[ent_sh[t]];nm_n=ent_n[ent_sh[t]];nm_map=ent_map[t];nm_on=on;
+    ent_mapw();
+}
+/* the name table address of view cell (row, col) */
+static uint16_t nt_at(uint8_t tab,uint8_t row,uint8_t col){
+    return (uint16_t)(((uint16_t)tab<<8)&0x3F00u)+((uint16_t)(3u+row)<<6)+((uint16_t)(6u+col)<<1);
+}
+static uint16_t nt_get(uint16_t a){
+    uint8_t lo;
+    VDP_CTRL=(uint8_t)a;VDP_CTRL=(uint8_t)(a>>8);
+    __asm__("nop\n nop\n nop\n nop");
+    lo=VDP_DATA;
+    __asm__("nop\n nop\n nop\n nop");
+    return (uint16_t)lo|((uint16_t)VDP_DATA<<8);
+}
+static void nt_put1(uint16_t a,uint16_t w){
+    VDP_CTRL=(uint8_t)a;VDP_CTRL=(uint8_t)((a>>8)|0x40u);
+    VDP_DATA=(uint8_t)w;VDP_DATA=(uint8_t)(w>>8);
+}
+/* a name word into the table at view cell (row, col), and into the map's
+ * repeated edges (fr_write's columns 5 and 26, rows 2 and 21) */
+static void nt_put(uint8_t tab,uint8_t row,uint8_t col,uint16_t w){
+    uint16_t a=nt_at(tab,row,col);
+    nt_put1(a,w);
+    if(col==0u)nt_put1(a-2u,w);else if(col==19u)nt_put1(a+2u,w);
+#if FR_EDGE_ROWS
+    if(row==0u||row==17u){
+        a=row?a+64u:a-64u;
+        nt_put1(a,w);
+        if(col==0u)nt_put1(a-2u,w);else if(col==19u)nt_put1(a+2u,w);
+    }
+#endif
+}
+#define ENT_WORD(s) ((uint16_t)(fr_ent_slot[s]|0x0800u))
+/* the buffer's words at list k's cells: the slots (on) or the scenery */
+static uint8_t nm_buf;                  /* a decode buffer's high byte */
+static uint8_t nm_mask;                 /* mode 3: the list's reference bit */
+/* list nm_l/nm_n against buffer nm_buf: nm_on 0 scenery back, 1 the slots
+ * in (both only where a slot), 2 the scenery read into sw, slots cleared,
+ * 3 the scenery read into sw and the slot (kept, referenced) in, except on
+ * A-only cells (lev bit 7: the far fade), which are as 2 */
+static void ent_bufw(void) __naked {
+    __asm
+    push ix
+    ld ix,(_nm_l)
+    ld a,(_nm_n)
+    or a
+    jp z,00009$
+    ld b,a
+00001$:
+    ld a,(_nm_on)
+    ld c,a                  ; c: this entry's mode
+    cp #3
+    jr nz,00010$
+    bit 7,3 (ix)
+    jr z,00010$
+    ld c,#2                 ; 3 on an A-only cell: B keeps its scenery
+00010$:
+    ld a,c
+    cp #2
+    jp z,00002$
+    ld a,2 (ix)
+    inc a
+    jp z,00008$             ; 0, 1, 3 only where a slot
+    ld a,c
+    cp #3
+    jp nz,00002$
+    ld e,2 (ix)             ; 3: the slot referenced by this list too
+    ld d,#0
+    ld hl,#_ent_ref
+    add hl,de
+    ld a,(_nm_mask)
+    or (hl)
+    ld (hl),a
+00002$:
+    ld l,0 (ix)
+    ld h,#0
+    add hl,hl
+    add hl,hl
+    ld d,h
+    ld e,l
+    add hl,hl
+    add hl,hl
+    add hl,de
+    ld e,1 (ix)
+    ld d,#0
+    add hl,de
+    add hl,hl               ; cell*2
+    ld a,(_nm_buf)
+    add a,h
+    ld h,a
+    ld a,c
+    or a
+    jp nz,00003$
+    ld a,4 (ix)             ; 0: scenery back
+    ld (hl),a
+    inc hl
+    ld a,5 (ix)
+    ld (hl),a
+    jp 00008$
+00003$:
+    cp #2
+    jp z,00004$
+    cp #3
+    jp nz,00005$
+    ld a,(hl)               ; 3: the scenery read, then as 1
+    ld 4 (ix),a
+    inc hl
+    ld a,(hl)
+    ld 5 (ix),a
+    dec hl
+00005$:
+    push hl                 ; 1: the slot word
+    ld l,2 (ix)
+    ld h,#0
+    add hl,hl
+    ld de,#_fr_ent_slot
+    add hl,de
+    ld e,(hl)
+    inc hl
+    ld a,(hl)
+    or #0x08
+    pop hl
+    ld (hl),e
+    inc hl
+    ld (hl),a
+    jp 00008$
+00004$:
+    ld a,(hl)               ; 2: read the scenery
+    ld 4 (ix),a
+    inc hl
+    ld a,(hl)
+    ld 5 (ix),a
+    ld 2 (ix),#0xFF
+00008$:
+    ld de,#10
+    add ix,de
+    dec b
+    jp nz,00001$
+00009$:
+    pop ix
+    ret
+    __endasm;
+}
+static void ent_overlay(uint8_t buf,uint8_t k,uint8_t on){
+    nm_l=ent_l[k];nm_n=ent_n[k];nm_buf=buf;nm_on=on;
+    ent_bufw();
+}
+static void ent_abort(void){
+    if(ej==3u||ej==4u){
+        if(!(ej_nm&1u))ent_map_set(0u,0u);
+        if(!(ej_nm&2u))ent_map_set(1u,0u);
+    }
+    if(ej_la!=0xFFu&&ej_la!=ent_sh[0]&&ej_la!=ent_sh[1])ent_rel|=(uint8_t)(1u<<ej_la);
+    if(ej_lb!=0xFFu&&ej_lb!=ent_sh[0]&&ej_lb!=ent_sh[1])ent_rel|=(uint8_t)(1u<<ej_lb);
+    if(ej==3u||ej==4u||ej==6u||ej==7u)ent_dirty=1u;
+    ej=0u;ej_la=ej_lb=0xFFu;
+}
+/* a new view decoded into buffer buf: its A layout's cells */
+static void ent_start_a(uint8_t buf,uint16_t node,uint8_t head){
+    ent_abort();ent_release();
+    ent_cbegin(node,head);
+    ej=5u;ej_buf=buf;ej_ov=0u;
+}
+static void ent_finish_a(void){
+    static uint8_t i,buf;
+    static ent_e *e;
+    buf=ej_buf;
+    ej_la=ent_free_list();
+    ent_cpy(ent_l[ej_la],w_e,w_n);
+    ent_n[ej_la]=w_n;
+    ent_overlay(buf,ej_la,2u);
+    ent_n[ej_la]=w_n;
+    ej=1u;ej_k=0u;ej_buf=buf;ej_ov=0u;ej_rs=0u;ent_dirty=0u;
+#ifdef FR_EN_TEST
+    ++g_ent_jobs[0];
+#endif
+}
+/* after the patches: the B layout's, the A cells' slots where B left the scenery */
+static void ent_start_b(void){
+    if(ej!=1u){ej=0u;return;}
+    ent_release();
+    ej_lb=ent_free_list();
+#if ENT_B_OWN
+    ent_cpy(ent_l[ej_lb],ent_l[ej_la],ent_n[ej_la]);
+    ent_n[ej_lb]=ent_n[ej_la];
+    ent_overlay(ej_buf,ej_lb,2u);
+    ej=2u;ej_k=0u;ej_ov=0u;
+#else
+    /* in motion B shows A's blends (its own scenery differs a little under
+     * the monsters' edges): no second build; the rest job makes B's own */
+    ej=2u;ej_k=ENT_W;ej_ov=0u;ent_dirty=1u;      /* the copy in ent_work, with room */
+#endif
+#ifdef FR_EN_TEST
+    ++g_ent_jobs[1];
+#endif
+}
+/* at rest (both tables one view): the cells against each table's scenery */
+static void ent_start_rest(uint16_t node,uint8_t head){
+    ent_release();
+    ent_cbegin(node,head);
+    ej=6u;ent_dirty=0u;
+}
+static void ent_finish_rest(void){
+    static uint8_t t;
+    ej_la=ent_free_list();ej_lb=0xFFu;ej_lb=ent_free_list();
+    for(t=0u;t<2u;++t){
+        uint8_t k=t?ej_lb:ej_la;
+        ent_map_set(t,1u);
+        ent_cpy(ent_l[k],w_e,w_n);
+        ent_n[k]=w_n;
+    }
+    ej=3u;ej_k=0u;ej_nm=0u;ej_np=0u;ent_dirty=0u;
+#ifdef FR_EN_TEST
+    ++g_ent_jobs[2];
+#endif
+}
+static const ent_e *nm_o;               /* the list the table shows */
+static uint8_t nm_no;
+static uint8_t nm_tb;                   /* the table's write command high byte (0x78/0x70) */
+/* ix: the entry, de: the word: (address, word) onto the queue nm_q (in
+ * w_e: no compose runs while names go out). Keeps ix, bc. */
+static uint8_t *nm_q;
+static uint8_t nm_qn;
+static void ent_nput_a(void) __naked {
+    __asm
+    push bc
+    ld a,0 (ix)
+    add a,#3
+    ld l,a
+    ld h,#0
+    add hl,hl
+    add hl,hl
+    add hl,hl
+    add hl,hl
+    add hl,hl
+    add hl,hl               ; (3+row)*64
+    ld a,1 (ix)
+    add a,#6
+    add a,a
+    ld c,a
+    ld b,#0
+    add hl,bc
+    ld a,(_nm_tb)
+    add a,h
+    ld b,a
+    ld c,l                  ; bc: the write address
+    ld hl,(_nm_q)
+    ld (hl),c
+    inc hl
+    ld (hl),b
+    inc hl
+    ld (hl),e
+    inc hl
+    ld (hl),d
+    inc hl
+    ld (_nm_q),hl
+    ld hl,#_nm_qn
+    inc (hl)
+    pop bc
+    ret
+    __endasm;
+}
+/* the queue to VRAM, each name with its edge copies (view col 0 -> map
+ * col 5, 19 -> 26; row 0 -> map row 2, 17 -> 21) */
+static void ent_flush(void) __naked {
+    __asm
+    ld a,(_nm_qn)
+    or a
+    ret z
+    push ix
+    ld b,a
+    ld ix,#_w_e
+00001$:
+    ld l,0 (ix)
+    ld h,1 (ix)
+    ld e,2 (ix)
+    ld d,3 (ix)
+    call 00050$
+    ld a,l
+    and #63
+    cp #12
+    jr nz,00002$
+    dec hl
+    dec hl
+    call 00050$
+    inc hl
+    inc hl
+    jr 00003$
+00002$:
+    cp #50
+    jr nz,00003$
+    inc hl
+    inc hl
+    call 00050$
+    dec hl
+    dec hl
+00003$:
+    ld a,h                  ; the row: ((hl >> 6) & 31)
+    ld c,l
+    sla c
+    rla
+    sla c
+    rla
+    and #31
+    cp #3
+    jr nz,00004$
+    push bc
+    ld bc,#-64
+    jr 00005$
+00004$:
+    cp #20
+    jr nz,00009$
+    push bc
+    ld bc,#64
+00005$:
+    add hl,bc
+    pop bc
+    call 00050$
+    ld a,l
+    and #63
+    cp #12
+    jr nz,00006$
+    dec hl
+    dec hl
+    call 00050$
+    jr 00009$
+00006$:
+    cp #50
+    jr nz,00009$
+    inc hl
+    inc hl
+    call 00050$
+00009$:
+    ld de,#4
+    add ix,de
+    dec b
+    jp nz,00001$
+    pop ix
+    ret
+00050$:                     ; hl: address, de: word
+    ld a,l
+    out (#0xBF),a
+    ld a,h
+    out (#0xBF),a
+    ld a,e
+    nop
+    out (#0xBE),a
+    ld a,d
+    nop
+    nop
+    nop
+    out (#0xBE),a
+    ret
+    __endasm;
+}
+/* the names out: new list nm_l/nm_n over shown list nm_o/nm_no, map nm_map */
+static void ent_names_new(void) __naked {
+    __asm
+    push ix
+    ; kept[] = 0
+    ld hl,#_ent_kept
+    ld b,#24
+    xor a
+00001$:
+    ld (hl),a
+    inc hl
+    djnz 00001$
+    ; the new cells
+    ld ix,(_nm_l)
+    ld a,(_nm_n)
+    or a
+    jr z,00039$
+    ld b,a
+00002$:
+    ld a,2 (ix)
+    inc a
+    jr z,00009$             ; no slot
+    ld l,0 (ix)
+    ld h,#0
+    add hl,hl
+    add hl,hl
+    ld d,h
+    ld e,l
+    add hl,hl
+    add hl,hl
+    add hl,de
+    ld e,1 (ix)
+    ld d,#0
+    add hl,de
+    ld de,(_nm_map)
+    add hl,de
+    ld a,(hl)
+    or a
+    jr z,00005$             ; nothing shown there
+    dec a
+    ld c,a
+    ld hl,#_ent_kept
+    ld e,a
+    ld d,#0
+    add hl,de
+    ld (hl),#1
+    ld l,c
+    ld h,#0
+    add hl,hl
+    ld d,h
+    ld e,l
+    add hl,hl
+    add hl,hl
+    add hl,de               ; j*10
+    ld de,(_nm_o)
+    add hl,de
+    inc hl
+    inc hl
+    ld a,(hl)
+    cp 2 (ix)
+    jr z,00009$             ; the same tile already there
+00005$:
+    ld l,2 (ix)
+    ld h,#0
+    add hl,hl
+    ld de,#_fr_ent_slot
+    add hl,de
+    ld e,(hl)
+    inc hl
+    ld a,(hl)
+    or #0x08
+    ld d,a
+    call _ent_nput_a
+00009$:
+    ld de,#10
+    add ix,de
+    djnz 00002$
+00039$:
+    pop ix
+    ret
+    __endasm;
+}
+static void ent_names_old(void) __naked {
+    __asm
+    push ix
+    ; the shown cells no longer wanted: their scenery back
+    ld ix,(_nm_o)
+    ld a,(_nm_no)
+    or a
+    jr z,00039$
+    ld b,a
+    ld hl,#_ent_kept
+00030$:
+    ld a,2 (ix)
+    inc a
+    jr z,00031$
+    ld a,(hl)
+    or a
+    jr nz,00031$
+    ld e,4 (ix)
+    ld d,5 (ix)
+    push hl
+    call _ent_nput_a
+    pop hl
+00031$:
+    inc hl
+    ld de,#10
+    add ix,de
+    djnz 00030$
+00039$:
+    pop ix
+    ret
+    __endasm;
+}
+/* table t takes list k, in steps: the new cells' names queued (1), the
+ * cells left behind queued (2), then all out while t is not on screen (3) */
+static void ent_names_q(uint8_t t,uint8_t k,uint8_t part){
+    uint8_t o=ent_sh[t];
+    nm_l=ent_l[k];nm_n=ent_n[k];nm_o=ent_l[o];nm_no=ent_n[o];nm_map=ent_map[t];
+    nm_tb=t?0x70u:0x78u;
+    if(part==1u){nm_q=(uint8_t *)w_e;nm_qn=0u;ent_names_new();}
+    else{
+        ent_names_old();
+        nm_l=nm_o;nm_n=nm_no;nm_on=0u;ent_mapw();     /* the map cleared */
+    }
+}
+static void ent_names_out(uint8_t t,uint8_t k){
+    uint8_t o=ent_sh[t];
+    ent_flush();
+    ent_rel|=(uint8_t)(1u<<o);
+    ent_sh[t]=k;
+}
+/* table t was written from the buffer: it shows list k (0xFF: none) */
+static void ent_wrote(uint8_t t,uint8_t k){
+    uint8_t o=ent_sh[t];
+    if(k==0xFFu){ent_n[o]=0u;ent_rel|=(uint8_t)(1u<<o);ent_dirty=1u;return;}
+    if(o!=k&&o!=ent_sh[t^1u])ent_rel|=(uint8_t)(1u<<o);
+    ent_sh[t]=k;
+}
+/* the display phase's share: cells while the lines allow */
+static void ent_work(uint8_t hidden){
+    static uint8_t v;
+    if(ej_bw){
+        if(!ent_room(ENT_STARTB_LINES))return;
+        ej_bw=0u;ent_start_b();
+    }
+    ent_release();
+    if(ej==5u&&ent_cstep())ej=8u;
+    if(ej==8u&&ent_room(ENT_FIN_LINES))ent_finish_a();
+    if(ej==6u&&ent_cstep()){ej=7u;return;}
+    if(ej==7u&&ent_room(ENT_REST_LINES))ent_finish_rest();
+    while(ej&&ej<4u&&ej_k<w_n&&ent_room(ej==3u?ENT_REST_ITEM_LINES:ENT_TILE_LINES)){
+#ifdef FR_EN_TEST
+        v=VDP_VCOUNT;
+#endif
+        if(ej==1u)ent_fill(ej_la,ent_l[ej_la]+ej_k,0,0);
+        else if(ej==2u){
+            if(ent_l[ej_la][ej_k].lev&0x80u)ent_l[ej_lb][ej_k].slot=0xFFu;   /* A only */
+            else ent_fill(ej_lb,ent_l[ej_lb]+ej_k,ent_l[ej_la]+ej_k,0);
+        }
+        else{
+            ent_e *a=ent_l[ej_la]+ej_k,*b=ent_l[ej_lb]+ej_k;
+            const ent_e *q0=ent_at(0u,a),*q1=ent_at(1u,a);
+            a->sw=q0?q0->sw:nt_get(0x3800u+ENT_NA(a));
+            b->sw=q1?q1->sw:nt_get(0x3000u+ENT_NA(a));
+            ent_fill(ej_la,a,q0,0);
+            if(a->lev&0x80u)b->slot=0xFFu;      /* the far fade: A only */
+#if ENT_B_OWN_REST
+            else ent_fill(ej_lb,b,q1,a);
+#else
+            else{                               /* B shows A's blend: half the work, twice the rate */
+                b->slot=a->slot;
+                if(b->slot!=0xFFu)ent_ref[b->slot]|=(uint8_t)(1u<<ej_lb);
+            }
+#endif
+        }
+        ++ej_k;
+#ifdef FR_EN_TEST
+        v=(uint8_t)(VDP_VCOUNT-v);if(v>g_ent_tmax)g_ent_tmax=v;
+        if(ej==1u&&v>g_ent_tt[15])g_ent_tt[15]=v;
+        if(ej==3u&&v>g_ent_tt[13])g_ent_tt[13]=v;
+#endif
+    }
+#if !ENT_B_OWN
+    if(ej==2u&&!ej_ov){
+        if(!ent_room(ENT_BCOPY_LINES))return;
+        ent_cpy(ent_l[ej_lb],ent_l[ej_la],ent_n[ej_la]);
+        ent_n[ej_lb]=ent_n[ej_la];
+        nm_mask=(uint8_t)(1u<<ej_lb);
+        ent_overlay(ej_buf,ej_lb,3u);
+        ej_ov=1u;
+    }
+#endif
+    if((ej==1u||ej==2u)&&ej_k>=w_n&&!ej_ov){
+        ent_overlay(ej_buf,ej==1u?ej_la:ej_lb,1u);ej_ov=1u;
+    }
+    if(ej==3u&&ej_k>=w_n)ej=4u;
+    if(ej==4u){
+        uint8_t tq=(uint8_t)(ej_nm&1u),kq=tq?ej_lb:ej_la;
+#ifdef FR_EN_TEST
+        uint8_t t0=VDP_VCOUNT;
+#endif
+        if(ej_np==0u&&ent_room(ENT_NAMES_LINES)){ent_names_q(tq,kq,1u);ej_np=1u;ENT_TT(4)}
+        if(ej_np==1u&&ent_room(ENT_NAMES_LINES)){ent_names_q(tq,kq,2u);ej_np=2u;ENT_TT(4)}
+        if(ej_np==2u&&tq==hidden&&ent_room(ENT_FLUSH_LINES)){
+            ent_names_out(tq,kq);ej_np=0u;
+            ENT_TT(4)
+            ej_nm|=(uint8_t)(1u<<tq);
+        }
+        if(ej_nm==3u){ej=0u;ej_la=ej_lb=0xFFu;}
+    }
+}
+#define ENT_A_READY() (ej==1u&&ej_ov)
+#define ENT_B_READY() (!ej_bw&&(ej!=2u||ej_ov))
+#endif
+
 /* g_vo_n bytes from src to the VDP data port (display off: full speed) */
 static uint8_t g_vo_n;
 static void vdp_out(const uint8_t *src) __naked {
@@ -1608,6 +2787,7 @@ static uint8_t e_cdirty;             /* a projection changed: compose again */
 static int8_t e_ls[4*EN_SET];        /* the shown sprites, 4 bytes each: x, y - 1
                                       * from the feet (zoomed), pattern, x of its middle */
 static uint8_t e_lh;                 /* their height, 16 or 32 */
+#if !FR_EN_TILES
 static void en_compose(void){
     static uint8_t ord[EN_NO],no,i,j,used,t,ls,lod,n,z;
     static uint16_t rec,ol,stride;
@@ -1680,6 +2860,7 @@ static void en_flip(void){
     u_on=0u;e_flip=0u;++g_en_ups;
 }
 
+#endif
 /* The SAT entries of one shown monster (g_sat_n sprites at g_sat_ls) at
  * its anchor, appended at g_sat_yp / g_sat_xp: a sprite whose middle's
  * view column is behind a wall (g_sat_cm), off the 0..255 x range or above
@@ -1699,6 +2880,7 @@ static uint8_t g_sat_ys[EN_SET+1u+HUD_MAX],g_sat_xs[2u*(EN_SET+HUD_MAX)];
 static uint8_t *g_sat_yp,*g_sat_xp;
 static const uint8_t *g_sat_cm;
 static const int8_t *g_sat_ls;
+#if !FR_EN_TILES
 static void en_sat(void) __naked {
     __asm
     ld a,(_g_sat_n)
@@ -1813,6 +2995,7 @@ static void en_sat(void) __naked {
 
 /* In the blank: the patterns (when an upload is on and the blank has room),
  * then the SAT. may_upload: no name write in this blank. */
+#endif
 static uint8_t e_bvh=0xFFu,e_sat0,e_fc;
 /* Fog in time: the scenery darkens with distance, so a far monster is
  * left out of some frames (3 in 4 shown, then 1 in 2), each on its own
@@ -1841,7 +3024,11 @@ static uint8_t hud_k,hud_t=254u,hud_zm,hud_pf;   /* the entries made, and what t
 static void hud_sat(uint8_t scroll,int8_t vscroll){
     static uint8_t dy,i,zm;
     static int16_t rel;
+#if FR_EN_TILES
+    zm=1u;                             /* the gun is the only sprite: half size, zoomed */
+#else
     zm=(uint8_t)(s_zoom&&s_ns);
+#endif
     /* the same as last blank: its entries are still in the SAT's first
      * slots (the monsters' go after them) */
     if(g_gun_t==hud_t&&zm==hud_zm&&!hud_pf)return;
@@ -1870,6 +3057,7 @@ static void hud_sat(uint8_t scroll,int8_t vscroll){
     vram_addr(0x3F80u);g_vo_n=(uint8_t)(hud_k<<1);vdp_out(g_sat_xs);
 }
 #endif
+#if !FR_EN_TILES
 /* every shown monster's SAT entries (statics: en_blank's locals live on
  * the stack, which SDCC makes ~4x slower) */
 static en_t *e_so;
@@ -1983,11 +3171,29 @@ done:
     vram_addr((uint16_t)(0x3F00u+HUD_K));
     g_vo_n=(uint8_t)(k+1u);vdp_out(g_sat_ys);
     if(k){vram_addr((uint16_t)(0x3F80u+(uint8_t)(HUD_K<<1)));g_vo_n=(uint8_t)(2u*k);vdp_out(g_sat_xs);}
+#if FR_EN_TILES
+    shadow_VDP_R1|=0x01u;
+#else
     if(s_zoom&&s_ns)shadow_VDP_R1|=0x01u;else shadow_VDP_R1&=(uint8_t)~0x01u;
+#endif
     g_en_shown=k;
 done_old:;
 }
 
+#else
+/* the blank's share with the monsters in the picture: the HUD's sprites only */
+static void en_blank(uint8_t may_upload,uint8_t scroll,int8_t vscroll){
+    (void)may_upload;(void)scroll;(void)vscroll;
+#ifdef FR_GUN
+    hud_sat(scroll,vscroll);
+    vram_addr((uint16_t)(0x3F00u+hud_k));
+#else
+    vram_addr(0x3F00u);
+#endif
+    VDP_DATA=0xD0u;
+    shadow_VDP_R1|=0x01u;
+}
+#endif
 /* The display phase's leftover: tasks while the line counter allows, at
  * most 4 a frame: fireballs in flight (every frame), then alternately a
  * monster's think (round robin) and the drawing's work (show an upload,
@@ -2049,7 +3255,9 @@ static void en_tasks(void){
             if(was){TASK_END(0)continue;}
         }
         if(!e_alt){
+#if !FR_EN_TILES
             if(e_flip){en_flip();e_cdirty=1u;e_alt=1u;TASK_END(1)continue;}
+#endif
             for(i=e_ndirty?EN_NO:0u;i;--i){
                 if(e_dirty[e_pi])break;
                 ++e_pi;
@@ -2057,7 +3265,12 @@ static void en_tasks(void){
             }
             /* compose after every two projections even while more wait,
              * so poses and new monsters keep coming */
+#if FR_EN_TILES
+            if(e_cdirty){e_cdirty=0u;ent_dirty=1u;}
+#endif
+#if !FR_EN_TILES
             if(e_cdirty&&!u_on&&(!i||e_pstreak>=2u)&&v<EN_THINK_LAST){   /* a compose can take ~90 lines too */e_cdirty=0u;e_pstreak=0u;en_compose();e_alt=1u;TASK_END(3)continue;}
+#endif
             if(i){
                 was=en[e_pi].vis;
                 e_dirty[e_pi]=0u;--e_ndirty;en_project(e_pi);
@@ -2069,6 +3282,11 @@ static void en_tasks(void){
                         const uint8_t *ls=fr_en_lodsel+((uint16_t)w->type<<7);
                         l1=ls[w->h];l2=ls[(uint8_t)(w->h>>1)];
                     }
+#if FR_EN_TILES
+                    if(w->vis&&(e_kx[e_pi]!=(uint8_t)((w->sx+4)>>3)||e_ky[e_pi]!=(uint8_t)(w->vyf>>3))){
+                        e_kx[e_pi]=(uint8_t)((w->sx+4)>>3);e_ky[e_pi]=(uint8_t)(w->vyf>>3);e_cdirty=1u;
+                    }
+#endif
                     if(was!=w->vis||(w->vis&&(e_krot[e_pi]!=w->rot||e_kst[e_pi]!=w->st||e_kl[e_pi]!=l1||e_kl2[e_pi]!=l2))){
                         e_cdirty=1u;
                         e_krot[e_pi]=w->rot;e_kst[e_pi]=w->st;e_kl[e_pi]=l1;e_kl2[e_pi]=l2;
@@ -2376,7 +3594,11 @@ void main(void){
             /* a step: sub-height st_k (1..4), its first blank writes */
             uint8_t ok=(uint8_t)(s>=BLANK_LINE&&s<WRITE_LAST);
             if(st_need){
-                if(ok){g_wtab=st_need;fr_write();g_fr_wend=VDP_VCOUNT;st_need=0u;
+                if(ok){g_wtab=st_need;fr_write();g_fr_wend=VDP_VCOUNT;
+#if FR_EN_TILES
+                    ent_wrote((uint8_t)(st_need==TAB_B),0xFFu);
+#endif
+                    st_need=0u;
 #if FR_AREAS
                     if((uint8_t)(ar_w&0x7Fu)!=ar_pal)ar_palette((uint8_t)(ar_w&0x7Fu));
 #endif
@@ -2427,7 +3649,11 @@ void main(void){
          * (the A layout, then the B layout into the other one a blank
          * later), so the tables keep alternating every frame: the dither
          * never shows one layout twice in a row. */
-        if((stage==1u||stage==3u)&&s>=BLANK_LINE&&s<WRITE_LAST){
+        if((stage==1u||(stage==3u
+#if FR_EN_TILES
+            &&ENT_B_READY()
+#endif
+            ))&&s>=BLANK_LINE&&s<WRITE_LAST){
             /* the A layout into the table that was not on screen; the B
              * layout into the other one, even when a late frame came
              * between them and flipped the tables (else both layouts went
@@ -2449,6 +3675,10 @@ void main(void){
 #endif
             if(stage==1u)w_in_b=(uint8_t)!to_a;
             g_fr_wend=VDP_VCOUNT;
+#if FR_EN_TILES
+            if(stage==1u)ent_wrote((uint8_t)!to_a,ENT_A_READY()?ej_la:0xFFu);
+            else{ent_wrote((uint8_t)!to_a,(ej==2u&&ej_ov)?ej_lb:0xFFu);ej=0u;ej_la=ej_lb=0xFFu;}
+#endif
 #if FR_ENEMY
             en_wr=1u;g_en_vnode=pend_node;g_en_vhead=pend_head;
 #endif
@@ -2500,6 +3730,9 @@ step_blank_done:
 #if FR_AREAS
            &&ar_ready(ar_q)
 #endif
+#if FR_EN_TILES
+           &&ENT_A_READY()&&ej_buf==q_buf
+#endif
            ){
             pend_node=q_node;pend_head=q_head;w_buf=q_buf;w_vbank=q_vbank;w_bsrc=q_bsrc;
             g_wbuf_hi=w_buf;g_dq=0u;stage=1u;
@@ -2533,6 +3766,23 @@ step_blank_done:
 #endif
         g_fr_t[1]=VDP_VCOUNT;
         want_head=heading_now();
+#if FR_EN_TILES
+#ifdef FR_EN_TEST
+        g_ent_lt[4]=g_ent_lt[5]=g_ent_lt[6]=g_ent_lt[7]=0u;
+#endif
+        /* a decoded view's enemy cells, first thing (a compose is ~100 lines) */
+        if(stage==0u&&g_dq==2u){
+            /* the decoded view waits for its monsters: they come first */
+            if(!((ej==1u||ej==5u||ej==8u)&&ej_buf==q_buf))ent_start_a(q_buf,q_node,q_head);
+#ifdef FR_EN_TEST
+            g_ent_lt[4]=ej;g_ent_lt[5]=VDP_VCOUNT;
+#endif
+            ent_work((uint8_t)(phase?0u:1u));
+#ifdef FR_EN_TEST
+            g_ent_lt[6]=VDP_VCOUNT;g_ent_lt[7]=ej;
+#endif
+        }
+#endif
 #if FR_ENEMY
         /* monsters starved by the view's decode go first this frame */
         en_early=(uint8_t)(e_starve>=EN_STARVE||g_fire_req);
@@ -2560,6 +3810,9 @@ step_blank_done:
             st_d=(int8_t)(((int16_t)-dz*2*FR_STEP_PX_X16+(dz<0?8:-8))/16);
             st_len=(uint8_t)((az*2u*FR_STEP_SUBF+7u)/8u);if(st_len<2u)st_len=2u;
             st_k=1u;st_f=0u;st_need=0u;st_patched=0u;
+#if FR_EN_TILES
+            ent_abort();
+#endif
 #if FR_AREAS
             ar_w=area_of(pend_node);ar_ta=ar_tb=0u;   /* mixed tables: no streaming during the step */
 #endif
@@ -2609,9 +3862,21 @@ step_blank_done:
         }
 #else
         if(stage==2u){
-            map2(w_vbank);g_bsrc=w_bsrc;g_wbuf_hi=w_buf;
-            fr_patch();
-            stage=3u;
+#if FR_EN_TILES
+            /* A's monster cells out of the buffer first (a frame of its own
+             * when short of time), then B's patches; B's cells in ent_work */
+            if(ENT_A_READY()&&!ej_rs){
+                if(ent_room(ENT_RESTORE_LINES)){ent_overlay(w_buf,ej_la,0u);ej_rs=1u;}
+            }else
+#endif
+            {
+                map2(w_vbank);g_bsrc=w_bsrc;g_wbuf_hi=w_buf;
+                fr_patch();
+#if FR_EN_TILES
+                ej_bw=1u;
+#endif
+                stage=3u;
+            }
         }
 #if FR_AREAS
         ar_track(g_want);
@@ -2621,9 +3886,34 @@ step_blank_done:
             if((uint8_t)(ar_q&0x7Fu)!=ar_str){g_dq=0u;l_node=0xFFFFu;}
         }else ar_ws=0u;
 #endif
+#if FR_EN_TILES
+#if FR_STEPS
+        if(!ej&&stage==0u&&!g_dq&&ent_dirty&&ta_node==tb_node&&ta_head==tb_head&&g_want==ta_node&&want_head==ta_head&&!st_k&&!g_step_req)
+#else
+        if(!ej&&stage==0u&&g_dq!=2u&&ent_dirty&&ta_node==tb_node&&ta_head==tb_head)
+#endif
+        {
+#ifdef FR_EN_TEST
+            uint8_t t0=VDP_VCOUNT;
+#endif
+            ent_start_rest(ta_node,ta_head);
+            ENT_TT(6)
+        }
+#ifdef FR_EN_TEST
+        {uint8_t t0=VDP_VCOUNT;g_ent_lt[0]=ej;g_ent_lt[1]=t0;
+#endif
+        if(ent_room(0u))ent_work((uint8_t)(phase?0u:1u));   /* none after the decode's stop line */
+#ifdef FR_EN_TEST
+        g_ent_lt[2]=VDP_VCOUNT;g_ent_lt[3]=ej;
+        ENT_TT(5)}
+#endif
+#endif
         if(stage==0u&&g_dq==2u
 #if FR_AREAS
            &&ar_ready(ar_q)
+#endif
+#if FR_EN_TILES
+           &&ENT_A_READY()&&ej_buf==q_buf
 #endif
            ){            /* the writer takes the decoded view */
             pend_node=q_node;pend_head=q_head;w_buf=q_buf;w_vbank=q_vbank;w_bsrc=q_bsrc;

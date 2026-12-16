@@ -431,6 +431,119 @@ def lod_select(lods):
     return t
 
 
+# ---- enemies as background tiles (--tiles): no sprites at all
+LADDER_T = [6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 25, 28, 32, 36, 40]
+DIS_END = 64            # px wanted: above the top rung the enemy dissolves, gone here
+BAYER = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]]
+
+
+def yphase(H):
+    """the feet's view y of rung H on the view's own floor (eye 41): the ROM's vyf"""
+    return int(round(72 + H * 41 / 56.9))
+
+
+def tile_cells(img, yph):
+    """{(u, v): colour} with the anchor at x 0 of a cell, the feet at y yph of
+    one -> [(dx, dy, 32 colour bytes, 8 mask bytes)]: the 8x8 cells it touches"""
+    cells = {}
+    for (u, v), c in img.items():
+        Y = yph + v
+        k = (u >> 3, Y >> 3)
+        cells.setdefault(k, [[0] * 8 for _ in range(8)])[Y & 7][u & 7] = c
+    out = []
+    for (dx, dy), rows in sorted(cells.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        mask = bytes(sum(0x80 >> x for x in range(8) if r[x]) for r in rows)
+        out.append((dx, dy, encode_tile(rows), mask))
+    return out
+
+
+def build_type_tiles(t, pal):
+    """-> lods, recs[lod][rot * nfr + frame] of record bytes: cells n, the
+    feet's y phase, n (dx, dy) pairs (cells from the anchor's), then n times
+    32 colour bytes (planar, 0 where see-through) and 8 mask bytes"""
+    lods, recs = [], []
+    nfr = len(t["frames"])
+    for H in LADDER_T:
+        s = H / REF_H / t["px_unit"]
+        yph = yphase(H) & 7
+        lod = []
+        for k in range(t["nrot"]):
+            for f in range(nfr):
+                rgb, mk, ax, ay = t["rots"][k][f]
+                px = scale_frame(rgb, mk, ax, ay, s)
+                img = {}
+                if px:
+                    keys = np.array(list(px.keys()))
+                    cols = np.clip(np.array(list(px.values())) * t["bright"] / 17.0, 0, 15)
+                    idx = ((cols[:, None] - pal[1:][None]) ** 2 * [3, 4, 2]).sum(2).argmin(1) + 1
+                    img = {tuple(int(v) for v in q): int(i) for q, i in zip(keys, idx)}
+                cells = tile_cells(img, yph)
+                assert len(cells) < 256
+                r = bytes([len(cells), yph]) + b"".join(bytes([dx & 255, dy & 255]) for dx, dy, _, _ in cells) \
+                    + b"".join(c + m for _, _, c, m in cells)
+                lod.append(r)
+        lods.append(H)
+        recs.append(lod)
+    return lods, recs
+
+
+def lod_select_tiles(lods):
+    """wanted height px -> lod, | 0x80 above the top rung (dissolving), 0xFF none"""
+    t = []
+    for h in range(128):
+        if h < lods[0] - 2 or h >= DIS_END:
+            t.append(0xFF)
+        elif h <= lods[-1]:
+            t.append(min(range(len(lods)), key=lambda i: abs(math.log(lods[i] / max(h, 1)))))
+        else:
+            t.append((len(lods) - 1) | 0x80)
+    return t
+
+
+def dissolve_levels(top):
+    """wanted height px -> how much is kept, 0..16 (16 whole)"""
+    return [16 if h <= top else max(0, min(16, int(round(16 * (1 - (h - top) / (DIS_END - top))))))
+            for h in range(128)]
+
+
+FOG = (5, 8, 12)        # px: below the first not drawn, then A frame only at 25%, A only whole, both
+
+
+def fog_levels(fog=FOG):
+    """wanted height px -> 0 not drawn, 1 A frame only at half its pixels, 2 A only, 3 both frames"""
+    return [0 if h < fog[0] else 1 if h < fog[1] else 2 if h < fog[2] else 3 for h in range(128)]
+
+
+def dither_rows():
+    """level L 0..16, row y & 3 -> the mask byte of the pixels kept"""
+    return [sum(0x80 >> x for x in range(8) if BAYER[y & 3][x & 3] < L) for L in range(17) for y in range(8)]
+
+
+def scenery_variants(vocab, remap, pal0, pal1, free, n):
+    """the scenery tiles as a blended cell needs them: second palette, no
+    flips. Variant v = name word bits 9-11 (H flip, V flip, palette): bank v
+    holds tile t at 32 t. A first-palette tile's colours go to their nearest
+    second-palette entry (not the enemies' own)."""
+    keep = [i for i in range(16) if i not in free]
+    near0 = [min(keep, key=lambda j: ((pal1[j] - pal0[i]) ** 2).sum()) for i in range(16)]
+    out = bytearray()
+    for v in range(8):
+        hf, vf, p1 = v & 1, (v >> 1) & 1, (v >> 2) & 1
+        bank = bytearray()
+        for t in range(n):
+            row = vocab[t]
+            pix = np.array([remap[int(x)] if row[0] == 1 else int(x) for x in row[1:]]).reshape(8, 8)
+            if not p1:
+                pix = np.array([near0[int(x)] for x in np.array(row[1:])]).reshape(8, 8)
+            if hf:
+                pix = pix[:, ::-1]
+            if vf:
+                pix = pix[::-1]
+            bank += encode_tile([list(r) for r in pix])
+        out += bank + b"\xff" * (BANK - len(bank))
+    return bytes(out)
+
+
 def pick_free(pal1, vocab, bake, n, rng_seed=0):
     """The n second-palette entries whose loss costs the scenery least:
     screen pixels using the entry (a sample of the views) times the
@@ -515,6 +628,8 @@ def main():
                     help="second-palette entries given to the enemies: a list (5,8,15) or auto:N")
     ap.add_argument("--start-ahead", type=float, default=300, help="--sheet: world units ahead of the player")
     ap.add_argument("--png", help="top-down check picture (--doom)")
+    ap.add_argument("--tiles", action="store_true",
+                    help="enemies as background tiles built by the Z80, no sprites (the gun stays one, half size)")
     a = ap.parse_args()
     D = defines(os.path.join(a.pack_in, "fr_data.h"))
     M = defines(os.path.join(a.pack_in, "fr_motion.h"))
@@ -645,7 +760,7 @@ def main():
     # ---- sprites of every type
     built = []
     for t in types:
-        lods, recs = build_type(t, pal)
+        lods, recs = build_type_tiles(t, pal) if a.tiles else build_type(t, pal)
         built.append((lods, recs))
         print("sprites %s: %d rotations x %d frames, ladder %s" % (t["name"], t["nrot"], len(t["frames"]), lods))
 
@@ -700,9 +815,13 @@ def main():
         tbase.append(len(ibytes) // 4)
         for lod in recs:
             for spr in lod:
-                maxn = max(maxn, len(spr))
-                r = bytes([len(spr)]) + b"".join(bytes([dx & 255, dy & 255]) for dx, dy, _ in spr) \
-                    + b"".join(tt for _, _, tt in spr)
+                if a.tiles:
+                    r = spr
+                    maxn = max(maxn, r[0])
+                else:
+                    maxn = max(maxn, len(spr))
+                    r = bytes([len(spr)]) + b"".join(bytes([dx & 255, dy & 255]) for dx, dy, _ in spr) \
+                        + b"".join(tt for _, _, tt in spr)
                 if len(cur) + len(r) > BANK:
                     rbanks.append(bytes(cur) + b"\xff" * (BANK - len(cur)))
                     cur = bytearray()
@@ -714,6 +833,12 @@ def main():
     extra += bytes(ibytes) + b"\xff" * (nidx * BANK - len(ibytes))
     for rb in rbanks:
         extra += rb
+    scn_bank = None
+    if a.tiles:
+        assert ar is None, "--tiles: areas not supported yet"
+        pal0 = np.array([[c & 15, (c >> 4) & 15, (c >> 8) & 15] for c in cram[:16]], float)
+        scn_bank = b0 + len(extra) // BANK
+        extra += scenery_variants(vocab, remap, pal0, pal, free, D.get("FR_TILES", 384))
     end = b0 + len(extra) // BANK
     cart = json.load(open(os.path.join(a.pack_in, "fr_pack.json")))["cart_mib"]
     assert end <= cart * 2 ** 20 // BANK, "enemy data past the cart"
@@ -778,10 +903,32 @@ def main():
                  "#define FR_PUFF_PAIR %du" % GUN_PUFF_PAIR, arr("uint8_t", "fr_puff_tile", list(gpuff))]
         report["gun"] = {k: len(v) for k, v in gp.items()}
 
+    tiles_h = []
+    if a.tiles:
+        # slots: the sprite pairs' tiles (not the puff's), and the full-size
+        # gun's patterns 104-121 (the gun is drawn half size, zoomed)
+        slots = [256 + p + k for p in PAIRS if p != GUN_PUFF_PAIR for k in (0, 1)]
+        if gun:
+            slots += [256 + GUN_PAT0 + k for k in range(18)]
+        tiles_h = ["/* enemies as background tiles (pack_enemy.py --tiles): records are cells n, feet y phase,",
+                   " n (dx, dy), n x (32 colour + 8 mask bytes); the scenery as a blend needs it: bank",
+                   " FR_ENT_SCN_BANK + (name word >> 9 & 7), tile t at 32 t */",
+                   "#define FR_EN_TILES 1",
+                   "#define FR_ENT_SCN_BANK %du" % scn_bank,
+                   "#define FR_ENT_NSLOT %du" % len(slots),
+                   arr("uint16_t", "fr_ent_slot", slots),
+                   "/* wanted height px -> kept 0..16 (dissolve) */",
+                   arr("uint8_t", "fr_en_dis", dissolve_levels(LADDER_T[-1])),
+                   "/* wanted height px -> far fade: 0 none, 1 A frame only at half, 2 A only, 3 both */",
+                   arr("uint8_t", "fr_en_fog", fog_levels()),
+                   "/* level * 8 + row -> mask of the pixels kept */",
+                   arr("uint8_t", "fr_ent_dith", dither_rows())]
+        report["tiles"] = {"slots": len(slots), "scenery_bank": scn_bank}
+
     # ---- fr_enemy.h
     ball = next((i for i, t in enumerate(types) if t["name"] == "BAL1"), 255)
     nball = min(2, sum(1 for e in ents if types[e["type"]]["name"] == "TROO"))   # fireballs in flight at once
-    lsel = [v for (lods, _) in built for v in lod_select(lods)]
+    lsel = [v for (lods, _) in built for v in (lod_select_tiles(lods) if a.tiles else lod_select(lods))]
     # atan of each view column's centre, 1/512 of a turn (focal 80, 160 px)
     atan = [round(math.atan(((x + 0.5) - 80) / 80) / (2 * math.pi) * 512) for x in range(160)]
 
@@ -843,7 +990,7 @@ def main():
          arr("uint16_t", "fr_en_ht", [min(65535, round(80 * REF_H / (f * sp / 16))) if f else 65535 for f in range(128)]),
          "/* quarter squares: a b = q[|a + b|] - q[|a - b|] for |a| + |b| < 512 */",
          arr("uint16_t", "fr_en_qsq", [i * i // 4 for i in range(512)]),
-         "#define FR_EN_CRAM {%s}" % ",".join("0x%04X" % c for c in cram)] + gun_h + ["#endif", ""]
+         "#define FR_EN_CRAM {%s}" % ",".join("0x%04X" % c for c in cram)] + gun_h + tiles_h + ["#endif", ""]
     open(os.path.join(a.pack_out, "fr_enemy.h"), "w").write("\n".join(h))
     report.update({"types": [{"name": t["name"], "lods": l, "nrot": t["nrot"], "frames": t["frames"]}
                              for t, (l, _) in zip(types, built)],
@@ -852,7 +999,7 @@ def main():
     json.dump(report, open(os.path.join(a.pack_out, "fr_enemy.json"), "w"), indent=2)
     print(json.dumps({k: report[k] for k in ("max_sprites", "records", "banks")}))
     # a preview of each type's top rung, all rotations x frames
-    for t, (lods, recs) in zip(types, built):
+    for t, (lods, recs) in zip(types, built if not a.tiles else []):
         nfr = len(t["frames"])
         prev = Image.new("RGB", (nfr * 64, t["nrot"] * 72), (255, 0, 255))
         for k in range(t["nrot"]):
