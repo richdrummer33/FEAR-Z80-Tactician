@@ -61,6 +61,14 @@ GPU only (the C tracer ignores them):
                        miss and look down get it by how steeply they do
   -grade G,R,G,B,PIV,C the Asylum renderer's grade on lit surfaces (before
                        fog): times G, a tint R,G,B, contrast C about PIV
+  -texk K              texture contrast: each texel K of the way from its
+                       material's mean colour (K < 1 calms busy textures, so
+                       the Game Gear's few tiles go on shapes and edges)
+  -headlight K,R       a dim light at the eye, mostly where the sun is not
+                       (form in shadow): K (n.v) R/(R+t), times (1 - sun)
+  -edge K,REL,DEG      ink: a pixel nearer than a neighbour by REL of its
+                       depth (an outline) darkens by K; a crease sharper
+                       than DEG degrees between neighbours by K/2
 
 Per-heading pitch: node(..., pitch=px) with px one value a heading (pixels,
 + looks up) shifts each view's horizon down by px rows: a y-shear (off-axis
@@ -88,7 +96,7 @@ def parse_args(args):
          "camlight": [0.0, 1.0, 0], "tone": [0.0, 1.0], "lcache": 0.0,
          "suncore": None, "bloom": None, "shaft": None, "suntint": None, "sunpath": None,
          "shaftphase": [0.35, 0.65, 3.0], "pshadow": None, "poison": None, "lamp": None, "mirror": None,
-         "fill": [], "hfog": None, "grade": None}
+         "fill": [], "hfog": None, "grade": None, "headlight": None, "edge": None, "texk": 1.0}
     fl = lambda v: [float(x) for x in v.split(",")]
     i = 0
     while i < len(args):
@@ -103,6 +111,8 @@ def parse_args(args):
             a = v.split(","); o[k] = [float(a[0]), float(a[1]), int(a[2])]
         elif k in ("ss", "fogsky"):
             o[k] = int(v)
+        elif k == "texk":
+            o[k] = float(v)
         elif k in ("sunpow", "exposure", "gamma", "sat", "skyyaw", "skyk", "lcache"):
             o[k] = float(v)
         elif k == "mip":
@@ -117,7 +127,7 @@ def parse_args(args):
             a = v.split(","); o[k] = [a[0]] + [float(x) for x in a[1:]]
         elif k == "fill":
             o[k] = o[k] + [fl(v)]
-        elif k in ("hfog", "grade"):
+        elif k in ("hfog", "grade", "headlight", "edge"):
             o[k] = fl(v)
         elif k in ("poison", "lamp", "mirror"):
             a = v.split(","); o[k] = [[int(m) for m in a[0].split(":")]] + [float(x) for x in a[1:]]
@@ -248,6 +258,7 @@ class TorchTracer:
                 loff[i, j], lh[i, j], lw[i, j] = pos, img.shape[0], img.shape[1]
                 parts.append(img.reshape(-1, 3)); pos += img.shape[0] * img.shape[1]
         self.atlas = f32(np.concatenate(parts))
+        self.mmean = f32([m[4].reshape(-1, 3).mean(0) / 255.0 for m in mats])
         self.loff, self.lw, self.lh = i64(loff), i64(lw), i64(lh)
         self.mnl = i64([len(l) for l in levels])
         # texel density (texels per world unit), as pano_trace.c
@@ -521,6 +532,9 @@ class TorchTracer:
             c = self._bloom(c, d, tri)
         S = self.SS
         c = c.reshape(self.NH, self.H, S, self.W, S, 3).mean((2, 4))
+        if self.o["edge"] and getattr(self, "_geo", None):
+            c = self._ink(c)
+        self._geo = [] if self.o["edge"] else None
         img = (self._tone(c) * 255 + 0.5).floor().to(torch.uint8)
         if self._mks is not None:
             mk = torch.cat(self._mks).reshape(self.NH, self.H, S, self.W, S).permute(0, 1, 3, 2, 4) \
@@ -852,6 +866,25 @@ class TorchTracer:
         w = frac[:, None].expand(NH, n).reshape(-1) * k * g.clamp_min(0) ** pw
         return c + w[:, None] * col
 
+    def _ink(self, c):
+        """-edge: outlines where depth jumps, lighter lines on creases."""
+        K, rel, deg = self.o["edge"][:3]
+        S = self.SS
+        t = torch.cat([g[0] for g in self._geo]).reshape(self.NH, self.H, S, self.W, S).amin((2, 4))
+        n = torch.cat([g[1] for g in self._geo]).reshape(self.NH, self.H, S, self.W, S, 3).mean((2, 4))
+        n = n / n.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        dark = torch.zeros_like(t)
+        cs = math.cos(math.radians(deg))
+        for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+            tn = torch.roll(t, (dy, dx), (1, 2))
+            nn = torch.roll(n, (dy, dx), (1, 2))
+            near = (tn - t) > rel * t                     # this pixel is in front of its neighbour
+            crease = ((n * nn).sum(-1) < cs) & (t < 1e8) & (tn < 1e8)
+            dark = torch.maximum(dark, near.float() * K)
+            dark = torch.maximum(dark, crease.float() * K * 0.5)
+        dark[:, 0] = 0; dark[:, -1] = 0; dark[:, :, 0] = 0; dark[:, :, -1] = 0
+        return c * (1 - dark)[..., None]
+
     def _grade(self, x):
         g, r, gg, b, piv, con = self.o["grade"]
         x = x * g * torch.tensor([r, gg, b], device=self.dev)
@@ -883,6 +916,10 @@ class TorchTracer:
         """Linear colour per sample (n,3), as pano_trace.c shade()."""
         out = torch.empty((len(d), 3), device=self.dev)
         dall = d
+        geo = None
+        if self.o["edge"] and getattr(self, "_geo", None) is not None and not getattr(self, "_in_mirror", False):
+            geo = (torch.full((len(d),), 1e9, device=self.dev), torch.zeros((len(d), 3), device=self.dev))
+            self._geo.append(geo)
         miss = tri < 0
         trc = tri.clamp_min(0)
         m = self.M[trc]
@@ -922,6 +959,9 @@ class TorchTracer:
         x2 = torch.floor(tu * mw).long() % mw     # torch % is floor-mod: matches the C fix-up
         y2 = torch.floor(tvv * mh).long() % mh
         px = self.atlas[self.loff[m, lv] + y2 * mw + x2]
+        if self.o["texk"] != 1.0:
+            mm = self.mmean[m]
+            px = mm + (px - mm) * self.o["texk"]
         # light: fullbright 1, else cache (bilinear on the facing side)
         n = self.N[t_i]
         face = ((n * d).sum(1) > 0).long()
@@ -951,7 +991,15 @@ class TorchTracer:
                 if K > 1:                         # darker than shade: the ambient goes too
                     A = A.clone()
                     A[lit] = A[lit] * (1 - (K - 1) * occ).clamp_min(0)
+        if geo is not None:
+            geo[0][sel] = t
+            geo[1][sel] = n
         L = A[:, None] * self.ambcol + (Sn * self.msun[m])[:, None] * self.suncol
+        if self.o["headlight"]:
+            hk, hr = self.o["headlight"][:2]
+            nv = (n * d).sum(1).abs()
+            sunf = (Sn / max(float(self.o["sun"][2]), 1e-6)).clamp(0, 1)
+            L = L + (hk * nv * hr / (hr + t) * (1 - sunf))[:, None] * self.ambcol
         if self.fills:
             nf = torch.where(((n * d).sum(1) > 0)[:, None], -n, n)       # the face toward the eye
             for fd, fc in self.fills:
@@ -1048,6 +1096,7 @@ class TorchTracer:
         c = torch.empty((len(idx), 3), device=self.dev)
         step = 1 << 21
         self._mks = [] if self.anim_cols is not None else None
+        self._geo = [] if self.o["edge"] else None
         for a in range(0, len(idx), step):
             c[a:a + step] = self._shade(o, d[a:a + step], tri[a:a + step], hh[a:a + step])
         return self._finish(c, d, tri)

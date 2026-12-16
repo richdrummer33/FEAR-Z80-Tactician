@@ -92,6 +92,7 @@ class TorchTracer(torch_trace.TorchTracer):
         c = torch.empty((len(d), 3), device=self.dev)
         step = 1 << 21
         self._mks = [] if self.anim_cols is not None else None
+        self._geo = [] if self.o["edge"] else None
         for a in range(0, len(d), step):
             b = min(a + step, len(d))
             c[a:b] = self._shade(o, d[a:b], tri[a:b], hh[a:b], None if tuv is None else tuv[a:b])

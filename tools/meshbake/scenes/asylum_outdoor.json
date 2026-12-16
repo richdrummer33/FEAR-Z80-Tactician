@@ -1,5 +1,5 @@
 {
- "comment": "The Asylum's outdoor walkable area (Rich's map, never committed: soup from Asylum_Renderer_Complete.zip with tools/meshbake/asylum/obj_to_soup.py, 1 m = 25.6 units), from the building's front steps up the ruined ramp to the cliff tip. Lattice by asylum/lattice.py (the mesh is too big for the numpy lattice): every node has four cardinal pitch steps (4 px each at focal 80, about 2.9 degrees; 0.6 of the slope, smoothed over a metre, +-0.75 m look), and every view is baked tilted to its heading's step; the Game Gear eases between them with the vertical scroll (pack_persp.py --no-steps: slopes are not stairs). Look after the Asylum renderer: warm key sun (their light 1, lowered to 30 degrees so it is seen), two cool fills, their grade (0.63 saturation, x1.18, cool tint, contrast 1.17 about 0.24), distance haze and height fog below the cliffs' rim, their storm-cloud sky as a 360-degree skybox (asylum/make_sky.py --sun 346,30).",
+ "comment": "The Asylum's outdoor walkable area (Rich's map, never committed: soup from Asylum_Renderer_Complete.zip with tools/meshbake/asylum/obj_to_soup.py, 1 m = 25.6 units), from the building's front steps up the ruined ramp to the cliff tip. Lattice by asylum/lattice.py (the mesh is too big for the numpy lattice): every node has four cardinal pitch steps (4 px each at focal 80, about 2.9 degrees; 0.6 of the slope, smoothed over a metre, +-0.75 m look), and every view is baked tilted to its heading's step; the Game Gear eases between them with the vertical scroll (pack_persp.py --no-steps: slopes are not stairs). Look after the Asylum renderer: warm key sun (their light 1, lowered to 30 degrees so it is seen), two cool fills, their grade (0.63 saturation, x1.18, cool tint, contrast 1.17 about 0.24), distance haze and height fog below the cliffs' rim, their storm-cloud sky as a 360-degree skybox (asylum/make_sky.py --sun 346,30). Readability for 360 tiles (Rich, 2026-12-16: shadowed areas read as soup): textures calmed to 0.45 of their contrast and a mip finer blur (-texk, -mip 1) so tiles go on shapes, ink outlines and creases (-edge), a dim headlight in shadow (-headlight), and the haze starting nearer so far reads paler than near.",
  "region": [-1600, -900, 1600, 2600],
  "spacing": 12,
  "eye": 41,
@@ -25,14 +25,17 @@
   "-suntint", "0.6,6",
   "-sat", "0.63",
   "-grade", "1.18,0.94,1.0,1.07,0.24,1.17",
-  "-linfog", "640,6000,0.45",
+  "-linfog", "250,2600,0.55",
   "-linfogcol", "0.25,0.34,0.39",
   "-hfog", "38,-345,0.55,0.29,0.38,0.43",
   "-ao", "40,0.5,12",
-  "-mip", "0",
+  "-mip", "1",
   "-lcache", "4",
   "-lcfocus", "0,1200,1500",
-  "-tone", "0.06,0.85"
+  "-tone", "0.06,0.85",
+  "-texk", "0.45",
+  "-headlight", "0.9,250",
+  "-edge", "0.7,0.25,50"
  ],
  "sky_image": "asylum_sky.png",
  "palette_sun": [15, 14, 10]
