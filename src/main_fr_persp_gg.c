@@ -954,6 +954,12 @@ static uint8_t e_dirty[EN_NO];     /* projection out of date */
 static uint8_t e_ndirty;           /* how many: with 20-odd monsters the search for the next one cost ~20 lines a frame */
 #define EN_DIRTY(i) {if(!e_dirty[i]){e_dirty[i]=1u;++e_ndirty;}}
 static uint8_t e_vis[EN_NO];       /* en[i].vis, in a byte array the compose can scan quickly */
+/* what the compose last saw of each monster: rotation, state, and the
+ * ladder rungs for its height and half of it (the screen's zoom). A
+ * projection that changes none of these (or vis) only moved it, which the
+ * SAT takes from sx / vyf every blank: no compose, and the task slot goes
+ * to the next projection instead */
+static uint8_t e_krot[EN_NO],e_kst[EN_NO],e_kl[EN_NO],e_kl2[EN_NO];
 #define EN_TYPES (sizeof fr_en_tbase/sizeof fr_en_tbase[0])
 static uint16_t e_lb[EN_TYPES][18]; /* fr_en_tbase + lod * nrot * nfr: no multiply in the compose */
 static uint8_t e_ro[EN_TYPES][8];   /* rotation * nfr */
@@ -1407,6 +1413,8 @@ static int16_t qmul(int16_t a,int16_t b){              /* |a| + |b| < 512 */
     return (int16_t)(fr_en_qsq[p]-fr_en_qsq[m]);
 }
 /* 128 r / f for |r| <= 1.5 f, f > 0: eight restoring-division steps */
+static int16_t e_f[EN_NO],e_r[EN_NO];   /* each monster's last depth and offset (en_project, en_shift) */
+static uint8_t e_sh[EN_NO];              /* ... and their unit */
 static int16_t ratio128(int16_t r,int16_t f){
     uint16_t n=(uint16_t)(r<0?-r:r),d=(uint16_t)f;
     uint8_t q=0u,b=64u;
@@ -1429,6 +1437,76 @@ static void en_view(void){
     e_vcs=fr_sin[(th+128u)&511u];e_vsn=fr_sin[th&511u];
     e_vbase=(uint8_t)(th>>1);
     e_vz=zq(g_en_vnode);
+}
+/* Where a monster at depth f, across r (units 1 << sh of 1/64 cell) goes
+ * on screen: sx / px, its height h, feet vyf, bearing. -> x, or NOPLACE
+ * when it has no rung that small. Shared by the projection and the quick
+ * update of a new view (en_shift). */
+#define NOPLACE (-32768)
+static int16_t en_place(en_t *o,int16_t f,int16_t r,uint8_t sh){
+    static int16_t q,x,h,ez;
+    static uint16_t hw;
+    q=ratio128(r,f);
+    x=80+((q+(q<<2))>>3);                                  /* 80 r / f = 128 r / f * 5 / 8 */
+    /* height: 56 units at focal 80; feet: eye 41 over the view's floor,
+     * h ez / 56 below the horizon */
+    hw=fr_en_ht[(uint8_t)f]>>(sh-2u);
+    h=hw>255u?255:(int16_t)hw;
+    ez=(int16_t)41+2*((int16_t)e_vz-(int16_t)o->z);
+    if(ez>255)ez=255;else if(ez<-255)ez=-255;
+    {
+        int16_t p=qmul(h,ez);
+        o->vyf=72+(p>>6)+(p>>9);                             /* / 56.9 */
+    }
+    /* nearer than the ladder reaches (twice its top rung, zoomed), it is
+     * drawn smaller than it would be: keep its middle where the real one's
+     * is (the feet alone put its head at the middle of the screen) */
+    {
+        int16_t hm=(int16_t)fr_en_ttop[o->type]<<1;
+        if(h>hm)o->vyf-=(h-hm)>>1;
+    }
+    if(h>127)h=127;
+    o->h=(uint8_t)h;
+    if(fr_en_lodsel[((uint16_t)o->type<<7)+(uint8_t)h]==0xFFu)return NOPLACE;
+    o->sx=x;o->px=x;o->pvh=g_en_vhead;
+    o->bear=(uint16_t)(((uint16_t)g_en_vhead<<FR_HEADING_SHIFT)+(uint16_t)(int16_t)fr_en_atan[x<0?0:x>159?159:(uint8_t)x])&511u;
+    return x;
+}
+/* The view moved to a new spot (same heading): every shown monster's depth
+ * and offset change by the same step. en_shift notes it (a few adds a
+ * monster); en_shift_apply, the first task, moves them at once with
+ * en_place, a view behind no more; the full projections (round robin)
+ * then correct them exactly, walls and rotation included. */
+static int16_t e_pdf[EN_NO],e_pdr[EN_NO];
+static uint8_t e_spend;
+static void en_shift(int16_t dgx,int16_t dgy){
+    static int16_t df,dr;
+    static uint8_t i,sh;
+    /* the step in 1/64 cell (|d| < 4 cells), turned into the view: each
+     * product fits 16 bits */
+    dgx<<=6;dgy<<=6;
+    df=((dgx*e_vcs)>>7)+((dgy*e_vsn)>>7);
+    dr=((dgy*e_vcs)>>7)-((dgx*e_vsn)>>7);
+    for(i=0u;i<EN_NO;++i){
+        if(!e_vis[i])continue;
+        sh=e_sh[i];
+        e_pdf[i]+=df>>sh;e_pdr[i]+=dr>>sh;e_spend=1u;
+    }
+}
+static void en_shift_apply(void){
+    static int16_t f,r;
+    static uint8_t i,sh;
+    e_spend=0u;
+    for(i=0u;i<EN_NO;++i){
+        if(!e_vis[i]||!(e_pdf[i]|e_pdr[i]))continue;
+        {uint8_t v=VDP_VCOUNT;if(!on_window(v)||v>=0x60u){e_spend=1u;return;}}   /* the rest next task */
+        sh=e_sh[i];
+        f=e_f[i]-e_pdf[i];r=e_r[i]-e_pdr[i];
+        e_pdf[i]=e_pdr[i]=0;
+        if(f<(sh==2u?3:1)||f>255||r>f+(f>>1)||r<-f-(f>>1))continue;   /* the projection decides */
+        e_f[i]=f;e_r[i]=r;
+        en_place(en+i,f,r,sh);
+    }
 }
 static void en_project(uint8_t i){
     static en_t *o;
@@ -1457,30 +1535,10 @@ static void en_project(uint8_t i){
     r=(qmul(ry,e_vcs)-qmul(rx,e_vsn))>>7;
     if(f<(sh==2u?3:1))return;                              /* behind, or at the eye */
     if(r>f+(f>>1)||r<-f-(f>>1))return;                     /* well off the side */
-    q=ratio128(r,f);
-    x=80+((q+(q<<2))>>3);                                  /* 80 r / f = 128 r / f * 5 / 8 */
-    /* height: 56 units at focal 80; feet: eye 41 over the view's floor,
-     * h ez / 56 below the horizon */
-    hw=fr_en_ht[(uint8_t)f]>>(sh-2u);
-    h=hw>255u?255:(int16_t)hw;
-    ez=(int16_t)41+2*((int16_t)e_vz-(int16_t)o->z);
-    if(ez>255)ez=255;else if(ez<-255)ez=-255;
-    {
-        int16_t p=qmul(h,ez);
-        o->vyf=72+(p>>6)+(p>>9);                             /* / 56.9 */
-    }
-    /* nearer than the ladder reaches (twice its top rung, zoomed), it is
-     * drawn smaller than it would be: keep its middle where the real one's
-     * is (the feet alone put its head at the middle of the screen) */
-    {
-        int16_t hm=(int16_t)fr_en_ttop[typ]<<1;
-        if(h>hm)o->vyf-=(h-hm)>>1;
-    }
-    if(h>127)h=127;
-    o->h=(uint8_t)h;
-    if(fr_en_lodsel[((uint16_t)typ<<7)+(uint8_t)h]==0xFFu)return;
-    o->sx=x;o->px=x;o->pvh=g_en_vhead;
-    o->bear=(uint16_t)(((uint16_t)g_en_vhead<<FR_HEADING_SHIFT)+(uint16_t)(int16_t)fr_en_atan[x<0?0:x>159?159:(uint8_t)x])&511u;
+    e_f[i]=f;e_r[i]=r;e_sh[i]=sh;e_pdf[i]=e_pdr[i]=0;
+    x=en_place(o,f,r,sh);
+    if(x==NOPLACE)return;
+    h=o->h;
     /* columns: a wall nearer than the enemy hides it there */
     dw=(int16_t)(((uint16_t)len>>3)+((uint16_t)len>>4))-(o->kind==K_BALL?6:24);   /* world units (3/16), less its girth */
     dw8=dw<=0?0u:dw>=2040?255u:(uint8_t)((uint16_t)dw>>3);
@@ -1956,9 +2014,19 @@ static void en_tasks(void){
     if(!on_window(v)||v>=EN_LAST_LINE){if(e_starve<255u)++e_starve;return;}
     g_ppx=(int16_t)((((uint16_t *)&g_px)[1]<<6)|(((uint8_t *)&g_px)[1]>>2));   /* 1/64 cell */
     g_ppy=(int16_t)((((uint16_t *)&g_py)[1]<<6)|(((uint8_t *)&g_py)[1]>>2));
+    /* a new view: the shown monsters move with it, first task (en_shift) */
     if(g_en_vnode!=e_pnode||g_en_vhead!=e_phead){
+        uint16_t ox=e_vgx,oy=e_vgy;
+        uint8_t same=(uint8_t)(g_en_vhead==e_phead&&e_pnode!=NONE);
         e_pnode=g_en_vnode;e_phead=g_en_vhead;
         en_view();
+#ifndef EN_SHIFT
+#define EN_SHIFT 1
+#endif
+        if(EN_SHIFT&&same){
+            int16_t dx=(int16_t)(e_vgx-ox),dy=(int16_t)(e_vgy-oy);
+            if(dx>-4&&dx<4&&dy>-4&&dy<4)en_shift(dx,dy);
+        }
         memset(e_dirty,1,sizeof e_dirty);e_ndirty=EN_NO;
     }
     /* ahead of the decode: one task, the view's turn comes next */
@@ -1973,6 +2041,7 @@ static void en_tasks(void){
             g_fire_req=0u;
             if(g_gun_t>=GUN_COOL){g_gun_t=0u;en_shoot();TASK_END(0)continue;}
         }
+        if(e_spend){en_shift_apply();TASK_END(2)continue;}
         if(e_hn&&v<EN_THINK_LAST){--e_hn;en_damage(e_hit[e_hn],e_hdm[e_hn]);TASK_END(0)continue;}
         if(!n&&FR_EN_BALLS){
             was=0u;
@@ -1993,7 +2062,18 @@ static void en_tasks(void){
                 was=en[e_pi].vis;
                 e_dirty[e_pi]=0u;--e_ndirty;en_project(e_pi);
                 e_vis[e_pi]=en[e_pi].vis;
-                if(was|en[e_pi].vis)e_cdirty=1u;
+                {
+                    const en_t *w=en+e_pi;
+                    uint8_t l1=0xFFu,l2=0xFFu;
+                    if(w->vis){
+                        const uint8_t *ls=fr_en_lodsel+((uint16_t)w->type<<7);
+                        l1=ls[w->h];l2=ls[(uint8_t)(w->h>>1)];
+                    }
+                    if(was!=w->vis||(w->vis&&(e_krot[e_pi]!=w->rot||e_kst[e_pi]!=w->st||e_kl[e_pi]!=l1||e_kl2[e_pi]!=l2))){
+                        e_cdirty=1u;
+                        e_krot[e_pi]=w->rot;e_kst[e_pi]=w->st;e_kl[e_pi]=l1;e_kl2[e_pi]=l2;
+                    }
+                }
                 if(++e_pi>=EN_NO)e_pi=0u;  /* the next one gets the next turn */
                 ++e_pstreak;
                 if(e_pstreak&1u)continue;  /* projections first: they keep the sprites on the scenery */
