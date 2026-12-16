@@ -326,7 +326,7 @@ def main():
         tag = "%dpx" % xstep
         stats = []
         per_enemy = []
-        trans = {"walk": [], "turn": [], "anim": []}
+        trans = {k: [] for k in ("anim", "walk", "turn", "walk_turn", "walk_turn_anim", "enemies_walk")}
         for vi, (n, h, ne) in enumerate(views):
             fr = frames_for(vi)
             es = W.project(n, h)
@@ -349,13 +349,25 @@ def main():
             gx, gy = W.nxy[n]
             tx, ty = int(round(gx + math.cos(a0))), int(round(gy + math.sin(a0)))
             nxt = W.grid[ty, tx] if 0 <= ty < W.grid.shape[0] and 0 <= tx < W.grid.shape[1] else -1
-            moves = [("turn", n, (h + (1 if vi & 1 else -1)) & 63, fr)]
-            if nxt >= 0 and nxt != n:
-                moves.append(("walk", int(nxt), h, fr))
+            h1 = (h + (1 if vi & 1 else -1)) & 63
             fr2 = {i: (v + 1) % 4 if v < 4 else v for i, v in fr.items()}
-            moves.append(("anim", n, h, fr2))
-            for kind, n2, h2, f2 in moves:
+            # standing still, the enemies' frames change
+            moves = [("anim", n, h, fr2, None)]
+            moves.append(("turn", n, h1, fr, None))
+            if nxt >= 0 and nxt != n:
+                moves.append(("walk", int(nxt), h, fr, None))
+                moves.append(("walk_turn", int(nxt), h1, fr, None))
+                moves.append(("walk_turn_anim", int(nxt), h1, fr2, None))
+            # standing still, the enemies walk: a quarter cell (3 units) along their heading, next frame
+            ang = 2 * math.pi * W.eyaw / 512
+            moves.append(("enemies_walk", n, h, fr2, (W.ex + 0.25 * np.cos(ang), W.ey + 0.25 * np.sin(ang))))
+            for kind, n2, h2, f2, pos in moves:
+                if pos is not None:
+                    keep_xy = W.ex, W.ey
+                    W.ex, W.ey = pos
                 es2 = [e for e in W.project(n2, h2) if any(e["vis"])]
+                if pos is not None:
+                    W.ex, W.ey = keep_xy
                 comp2, _ = view_cells(es2, ims, f2, xstep)
                 if (n2, h2) == (n, h):
                     wa2, wb2 = wa, wb
@@ -377,7 +389,7 @@ def main():
         S = {"views": len(stats)}
         for k in ("cells", "solid", "blend", "blend_copies", "blend_copies_ab_shared", "slots", "slots_strict"):
             S[k] = summ([s[k] for s in stats])
-        for lim in (42, 90):
+        for lim in (42, 60, 90):
             S["over_%d" % lim] = round(100 * float(np.mean([s["slots"] > lim for s in stats])), 1)
             S["over_%d_strict" % lim] = round(100 * float(np.mean([s["slots_strict"] > lim for s in stats])), 1)
         S["by_enemies"] = {}
@@ -398,7 +410,7 @@ def main():
                     "solid": round(float(np.mean([p["solid"] for p in sub])), 1),
                     "blend": round(float(np.mean([p["blend"] for p in sub])), 1)}
         for k, v in trans.items():
-            for lim in (42, 90):
+            for lim in (42, 60, 90):
                 S["%s_over_%d_during_swap" % (k, lim)] = round(100 * float(np.mean([t["slots_during"] > lim for t in v])), 1)
             S["%s_over_200_lines" % k] = round(100 * float(np.mean([t["lines"] > 200 for t in v])), 1)
         S["transitions"] = {k: {kk: summ([t[kk] for t in v]) for kk in ("blend_new", "solid_new", "lines",
