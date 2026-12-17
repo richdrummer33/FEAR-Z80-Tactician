@@ -651,6 +651,12 @@ static void tp_apply(void){
 #endif
 }
 #endif
+/* 1: the position every other frame (measured: the time went to the AI,
+ * more late frames, the views no faster) */
+#ifndef FR_MOVE_30
+#define FR_MOVE_30 0
+#endif
+static uint8_t mv_ph;
 static void move(uint8_t keys){
     int16_t fmax=FR_FWD,smax=FR_STRAFE,tmax=FR_TURN_RATE;
 #if FR_ENEMY
@@ -727,7 +733,13 @@ static void move(uint8_t keys){
         if(g_mx<128&&g_mx>-128)g_mx=0;
         if(g_my<128&&g_my>-128)g_my=0;
     }
+#if FR_MOVE_30
+    /* the position every other frame, twice the step (the turn every frame) */
+    if((mv_ph^=1u)){g_fr_yaw=g_yaw;return;}
+    dx=(int32_t)g_mx<<2;dy=(int32_t)g_my<<2;
+#else
     dx=(int32_t)g_mx<<1;dy=(int32_t)g_my<<1;
+#endif
 #else
     dx=(int32_t)(int16_t)(g_vf*c-g_vs*s)<<1;
     dy=(int32_t)(int16_t)(g_vf*s+g_vs*c)<<1;
@@ -1663,6 +1675,7 @@ static const uint8_t *ent_rec(uint16_t r){
 #define ENT_FOG_HALF 8u       /* the far fade's first step: half the pixels (A only: a quarter) */
 #define ENT_SLACK 12u         /* lines kept back from every estimate */
 #define ENT_DEC_ROOM 14u      /* more while a decode waits behind the jobs */
+#define ENT_TAKE_ROOM 14u     /* more while a decoded view waits: its take, locate, the decode's start */
 #define ENT_ONE_LINES 44u     /* a monster placed for another view */
 #define ENT_PLACE_LINES 16u   /* a monster placed for the projections' own view */
 #define ENT_DELTA_LINES 26u   /* the step between the two views, once a view */
@@ -1693,6 +1706,7 @@ static uint8_t ent_room(uint8_t lines){
         return (uint8_t)(left>(uint8_t)(ENT_SLACK+lines));
     }
     if(g_dq==1u)lines+=ENT_DEC_ROOM;   /* the decode after the jobs: room to stop at its line */
+    else if(g_dq==2u)lines+=ENT_TAKE_ROOM;   /* the writer may take the view and start the next decode */
     return (uint8_t)(on_window(v)&&v<(uint8_t)(g_dec_stop-ENT_SLACK-lines));
 }
 /* asm helpers over a list (entries of 10 bytes: row col slot lev sw bank addr) */
@@ -1863,7 +1877,11 @@ static uint8_t c_bnd[ENT_NB],c_nb;   /* w_n after each of the first monsters: wh
 static uint16_t c_dv;                    /* the projections' view df, dr were found for */
 #ifdef FR_EN_TEST
 static uint8_t c_t0;
+#ifndef FR_EN_TT
+#define ENT_ONE_T() {}
+#else
 #define ENT_ONE_T() {uint8_t v=VDP_VCOUNT;if(c_t0&&v>=c_t0&&v<0xD0u&&(uint8_t)(v-c_t0)>g_ent_tt[7])g_ent_tt[7]=(uint8_t)(v-c_t0);c_t0=v;}
+#endif
 #endif
 static uint16_t c_node;
 static uint8_t c_head;
@@ -1985,6 +2003,10 @@ static uint8_t ent_cstep(void){
             if(!g)continue;
             if(g==1u)lev=(uint8_t)(ENT_FOG_HALF|0x80u);
             else if(g==2u)lev|=0x80u;
+#if FR_NB_MOVE
+            /* moving, A shows on both frames: half the pixels again, still a ghost */
+            if((lev&0x80u)&&(nb_keys&0x0Fu)){uint8_t l=(uint8_t)((lev&0x1Fu)>>1);lev=(uint8_t)((l?l:1u)|0x80u);}
+#endif
         }
         lod=(uint8_t)(ls&0x7Fu);
         fr=st_fr[o->st];if(fr>=fr_en_tnfr[t])fr=0u;
