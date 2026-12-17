@@ -564,6 +564,17 @@ static int32_t g_px,g_py;
 #if FR_STEPS
 static uint8_t g_step_ok;    /* main loop idle: a step may start */
 static uint8_t g_step_req;   /* move() entered a node at another height */
+/* No dither while moving (FR_NB_MOVE): a new view's A layout alone, shown on
+ * every frame (no patches, no B write, no B monster pass); when the player
+ * settles the view is decoded again and gets its B layout. */
+#ifndef FR_NB_MOVE
+#define FR_NB_MOVE 1
+#endif
+static uint8_t nb_pend;      /* the tables hold different views: show the newer one only */
+static uint8_t nb_sync;      /* its view is being decoded again for the dither */
+static uint16_t nb_node;
+static uint8_t nb_head;
+static uint8_t nb_keys;      /* the last frame's pad (moving: a direction held) */
 static uint8_t g_step_busy;  /* step in progress: input ignored */
 #endif
 #if FR_STEPS || FR_BOB_PX16
@@ -3892,8 +3903,22 @@ void main(void){
 #if FR_ENEMY
             en_wr=1u;g_en_vnode=pend_node;g_en_vhead=pend_head;
 #endif
-            if(stage==1u){stage=2u;++g_fr_swaps;}else stage=0u;
-        }else phase^=1u;
+#if FR_NB_MOVE
+            if(stage==1u&&(g_dq||(nb_keys&0x0Fu))
+#if FR_STEPS
+               &&!g_step_req
+#endif
+               ){
+                /* moving: this view stays A only, the B work is skipped */
+                nb_pend=1u;nb_sync=0u;nb_node=pend_node;nb_head=pend_head;
+#if FR_EN_TILES
+                ej=0u;ej_la=ej_lb=0xFFu;ej_bw=0u;
+#endif
+                stage=0u;++g_fr_swaps;
+            }else
+#endif
+            if(stage==1u){stage=2u;++g_fr_swaps;nb_pend=nb_sync=0u;}else stage=0u;
+        }else if(!nb_pend)phase^=1u;
 #endif
 #if FR_STEPS
 step_shown:
@@ -3968,7 +3993,7 @@ step_blank_done:
         if(g_tp)tp_apply();
         if(g_fr_t[0]>0x18u&&g_fr_t[0]<BLANK_LINE)++g_fr_dlate;   /* the blank ran into the picture (the GG shows from line 24) */
 #endif
-        keys=joypad();
+        keys=joypad();nb_keys=keys;
 #ifdef FR_EN_TEST
         g_fr_tx[0]=VDP_VCOUNT;
 #endif
@@ -4148,6 +4173,21 @@ step_blank_done:
             ar_w=ar_q;
 #endif
         }
+#if FR_NB_MOVE
+        /* settled (or a step waits for the tables to agree): the A-only view again, for its B */
+        if(nb_pend&&!nb_sync&&stage==0u&&g_dq==0u&&((g_want==nb_node&&want_head==nb_head&&!(nb_keys&0x0Fu))
+#if FR_STEPS
+           ||g_step_req
+#endif
+           )){
+            nb_sync=1u;
+            q_node=l_node=nb_node;q_head=l_head=nb_head;
+            q_buf=(uint8_t)(w_buf^(BUF0^BUF1));
+            locate(q_node,q_head);
+            dec_begin_at(q_buf);q_vbank=g_dvbank;
+            g_dq=1u;
+        }
+#endif
         if(g_dq==0u&&(g_want!=l_node||want_head!=l_head)
 #if FR_STEPS
            &&!g_step_req
