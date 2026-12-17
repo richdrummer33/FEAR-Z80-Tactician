@@ -1649,7 +1649,7 @@ volatile uint8_t g_ent_lt[8];      /* test: this frame: job and line before ent_
 #ifdef FR_EN_TT
 #define ENT_TT(k) {uint8_t t1=VDP_VCOUNT,d=(uint8_t)(t1-t0);if(t1>=t0&&t1<0xD0u&&d>g_ent_tt[k])g_ent_tt[k]=d;t0=t1;}
 #else
-#define ENT_TT(k) {(void)t0;}   /* the per-step timings: FR_EN_TT (code room) */
+#define ENT_TT(k)              /* the per-step timings: FR_EN_TT (code room) */
 #endif
 #else
 #define ENT_TT(k)
@@ -1878,6 +1878,13 @@ static void ent_cells(void) __naked {
     __endasm;
 }
 static uint8_t c_ord[EN_NO],c_no,c_j,c_ph,c_jump;
+#ifndef FR_NEAR_23
+#define FR_NEAR_23 0          /* 1: moving, a near monster drawn on 2 views in 3 */
+#endif
+#define FR_NEAR_LEN (10u*64u) /* near: within 10 cells (at 9 an imp is ~14 cells of tiles) */
+#if FR_NEAR_23
+static uint8_t c_vn;          /* views with a near monster, mod 3 */
+#endif
 #define ENT_NB 4u
 static uint8_t c_bnd[ENT_NB],c_nb;   /* w_n after each of the first monsters: where a list may be cut */
 static uint16_t c_dv;                    /* the projections' view df, dr were found for */
@@ -1926,6 +1933,14 @@ static void ent_cbegin(uint16_t node,uint8_t head){
         c_ord[j]=i;++c_no;
     }
     }
+#if FR_NEAR_23
+    /* moving: every third view with a near monster goes out without the
+     * nearest one (its cells are most of a view's work): shown 2 views in 3 */
+    if((nb_keys&0x0Fu)&&c_no&&en[c_ord[0]].len<FR_NEAR_LEN&&++c_vn>=3u){
+        c_vn=0u;--c_no;
+        for(j=0u;j<c_no;++j)c_ord[j]=c_ord[j+1u];
+    }
+#endif
 }
 /* some of the compose, a monster at a time while there is room: 1 when done */
 static uint8_t ent_cstep(void){
@@ -1935,15 +1950,15 @@ static uint8_t ent_cstep(void){
     static uint8_t head;
     static const uint8_t *p,*cd,*cl;
     static const en_t *o;
-#ifdef FR_EN_TEST
+#ifdef FR_EN_TT
     uint8_t t0=VDP_VCOUNT;
 #endif
     node=c_node;head=c_head;
-#ifdef FR_EN_TEST
+#ifdef FR_EN_TT
     c_t0=0u;
 #endif
     for(;c_j<c_no;++c_j){
-#ifdef FR_EN_TEST
+#ifdef FR_EN_TT
         ENT_ONE_T();
 #endif
         if(c_ph){
@@ -1951,7 +1966,7 @@ static uint8_t ent_cstep(void){
             if(!ent_room((uint8_t)(8u+cs_n+cs_n+(cs_n>>1))))return 0u;
             c_ph=0u;
             map2(ent_rbank);
-#ifdef FR_EN_TEST
+#ifdef FR_EN_TT
             t0=VDP_VCOUNT;
 #endif
             ent_cells();
@@ -1961,7 +1976,7 @@ static uint8_t ent_cstep(void){
             continue;
         }
         if(!ent_room(node==g_en_vnode?ENT_PLACE_LINES:c_dv!=g_en_vnode?(uint8_t)(ENT_ONE_LINES+ENT_DELTA_LINES):ENT_ONE_LINES))return 0u;
-#ifdef FR_EN_TEST
+#ifdef FR_EN_TT
         t0=VDP_VCOUNT;
 #endif
         if(node!=g_en_vnode&&c_dv!=g_en_vnode){
@@ -2028,12 +2043,12 @@ static uint8_t ent_cstep(void){
         c_ph=1u;--c_j;                         /* its cells next (the loop steps c_j back) */
     }
 full:
-#ifdef FR_EN_TEST
+#ifdef FR_EN_TT
     ENT_ONE_T();
 #endif
     nm_l=w_e;nm_n=w_n;nm_map=ent_cmap;nm_on=0u;ent_mapw();   /* the taken-cell map cleared */
     c_j=c_no;
-#ifdef FR_EN_TEST
+#ifdef FR_EN_TT
     g_ent_wn=w_n;
     ENT_TT(3)
 #endif
@@ -3126,7 +3141,7 @@ static void ent_work(uint8_t hidden){
     if(ej==3u&&ej_k>=ent_n[ej_la])ej=4u;
     if(ej==4u){
         uint8_t tq=(uint8_t)(ej_nm&1u),kq=tq?ej_lb:ej_la;
-#ifdef FR_EN_TEST
+#ifdef FR_EN_TT
         uint8_t t0=VDP_VCOUNT;
 #endif
         if(ej_np==0u&&ent_room(ENT_NAMES_LINES)){ent_names_q(tq,kq,1u);ej_np=1u;ENT_TT(4)}
@@ -4128,7 +4143,7 @@ step_blank_done:
 #endif
         ++g_fr_frames;
 #if FR_ENEMY
-#ifdef FR_EN_TEST
+#ifdef FR_EN_TT
         g_bl[0]=VDP_VCOUNT;
 #endif
 #if FR_BOB_PX16
@@ -4136,7 +4151,7 @@ step_blank_done:
 #else
         en_blank((uint8_t)!en_wr,s,0);
 #endif
-#ifdef FR_EN_TEST
+#ifdef FR_EN_TT
         g_bl[1]=VDP_VCOUNT;
 #endif
 #endif
@@ -4184,11 +4199,11 @@ step_blank_done:
         if(g_fr_t[0]>0x18u&&g_fr_t[0]<BLANK_LINE)++g_fr_dlate;   /* the blank ran into the picture (the GG shows from line 24) */
 #endif
         keys=joypad();nb_keys=keys;
-#ifdef FR_EN_TEST
+#ifdef FR_EN_TT
         g_fr_tx[0]=VDP_VCOUNT;
 #endif
         move(keys);
-#ifdef FR_EN_TEST
+#ifdef FR_EN_TT
         g_fr_tx[1]=VDP_VCOUNT;
 #endif
 #if FR_BLEND
@@ -4334,7 +4349,7 @@ step_blank_done:
         if(!ej&&!cj&&stage==0u&&g_dq!=2u&&ent_dirty&&ta_node==tb_node&&ta_head==tb_head)
 #endif
         {
-#ifdef FR_EN_TEST
+#ifdef FR_EN_TT
             uint8_t t0=VDP_VCOUNT;
 #endif
             ent_start_rest(ta_node,ta_head);
