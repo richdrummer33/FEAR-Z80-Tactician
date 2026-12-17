@@ -2945,6 +2945,7 @@ static void ent_work(uint8_t hidden){
 }
 #define ENT_A_READY() (ej==1u&&ej_ov)
 #define ENT_B_READY() (!ej_bw&&(ej!=2u||ej_ov))
+#define ENT_B_PEND() (ej_bw||(ej==2u&&!ej_ov))
 #endif
 
 /* g_vo_n bytes from src to the VDP data port (display off: full speed) */
@@ -3930,6 +3931,10 @@ step_blank_done:
         {uint8_t v=VDP_VCOUNT;if(v>=BLANK_LINE&&v<0xF0u)ar_anim();}
 #endif
 #if !FR_BLEND
+#if FR_EN_TILES
+        /* B's cells waiting: before the next decode (they hold a view up) */
+        if(ENT_B_PEND()){uint8_t v=VDP_VCOUNT;if(v>=BLANK_LINE||v<SHOW_LINE){ent_bl=1u;ent_work((uint8_t)(phase?0u:1u));ent_bl=0u;}}
+#endif
         /* the rest of the blank: decode */
 #if FR_STEPS
         if(st_k){if(!g_dec_done)dec_some(1u);}else
