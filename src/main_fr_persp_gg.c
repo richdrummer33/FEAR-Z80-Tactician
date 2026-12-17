@@ -1658,7 +1658,7 @@ static const uint8_t *ent_rec(uint16_t r){
 #define ENT_REST_LINES 60u    /* the rest job's lists from the compose */
 #define ENT_FIN_LINES 30u     /* a compose's list for A */
 #define ENT_RESTORE_LINES 24u /* A's cells out of the buffer */
-#define ENT_STARTB_LINES 20u  /* B's job set up after its patches */
+#define ENT_STARTB_LINES 12u  /* B's job set up after its patches (measured: 2 + a release, at most 11) */
 #define ENT_BCOPY_LINES 40u   /* B's list from A's, in motion */
 #define ENT_NAMES_LINES 64u   /* a half of one table's names queued */
 #define ENT_FLUSH_LINES 64u   /* one table's queued names out */
