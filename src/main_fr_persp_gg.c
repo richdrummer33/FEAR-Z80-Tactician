@@ -1698,6 +1698,7 @@ static const uint8_t *ent_rec(uint16_t r){
 #define ENT_REST_ITEM_LINES 44u
 #endif
 static uint8_t ent_bl;                    /* the blank's spare lines are the jobs' too */
+static uint8_t ent_tail;                 /* ent_work after the frame's other work */
 static uint8_t ent_room(uint8_t lines){
     uint8_t v=VDP_VCOUNT;
     if(ent_bl){
@@ -1706,8 +1707,11 @@ static uint8_t ent_room(uint8_t lines){
         uint8_t left=v<SHOW_LINE?(uint8_t)(SHOW_LINE-v):v>=0xD5u?(uint8_t)(0u-v+SHOW_LINE):v>=BLANK_LINE?(uint8_t)(0xDAu-v+0x2Bu+SHOW_LINE):0u;
         return (uint8_t)(left>(uint8_t)(ENT_SLACK+lines));
     }
-    if(g_dq==1u)lines+=ENT_DEC_ROOM;   /* the decode after the jobs: room to stop at its line */
-    else if(g_dq==2u)lines+=ENT_TAKE_ROOM;   /* the writer may take the view and start the next decode */
+    if(!ent_tail){                     /* the frame's last pass: nothing after it */
+        if(g_dq==1u)lines+=ENT_DEC_ROOM;   /* the decode after the jobs: room to stop at its line */
+        /* the writer may take the view and start the next decode: only after A's last cell */
+        else if(g_dq==2u&&!(ej==1u&&(uint8_t)(ej_k+1u)<ent_n[ej_la]))lines+=ENT_TAKE_ROOM;
+    }
     return (uint8_t)(on_window(v)&&v<(uint8_t)(g_dec_stop-ENT_SLACK-lines));
 }
 static uint8_t ent_fin_room(void){return ent_room((uint8_t)(10u+(w_n<<1)+(w_n>>2)));}
@@ -4196,7 +4200,7 @@ step_blank_done:
         g_fr_t[1]=VDP_VCOUNT;
         want_head=heading_now();
 #if FR_EN_TILES
-#ifdef FR_EN_TEST
+#ifdef FR_EN_TT
         g_ent_lt[4]=g_ent_lt[5]=g_ent_lt[6]=g_ent_lt[7]=0u;
 #endif
         /* a decoding view's enemy cells, first thing (a compose is ~100 lines):
@@ -4210,11 +4214,11 @@ step_blank_done:
 #if ENT_VIEW_FIRST
             if(stage==0u&&g_dq==2u){if(ent_wait<255u)++ent_wait;if(ent_wait>ENT_DEADLINE)ent_cut();}
 #endif
-#ifdef FR_EN_TEST
+#ifdef FR_EN_TT
             g_ent_lt[4]=ej;g_ent_lt[5]=VDP_VCOUNT;
 #endif
             if(stage==0u)ent_work((uint8_t)(phase?0u:1u));   /* else the writer's restore, patches first */
-#ifdef FR_EN_TEST
+#ifdef FR_EN_TT
             g_ent_lt[6]=VDP_VCOUNT;g_ent_lt[7]=ej;
 #endif
         }
@@ -4336,11 +4340,11 @@ step_blank_done:
             ent_start_rest(ta_node,ta_head);
             ENT_TT(6)
         }
-#ifdef FR_EN_TEST
+#ifdef FR_EN_TT
         {uint8_t t0=VDP_VCOUNT;g_ent_lt[0]=ej;g_ent_lt[1]=t0;
 #endif
         if(ent_room(0u))ent_work((uint8_t)(phase?0u:1u));   /* none after the decode's stop line */
-#ifdef FR_EN_TEST
+#ifdef FR_EN_TT
         g_ent_lt[2]=VDP_VCOUNT;g_ent_lt[3]=ej;
         ENT_TT(5)}
 #endif
@@ -4405,6 +4409,10 @@ work_done:
         /* The enemies take what the view leaves: they run only with time
          * left before the blank (the decode above had first call). */
         if(!en_early){g_en_tm[0]=VDP_VCOUNT;en_tasks();g_en_tm[1]=VDP_VCOUNT;}
+#endif
+#if FR_EN_TILES
+        /* the monster jobs again in what the decode and the AI left of the window */
+        if(stage==0u&&(ej||cj)){ent_tail=1u;if(ent_room(0u))ent_work((uint8_t)(phase?0u:1u));ent_tail=0u;}
 #endif
         g_fr_t[2]=VDP_VCOUNT;
         g_fr_vline=VDP_VCOUNT;
