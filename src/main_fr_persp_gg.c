@@ -202,23 +202,35 @@ void dec_run(void) __naked {
     __asm
     ld hl,(_g_dsrc)
     ld de,(_g_ddst)
-    exx                     ; B (shadow) counts ops to the next clock check
+    exx                     ; B (shadow) counts ops to the next check
     ld b,#1                 ; (interrupts are off: the shadow set is ours)
     exx
+    jr 00002$
 00001$:
-    ld a,e
-    cp #0xD0
-    jr nz,00002$
-    ld a,(_g_dend_hi)
-    cp d
-    jp z,00099$
-00002$:
     exx
     dec b
     exx
     jr nz,00005$
+00002$:
+    ; the check, every 8 ops (after each copy, and each op near the end):
+    ; the end of the view first, then the clock
+    ld a,#0xD0
+    sub e
+    ld c,a
+    ld a,(_g_dend_hi)
+    sbc a,d                 ; a:c = bytes left
+    ld a,#8
+    jr nz,00006$            ; 256 or more
+    ld a,c
+    or a
+    jp z,00099$             ; the view is done
+    cp #16                  ; 8 literals are 16 bytes: fewer left, check after each op
+    ld a,#8
+    jr nc,00006$
+    ld a,#1
+00006$:
     exx
-    ld b,#8                 ; the clock every 8 literals, and after each copy
+    ld b,a
     exx
     ld a,(_g_dec_mode)
     or a
@@ -233,30 +245,26 @@ void dec_run(void) __naked {
     jr 00005$
 00003$:
     in a,(0x7E)             ; display on: stop from line g_dec_stop (blank at 0xA8; a copy runs <= 6 lines)
-    exx
-    ld c,a                  ; (shadow C is free)
+    ld c,a
     ld a,(_g_dec_stop)
     cp c
-    exx
     jp c,00098$             ; stop < line
     jp z,00098$             ; stop = line
 00005$:
     ld a,(hl)
     inc hl
-    bit 7,a
-    jr nz,00010$
-    ; copy: 0TTLLLLL (up to 64 bytes: check the clock after it)
+    add a,a                 ; carry = bit 7, sign = bit 6
+    jr c,00010$
+    ; copy: 0TTLLLLL, here TTLLLLL0 (up to 64 bytes: check after it)
     exx
     ld b,#1
     exx
     push hl
     ld c,a
-    and #31
-    inc a
-    add a,a
-    ld b,a                  ; byte count
+    and #0x3E
+    add a,#2
+    ld b,a                  ; byte count, 2 (L + 1)
     ld a,c
-    rlca
     rlca
     rlca
     and #3
@@ -276,29 +284,21 @@ void dec_run(void) __naked {
     ld b,#0
     ldir
     pop hl
-    jr 00001$
+    jp 00001$
 00010$:
-    bit 6,a
-    jr nz,00020$
-    ; long literal: 10HHHHHH LLLLLLLL
-    and #0x3F
-    ld c,a
-    ld a,(hl)
-    inc hl
+    jp m,00020$
+    ; long literal: 10HHHHHH LLLLLLLL, here 0HHHHHH0
+    rrca
+    ldi                     ; the low byte (bc is free)
     ld (de),a
     inc de
-    ld a,c
-    ld (de),a
-    inc de
-    jr 00001$
+    jp 00001$
 00020$:
-    ; short literal: 11IIIIII
-    and #0x3F
+    ; short literal: 11IIIIII, here 1IIIIII0 = 0x80 + 2 I
     push hl
-    add a,a
-    ld l,a
-    ld h,#0
-    ld bc,#_g_short
+    ld c,a
+    ld b,#0
+    ld hl,#_g_short-0x80
     add hl,bc
     ldi
     ldi
