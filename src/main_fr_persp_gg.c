@@ -1609,6 +1609,9 @@ uint8_t ent_dirty=1u;                    /* the monsters changed: rebuild at res
 /* the job: 0 none; 1 a new view's A layout (from the buffer); 2 its B
  * layout (after the patches); 3 rebuild both tables at rest; 4 its names */
 static uint8_t ej,ej_k,ej_la=0xFFu,ej_lb=0xFFu,ej_buf,ej_nm,ej_ov,ej_rs,ej_bw,ej_np;
+/* the next view's compose, beside the writer's jobs: 0 none, 5 placing the
+ * monsters, 8 placed (waits for its buffer and for the writer's jobs) */
+static uint8_t cj,cj_buf;
 #ifdef FR_EN_TEST
 volatile uint8_t g_ent_cut;               /* test: views sent with their far monsters later */
 volatile uint16_t g_ent_built;           /* test: tiles built */
@@ -2484,13 +2487,15 @@ static void ent_abort(void){
     if(ej_la!=0xFFu&&ej_la!=ent_sh[0]&&ej_la!=ent_sh[1])ent_rel|=(uint8_t)(1u<<ej_la);
     if(ej_lb!=0xFFu&&ej_lb!=ent_sh[0]&&ej_lb!=ent_sh[1])ent_rel|=(uint8_t)(1u<<ej_lb);
     if(ej==3u||ej==4u||ej==6u||ej==7u)ent_dirty=1u;
-    ej=0u;ej_la=ej_lb=0xFFu;
+    ej=0u;ej_la=ej_lb=0xFFu;cj=0u;
 }
-/* a new view decoded into buffer buf: its A layout's cells */
+/* a new view decoding into buffer buf: its monsters placed (the compose),
+ * while the writer may still be on the last view (its jobs 1, 2 go on) */
 static void ent_start_a(uint8_t buf,uint16_t node,uint8_t head){
-    ent_abort();ent_release();
+    if(ej>=3u)ent_abort();               /* a rest job: the new view wins */
+    ent_release();
     ent_cbegin(node,head);
-    ej=5u;ej_buf=buf;ej_ov=0u;
+    cj=5u;cj_buf=buf;
 }
 static uint8_t ej_bnd[ENT_NB],ej_nb;
 /* The view first: a decoded view whose monsters are late goes out with the
@@ -2506,19 +2511,19 @@ static uint8_t ent_wait;
 #if ENT_VIEW_FIRST
 static void ent_cut(void){
     uint8_t k,b;
-    if(ej==5u){
+    if(cj==5u){
         if(!c_nb)return;                     /* not even the nearest yet */
         nm_l=w_e;nm_n=w_n;nm_map=ent_cmap;nm_on=0u;ent_mapw();
-        c_j=c_no;c_ph=0u;ej=8u;ent_dirty=1u;
+        c_j=c_no;c_ph=0u;cj=8u;ent_dirty=1u;
 #ifdef FR_EN_TEST
         ++g_ent_cut;
 #endif
         return;
     }
-    if(ej==1u&&!ej_ov&&ej_k<w_n){
+    if(ej==1u&&!ej_ov&&ej_k<ent_n[ej_la]){
         for(b=0u,k=0u;k<ej_nb&&ej_bnd[k]<=ej_k;++k)b=ej_bnd[k];
         if(!b)return;
-        w_n=b;ent_n[ej_la]=b;ent_dirty=1u;
+        ent_n[ej_la]=b;ent_dirty=1u;
 #ifdef FR_EN_TEST
         ++g_ent_cut;
 #endif
@@ -2528,7 +2533,7 @@ static void ent_cut(void){
 static void ent_finish_a(void){
     static uint8_t i,buf;
     static ent_e *e;
-    buf=ej_buf;
+    buf=cj_buf;cj=0u;
     ej_la=ent_free_list();
     ent_cpy(ent_l[ej_la],w_e,w_n);
     ent_n[ej_la]=w_n;
@@ -2864,11 +2869,11 @@ static void ent_work(uint8_t hidden){
         ej_bw=0u;ent_start_b();
     }
     ent_release();
-    if(ej==5u&&ent_cstep())ej=8u;
-    if(ej==8u&&(g_dq!=1u||ej_buf!=q_buf)&&ent_room(ENT_FIN_LINES))ent_finish_a();   /* its buffer decoded */
+    /* its buffer decoded, and the writer's jobs for the last view done */
+    if(cj==8u&&!ej&&(g_dq!=1u||cj_buf!=q_buf)&&ent_room(ENT_FIN_LINES))ent_finish_a();
     if(ej==6u&&ent_cstep()){ej=7u;return;}
     if(ej==7u&&ent_room(ENT_REST_LINES))ent_finish_rest();
-    while(ej&&ej<4u&&ej_k<w_n&&ent_room(ej==3u?ENT_REST_ITEM_LINES:ENT_TILE_LINES)){
+    while(ej&&ej<4u&&ej_k<ent_n[ej_la]&&ent_room(ej==3u?ENT_REST_ITEM_LINES:ENT_TILE_LINES)){
 #ifdef FR_EN_TEST
         v=VDP_VCOUNT;
 #endif
@@ -2914,10 +2919,10 @@ static void ent_work(uint8_t hidden){
         ej_ov=1u;
     }
 #endif
-    if((ej==1u||ej==2u)&&ej_k>=w_n&&!ej_ov){
+    if((ej==1u||ej==2u)&&ej_k>=ent_n[ej_la]&&!ej_ov){
         ent_overlay(ej_buf,ej==1u?ej_la:ej_lb,1u);ej_ov=1u;
     }
-    if(ej==3u&&ej_k>=w_n)ej=4u;
+    if(ej==3u&&ej_k>=ent_n[ej_la])ej=4u;
     if(ej==4u){
         uint8_t tq=(uint8_t)(ej_nm&1u),kq=tq?ej_lb:ej_la;
 #ifdef FR_EN_TEST
@@ -2931,6 +2936,11 @@ static void ent_work(uint8_t hidden){
             ej_nm|=(uint8_t)(1u<<tq);
         }
         if(ej_nm==3u){ej=0u;ej_la=ej_lb=0xFFu;}
+    }
+    /* the next view's compose: after the writer's jobs (they hold a view up) */
+    if(cj==5u&&ent_cstep()){
+        cj=8u;
+        if(!ej&&(g_dq!=1u||cj_buf!=q_buf)&&ent_room(ENT_FIN_LINES))ent_finish_a();
     }
 }
 #define ENT_A_READY() (ej==1u&&ej_ov)
@@ -3977,16 +3987,17 @@ step_blank_done:
          * the compose needs only the spot, so it runs beside the decode; the
          * cells' scenery is read once the decode is done */
         if(g_dq!=2u)ent_wait=0u;
-        if(stage==0u&&g_dq){
-            /* the decoded view waits for its monsters: they come first */
-            if(!((ej==1u||ej==5u||ej==8u)&&ej_buf==q_buf))ent_start_a(q_buf,q_node,q_head);
+        if(g_dq){
+            /* the decoding view's monsters: they come first, beside the
+             * writer's last view (a decoded view waits for them) */
+            if(!((ej==1u&&ej_buf==q_buf)||(cj&&cj_buf==q_buf)))ent_start_a(q_buf,q_node,q_head);
 #if ENT_VIEW_FIRST
-            if(g_dq==2u){if(ent_wait<255u)++ent_wait;if(ent_wait>ENT_DEADLINE)ent_cut();}
+            if(stage==0u&&g_dq==2u){if(ent_wait<255u)++ent_wait;if(ent_wait>ENT_DEADLINE)ent_cut();}
 #endif
 #ifdef FR_EN_TEST
             g_ent_lt[4]=ej;g_ent_lt[5]=VDP_VCOUNT;
 #endif
-            ent_work((uint8_t)(phase?0u:1u));
+            if(stage==0u)ent_work((uint8_t)(phase?0u:1u));   /* else the writer's restore, patches first */
 #ifdef FR_EN_TEST
             g_ent_lt[6]=VDP_VCOUNT;g_ent_lt[7]=ej;
 #endif
@@ -4098,9 +4109,9 @@ step_blank_done:
 #endif
 #if FR_EN_TILES
 #if FR_STEPS
-        if(!ej&&stage==0u&&!g_dq&&ent_dirty&&ta_node==tb_node&&ta_head==tb_head&&g_want==ta_node&&want_head==ta_head&&!st_k&&!g_step_req)
+        if(!ej&&!cj&&stage==0u&&!g_dq&&ent_dirty&&ta_node==tb_node&&ta_head==tb_head&&g_want==ta_node&&want_head==ta_head&&!st_k&&!g_step_req)
 #else
-        if(!ej&&stage==0u&&g_dq!=2u&&ent_dirty&&ta_node==tb_node&&ta_head==tb_head)
+        if(!ej&&!cj&&stage==0u&&g_dq!=2u&&ent_dirty&&ta_node==tb_node&&ta_head==tb_head)
 #endif
         {
 #ifdef FR_EN_TEST
