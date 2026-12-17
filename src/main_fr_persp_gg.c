@@ -1620,7 +1620,11 @@ volatile uint8_t g_ent_drop;             /* cells left out for want of a slot */
 #ifdef FR_EN_TEST
 volatile uint8_t g_ent_tt[16];
 volatile uint8_t g_ent_lt[8];      /* test: this frame: job and line before ent_work, after it */       /* test: most lines: scenery copy, set-up, blend, compose */
+#ifdef FR_EN_TT
 #define ENT_TT(k) {uint8_t t1=VDP_VCOUNT,d=(uint8_t)(t1-t0);if(t1>=t0&&t1<0xD0u&&d>g_ent_tt[k])g_ent_tt[k]=d;t0=t1;}
+#else
+#define ENT_TT(k) {(void)t0;}   /* the per-step timings: FR_EN_TT (code room) */
+#endif
 #else
 #define ENT_TT(k)
 #endif
@@ -2497,7 +2501,7 @@ static uint8_t ent_wait;
 #define ENT_DEADLINE 1u       /* frames a decoded view waits for all its monsters */
 #endif
 #ifndef ENT_VIEW_FIRST
-#define ENT_VIEW_FIRST 0      /* 1: the view first (needs code room: over 32 KiB with the test build) */
+#define ENT_VIEW_FIRST 1      /* 0: a decoded view waits for all its monsters */
 #endif
 #if ENT_VIEW_FIRST
 static void ent_cut(void){
