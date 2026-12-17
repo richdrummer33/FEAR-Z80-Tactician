@@ -11,6 +11,7 @@
 //   PROTON   proton-drive.exe [../FEAR-Z80-Tactician-tiles/proton-drive.exe]
 //   DRIVE    Drive folder ["/my-files/FEAR-Z80 tile enemies"]; NOUPLOAD=1 skips the upload
 //   SCALE    pixel scale of the videos [4]
+//   NOTES    a text file uploaded with the videos as TAG_notes.txt
 const fs = require('fs'), path = require('path'), { spawn, execFileSync } = require('child_process');
 const ROOT = path.resolve(__dirname, '../..');
 const EMU = process.env.EMU_DIR || path.join(ROOT, 'build/emu');
@@ -106,6 +107,8 @@ const SCENARIOS = [
   await b.close();
   fs.writeFileSync(path.join(OUT, `${tag}_scenarios.txt`), SCENARIOS.map(s => `${tag}_${s.name}.mp4: ${s.note}`).join('\r\n') + '\r\n');
   if (process.env.NOUPLOAD === '1') return;
+  // NOTES=file: the stage's notes go up with the videos, as TAG_notes.txt
+  if (process.env.NOTES) { const n = path.join(OUT, `${tag}_notes.txt`); fs.copyFileSync(process.env.NOTES, n); files.push(n); }
   const out = execFileSync(PROTON, ['fs', 'upload', '-f', 'create-new-revision', '-t', ...files, DRIVE], { encoding: 'utf8' });
   console.log(out.trim().split('\n').slice(-2).join('\n'));
 })().catch(e => { console.error(e); process.exit(1); });

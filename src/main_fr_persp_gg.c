@@ -1680,7 +1680,8 @@ static const uint8_t *ent_rec(uint16_t r){
 #define ENT_PLACE_LINES 16u   /* a monster placed for the projections' own view */
 #define ENT_DELTA_LINES 26u   /* the step between the two views, once a view */
 #define ENT_REST_LINES 60u    /* the rest job's lists from the compose */
-#define ENT_FIN_LINES 30u     /* a compose's list for A */
+/* a compose's list for A: its copy and scenery read (measured: 65 lines at 24 cells) */
+#define ENT_FIN_ROOM() ent_fin_room()
 #define ENT_RESTORE_LINES 24u /* A's cells out of the buffer */
 #define ENT_STARTB_LINES 12u  /* B's job set up after its patches (measured: 2 + a release, at most 11) */
 #define ENT_BCOPY_LINES 40u   /* B's list from A's, in motion */
@@ -1709,6 +1710,7 @@ static uint8_t ent_room(uint8_t lines){
     else if(g_dq==2u)lines+=ENT_TAKE_ROOM;   /* the writer may take the view and start the next decode */
     return (uint8_t)(on_window(v)&&v<(uint8_t)(g_dec_stop-ENT_SLACK-lines));
 }
+static uint8_t ent_fin_room(void){return ent_room((uint8_t)(10u+(w_n<<1)+(w_n>>2)));}
 /* asm helpers over a list (entries of 10 bytes: row col slot lev sw bank addr) */
 static const ent_e *nm_l;               /* the list */
 static uint8_t nm_n;                    /* its length */
@@ -2343,13 +2345,175 @@ static uint8_t ent_alloc(uint8_t list){
 #define ENT_SAME(a,b) ((a)->sw==(b)->sw&&(a)->addr==(b)->addr&&(a)->bank==(b)->bank&&(a)->lev==(b)->lev)
 /* list k's cell e, built or shared: a cell of list o with the same key
  * (o 0xFF none) gives its slot */
+/* The shown cells (asm, ent_lk): sh_op 0: sh_q = the cell table sh_t shows
+ * at sh_e's place, or 0; 1: sh_e takes sh_q's slot when sh_q shows the same
+ * (q may be 0); 2: both tables' cells at its place, table 0's first. "The
+ * same": bytes 3..9 (lev sw bank addr) equal. 1, 2: sh_r 1 if it took one,
+ * the slot referenced by the list of bit sh_bit too. 2 while moving: sh_r 0. */
+static ent_e *sh_e;
+static const ent_e *sh_q;
+static uint8_t sh_op,sh_t,sh_bit,sh_r;
+static void ent_lk(void) __naked {
+    __asm
+    push ix
+    ld ix,(_sh_e)
+    ld a,(_sh_op)
+    or a
+    jr nz,00001$
+    ld a,(_sh_t)
+    ld c,a
+    call 00020$
+    ld (_sh_q),hl
+    jr 00009$
+00001$:
+    dec a
+    jr nz,00002$
+    ld hl,(_sh_q)
+    call 00030$
+    jr 00008$
+00002$:
+#if FR_NB_MOVE
+    ld a,(_nb_keys)         ; moving, every cell is new (1 shared in 270): no lookup
+    and #0x0F
+    jr nz,00008$
+#endif
+    ld c,#0
+    call 00020$
+    call 00030$
+    jr z,00007$
+    ld c,#1
+    call 00020$
+    call 00030$
+00008$:
+    ld a,#0
+    jr nz,00006$
+00007$:
+    ld a,#1
+00006$:
+    ld (_sh_r),a
+00009$:
+    pop ix
+    ret
+00020$:                     ; c = table: hl = its cell at ix's place, or 0
+    ld l,0 (ix)
+    ld h,#0
+    add hl,hl
+    add hl,hl
+    ld d,h
+    ld e,l
+    add hl,hl
+    add hl,hl
+    add hl,de               ; row*20
+    ld e,1 (ix)
+    ld d,#0
+    add hl,de
+    ld de,#_ent_map
+    add hl,de
+    ld a,c
+    or a
+    jr z,00021$
+    ld de,#360
+    add hl,de
+00021$:
+    ld a,(hl)
+    or a
+    jr nz,00022$
+    ld h,a
+    ld l,a
+    ret
+00022$:
+    dec a
+    ld b,a
+    add a,a
+    add a,a
+    add a,b
+    add a,a                 ; index*10
+    ld e,a
+    ld d,#0
+    ld hl,#_ent_sh
+    ld b,#0
+    add hl,bc
+    ld a,(hl)               ; the shown list
+    ld h,a
+    ld l,#0
+    add a,a
+    add a,a
+    add a,a
+    add a,a
+    ld c,a
+    or a
+    sbc hl,bc               ; list*240
+    add hl,de
+    ld de,#_ent_l
+    add hl,de
+    ret
+00030$:                     ; hl = q or 0: Z if ix takes its slot
+    ld a,h
+    or l
+    jr nz,00031$
+    inc a
+    ret
+00031$:
+    inc hl
+    inc hl
+    ld a,(hl)               ; q slot
+    cp #0xFF
+    jr nz,00032$
+    or a
+    ret
+00032$:
+    ld b,a
+    inc hl
+    ld a,(hl)
+    cp 3 (ix)
+    ret nz
+    inc hl
+    ld a,(hl)
+    cp 4 (ix)
+    ret nz
+    inc hl
+    ld a,(hl)
+    cp 5 (ix)
+    ret nz
+    inc hl
+    ld a,(hl)
+    cp 6 (ix)
+    ret nz
+    inc hl
+    ld a,(hl)
+    cp 7 (ix)
+    ret nz
+    inc hl
+    ld a,(hl)
+    cp 8 (ix)
+    ret nz
+    inc hl
+    ld a,(hl)
+    cp 9 (ix)
+    ret nz
+    ld 2 (ix),b             ; the same: its slot, this list's too
+    ld hl,#_ent_ref
+    ld c,b
+    ld b,#0
+    add hl,bc
+    ld a,(_sh_bit)
+    or (hl)
+    ld (hl),a
+    xor a
+    ret
+    __endasm;
+}
 /* list k's cell e takes q's slot when q shows the same (q may be 0) */
 static uint8_t ent_share(uint8_t k,ent_e *e,const ent_e *q){
-    if(q&&q->slot!=0xFFu&&ENT_SAME(q,e)){e->slot=q->slot;ent_ref[q->slot]|=(uint8_t)(1u<<k);return 1u;}
-    return 0u;
+    sh_e=e;sh_q=q;sh_bit=(uint8_t)(1u<<k);sh_op=1u;ent_lk();return sh_r;
 }
+static void ent_new(uint8_t k,ent_e *e);
 static void ent_fill(uint8_t k,ent_e *e,const ent_e *q1,const ent_e *q2){
     if(ent_share(k,e,q1)||ent_share(k,e,q2))return;
+    ent_new(k,e);
+}
+/* a cell no shown cell gives: a slot and its tile */
+static void ent_new(uint8_t k,ent_e *e){
     e->slot=ent_alloc(k);
     if(e->slot!=0xFFu){
         ent_sword[e->slot]=(uint16_t)(fr_ent_slot[e->slot]|(e->sw&0x0800u));   /* the scenery's palette */
@@ -2361,8 +2525,7 @@ static void ent_fill(uint8_t k,ent_e *e,const ent_e *q1,const ent_e *q2){
 }
 /* the shown entry of table t at e's cell, or 0 */
 static const ent_e *ent_at(uint8_t t,const ent_e *e){
-    uint8_t j=ent_map[t][ENT_CELL(e)];
-    return j?ent_l[ent_sh[t]]+(uint8_t)(j-1u):(const ent_e *)0;
+    sh_e=(ent_e *)e;sh_t=t;sh_op=0u;ent_lk();return sh_q;
 }
 static void ent_map_set(uint8_t t,uint8_t on){
     nm_l=ent_l[ent_sh[t]];nm_n=ent_n[ent_sh[t]];nm_map=ent_map[t];nm_on=on;
@@ -2903,7 +3066,7 @@ static void ent_work(uint8_t hidden){
     }
     ent_release();
     /* its buffer decoded, and the writer's jobs for the last view done */
-    if(cj==8u&&!ej&&(g_dq!=1u||cj_buf!=q_buf)&&ent_room(ENT_FIN_LINES))ent_finish_a();
+    if(cj==8u&&!ej&&(g_dq!=1u||cj_buf!=q_buf)&&ENT_FIN_ROOM())ent_finish_a();
     if(ej==6u&&ent_cstep()){ej=7u;return;}
     if(ej==7u&&ent_room(ENT_REST_LINES))ent_finish_rest();
     while(ej&&ej<4u&&ej_k<ent_n[ej_la]&&ent_room(ej==3u?ENT_REST_ITEM_LINES:ENT_TILE_LINES)){
@@ -2912,8 +3075,9 @@ static void ent_work(uint8_t hidden){
 #endif
         if(ej==1u){
             /* the shown tables' cell, when it is this very blend: kept */
-            ent_e *a=ent_l[ej_la]+ej_k;
-            ent_fill(ej_la,a,ent_at(0u,a),ent_at(1u,a));
+            sh_e=ent_l[ej_la]+ej_k;sh_bit=(uint8_t)(1u<<ej_la);
+            sh_op=2u;ent_lk();
+            if(!sh_r)ent_new(ej_la,sh_e);
         }
         else if(ej==2u){
             if(ent_l[ej_la][ej_k].lev&0x80u)ent_l[ej_lb][ej_k].slot=0xFFu;   /* A only */
@@ -2973,7 +3137,7 @@ static void ent_work(uint8_t hidden){
     /* the next view's compose: after the writer's jobs (they hold a view up) */
     if(cj==5u&&ent_cstep()){
         cj=8u;
-        if(!ej&&(g_dq!=1u||cj_buf!=q_buf)&&ent_room(ENT_FIN_LINES))ent_finish_a();
+        if(!ej&&(g_dq!=1u||cj_buf!=q_buf)&&ENT_FIN_ROOM())ent_finish_a();
     }
 }
 #define ENT_A_READY() (ej==1u&&ej_ov)
