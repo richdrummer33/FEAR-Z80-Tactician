@@ -198,76 +198,271 @@ uint8_t g_wbuf_hi=0xD8u;   /* fr_write / fr_patch buffer, high byte */
  * the next view decodes into one while the other goes out to VRAM. */
 #define BUF0 0xD8u
 #define BUF1 0xDBu
+/* The short-literal words and the copy distances, in one RAM page so that the
+ * decoder reaches them with B fixed: 0xD780.. the 64 words, 0xD77C.. the 4
+ * distances (dec_tables, at boot). */
+#define DTAB 0xD700u
+static void dec_tables(void){
+    memcpy((void *)(DTAB+0x80u),g_short,128u);
+    memcpy((void *)(DTAB+0x7Cu),g_backtab,4u);
+}
+/* Eight literals in a row run straight through eight copies of the op
+ * dispatch; a copy op, or the eighth literal, goes back to the checks (the
+ * end of the view, the clock). E < 0xC0 always leaves 16 bytes or more, what
+ * eight literals write; nearer the end it is one op a check. */
 void dec_run(void) __naked {
     __asm
     ld hl,(_g_dsrc)
     ld de,(_g_ddst)
-    exx                     ; B (shadow) counts ops to the next clock check
-    ld b,#1                 ; (interrupts are off: the shadow set is ours)
-    exx
+    ld b,#0xD7              ; DTAB
 00001$:
     ld a,e
-    cp #0xD0
-    jr nz,00002$
+    cp #0xC0
+    jr c,00002$
     ld a,(_g_dend_hi)
     cp d
-    jp z,00099$
+    jr nz,00002$
+    ld a,e
+    cp #0xD0
+    jp z,00099$             ; the view is done
+    jp 00037$               ; the last 16 bytes: one op, then look again
 00002$:
-    exx
-    dec b
-    exx
-    jr nz,00005$
-    exx
-    ld b,#8                 ; the clock every 8 literals, and after each copy
-    exx
     ld a,(_g_dec_mode)
     or a
     jr z,00003$
     dec a
-    jr nz,00005$
+    jr nz,00030$
     in a,(0x7E)             ; blank: stop once lines 0x0C..0x9F come round
     cp #0x0C
-    jr c,00005$
+    jr c,00030$
     cp #0xA0
-    jr c,00098$
-    jr 00005$
+    jp c,00098$
+    jr 00030$
 00003$:
     in a,(0x7E)             ; display on: stop from line g_dec_stop (blank at 0xA8; a copy runs <= 6 lines)
-    exx
-    ld c,a                  ; (shadow C is free)
+    ld c,a
     ld a,(_g_dec_stop)
     cp c
-    exx
     jp c,00098$             ; stop < line
     jp z,00098$             ; stop = line
-00005$:
+00030$:
     ld a,(hl)
     inc hl
-    bit 7,a
-    jr nz,00010$
-    ; copy: 0TTLLLLL (up to 64 bytes: check the clock after it)
-    exx
-    ld b,#1
-    exx
-    push hl
+    add a,a                 ; carry = bit 7, sign = bit 6
+    jp nc,00010$
+    jp p,00040$
+    ld c,a                  ; short literal: 0x80 + 2 I, the word's place in the page
+    ld a,(bc)
+    ld (de),a
+    inc de
+    inc c
+    ld a,(bc)
+    ld (de),a
+    inc de
+00031$:
+    ld a,(hl)
+    inc hl
+    add a,a                 ; carry = bit 7, sign = bit 6
+    jp nc,00010$
+    jp p,00041$
+    ld c,a                  ; short literal: 0x80 + 2 I, the word's place in the page
+    ld a,(bc)
+    ld (de),a
+    inc de
+    inc c
+    ld a,(bc)
+    ld (de),a
+    inc de
+00032$:
+    ld a,(hl)
+    inc hl
+    add a,a                 ; carry = bit 7, sign = bit 6
+    jp nc,00010$
+    jp p,00042$
+    ld c,a                  ; short literal: 0x80 + 2 I, the word's place in the page
+    ld a,(bc)
+    ld (de),a
+    inc de
+    inc c
+    ld a,(bc)
+    ld (de),a
+    inc de
+00033$:
+    ld a,(hl)
+    inc hl
+    add a,a                 ; carry = bit 7, sign = bit 6
+    jp nc,00010$
+    jp p,00043$
+    ld c,a                  ; short literal: 0x80 + 2 I, the word's place in the page
+    ld a,(bc)
+    ld (de),a
+    inc de
+    inc c
+    ld a,(bc)
+    ld (de),a
+    inc de
+00034$:
+    ld a,(hl)
+    inc hl
+    add a,a                 ; carry = bit 7, sign = bit 6
+    jp nc,00010$
+    jp p,00044$
+    ld c,a                  ; short literal: 0x80 + 2 I, the word's place in the page
+    ld a,(bc)
+    ld (de),a
+    inc de
+    inc c
+    ld a,(bc)
+    ld (de),a
+    inc de
+00035$:
+    ld a,(hl)
+    inc hl
+    add a,a                 ; carry = bit 7, sign = bit 6
+    jp nc,00010$
+    jp p,00045$
+    ld c,a                  ; short literal: 0x80 + 2 I, the word's place in the page
+    ld a,(bc)
+    ld (de),a
+    inc de
+    inc c
+    ld a,(bc)
+    ld (de),a
+    inc de
+00036$:
+    ld a,(hl)
+    inc hl
+    add a,a                 ; carry = bit 7, sign = bit 6
+    jp nc,00010$
+    jp p,00046$
+    ld c,a                  ; short literal: 0x80 + 2 I, the word's place in the page
+    ld a,(bc)
+    ld (de),a
+    inc de
+    inc c
+    ld a,(bc)
+    ld (de),a
+    inc de
+00037$:
+    ld a,(hl)
+    inc hl
+    add a,a                 ; carry = bit 7, sign = bit 6
+    jp nc,00010$
+    jp p,00047$
+    ld c,a                  ; short literal: 0x80 + 2 I, the word's place in the page
+    ld a,(bc)
+    ld (de),a
+    inc de
+    inc c
+    ld a,(bc)
+    ld (de),a
+    inc de
+    jp 00001$
+00040$:                     ; long literal: 10HHHHHH LLLLLLLL, here 0HHHHHH0
+    rrca
     ld c,a
-    and #31
-    inc a
-    add a,a
-    ld b,a                  ; byte count
+    ld a,(hl)
+    inc hl
+    ld (de),a
+    inc de
     ld a,c
-    rlca
+    ld (de),a
+    inc de
+    jp 00031$
+00041$:                     ; long literal: 10HHHHHH LLLLLLLL, here 0HHHHHH0
+    rrca
+    ld c,a
+    ld a,(hl)
+    inc hl
+    ld (de),a
+    inc de
+    ld a,c
+    ld (de),a
+    inc de
+    jp 00032$
+00042$:                     ; long literal: 10HHHHHH LLLLLLLL, here 0HHHHHH0
+    rrca
+    ld c,a
+    ld a,(hl)
+    inc hl
+    ld (de),a
+    inc de
+    ld a,c
+    ld (de),a
+    inc de
+    jp 00033$
+00043$:                     ; long literal: 10HHHHHH LLLLLLLL, here 0HHHHHH0
+    rrca
+    ld c,a
+    ld a,(hl)
+    inc hl
+    ld (de),a
+    inc de
+    ld a,c
+    ld (de),a
+    inc de
+    jp 00034$
+00044$:                     ; long literal: 10HHHHHH LLLLLLLL, here 0HHHHHH0
+    rrca
+    ld c,a
+    ld a,(hl)
+    inc hl
+    ld (de),a
+    inc de
+    ld a,c
+    ld (de),a
+    inc de
+    jp 00035$
+00045$:                     ; long literal: 10HHHHHH LLLLLLLL, here 0HHHHHH0
+    rrca
+    ld c,a
+    ld a,(hl)
+    inc hl
+    ld (de),a
+    inc de
+    ld a,c
+    ld (de),a
+    inc de
+    jp 00036$
+00046$:                     ; long literal: 10HHHHHH LLLLLLLL, here 0HHHHHH0
+    rrca
+    ld c,a
+    ld a,(hl)
+    inc hl
+    ld (de),a
+    inc de
+    ld a,c
+    ld (de),a
+    inc de
+    jp 00037$
+00047$:                     ; long literal: 10HHHHHH LLLLLLLL, here 0HHHHHH0
+    rrca
+    ld c,a
+    ld a,(hl)
+    inc hl
+    ld (de),a
+    inc de
+    ld a,c
+    ld (de),a
+    inc de
+    jp 00001$
+00010$:
+    ; copy: 0TTLLLLL, here TTLLLLL0: L + 1 words from distance TT back
+    push hl
+    ld l,a
     rlca
     rlca
     and #3
-    ld hl,#_g_backtab
-    add a,l
-    ld l,a
-    adc a,h
-    sub l
-    ld h,a
+    or #0x7C
+    ld c,a
+    ld a,(bc)
+    ld c,a                  ; the distance
+    ld a,l
+    and #0x3E
+    add a,#2
+    ld b,a                  ; bytes
     ld a,e
-    sub (hl)
+    sub c
     ld l,a
     ld a,d
     sbc a,#0
@@ -275,33 +470,7 @@ void dec_run(void) __naked {
     ld c,b
     ld b,#0
     ldir
-    pop hl
-    jr 00001$
-00010$:
-    bit 6,a
-    jr nz,00020$
-    ; long literal: 10HHHHHH LLLLLLLL
-    and #0x3F
-    ld c,a
-    ld a,(hl)
-    inc hl
-    ld (de),a
-    inc de
-    ld a,c
-    ld (de),a
-    inc de
-    jr 00001$
-00020$:
-    ; short literal: 11IIIIII
-    and #0x3F
-    push hl
-    add a,a
-    ld l,a
-    ld h,#0
-    ld bc,#_g_short
-    add hl,bc
-    ldi
-    ldi
+    ld b,#0xD7
     pop hl
     jp 00001$
 00098$:
@@ -2628,6 +2797,7 @@ void main(void){
 #endif
     disable_interrupts();
     if(!ggx_ok())error_screen();
+    dec_tables();
     set_bkg_palette(0u,2u,(const palette_color_t *)g_cram);
     vram_addr(0x3F00u);VDP_DATA=0xD0u;
     /* the fixed tile set, once */

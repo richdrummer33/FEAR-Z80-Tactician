@@ -50,6 +50,18 @@ def render(o, mb, src, work):
     print("done: %d of %d views match the finished bake's pixels" % (same, len(ids) * hd), flush=True)
 
 
+def floor_cells(depth, hd):
+    """(spots, headings, 360) bool: the cells that show floor. depth: pack_enemy's
+    table, the distance / 8 to the first wall along 256 directions at eye height."""
+    x = np.arange(20) * 8 + 4 - 80
+    a = np.arctan2(x, 80)
+    k = (np.arange(hd)[:, None] * (256 // hd) + np.round(a / (2 * np.pi) * 256).astype(int)) % 256
+    z = (depth[:, k].astype(np.float32) * 8 + 4) * np.cos(a)         # spots, headings, 20: along the view
+    v = np.arange(18) * 8 + 4 - 72
+    zf = np.where(v > 0, 80 * 41 / np.maximum(v, 1), 1e9)            # the floor's distance on each row
+    return (zf[None, None, :, None] < z[:, :, None, :]).reshape(len(depth), hd, 360)
+
+
 def fit(o, mb, src, work):
     import torch
     dev = torch.device("cuda")
@@ -81,6 +93,7 @@ def fit(o, mb, src, work):
     cand = [torch.from_numpy(f.cand).to(dev) for f in fitters]
     K = [f.K for f in fitters]
     lams = [float(v) for v in o.lam.split(",")]
+    FL = floor_cells(np.load(o.depth, mmap_mode="r")[ids], hd) if o.lam_floor else None
     rep = {l: np.zeros(6) for l in [0.] + lams}
     outA = {l: np.empty((n, hd, 360), np.uint16) for l in lams}
     outB = {l: np.empty((n, hd, 360), np.uint16) for l in lams}
@@ -132,8 +145,12 @@ def fit(o, mb, src, work):
                                                   torch.quantile((e.mean(1) - e0.mean(1)), .99))]) / len(hs)
         measure(0., A0, B0, e0)
         A, B, e = A0.clone(), B0.clone(), e0.clone()
+        fl = torch.from_numpy(FL[:, h]).to(dev) if o.lam_floor else None
         mu = torch.full((n, 1), .05, device=dev)    # a view's price of a B patch, raised until max_b fit
         for l in sorted(lams):              # each step starts from the last one's answer
+            lc = torch.full((n, 360), l, device=dev)
+            if fl is not None:
+                lc = torch.where(fl, min(l, o.lam_floor), lc)
             for sweep in range(o.sweeps):
                 for c in range(4):
                     for k, gs in groups:
@@ -146,7 +163,7 @@ def fit(o, mb, src, work):
 
                         def cost(wa, wb, er):
                             q = (wa * 65536 + wb)[:, None]
-                            return er + mu[sel] * (wa != wb) + l * ((key != q) * w[..., None]).sum(1)
+                            return er + mu[sel] * (wa != wb) + lc[sel] * ((key != q) * w[..., None]).sum(1)
                         best = cost(A[sel], B[sel], e[sel]); bA, bB, be = A[sel].clone(), B[sel].clone(), e[sel].clone()
                         for wa, wb, er in [(A0[sel], B0[sel], e0[sel]), (S[sel], S[sel], eS[sel]), (A[sel], A[sel], None)] + [(PA[:, j], PB[:, j], None) for j in range(8)]:
                             if er is None:
@@ -195,6 +212,8 @@ def main():
     p.add_argument("mode", choices=["render", "fit"])
     p.add_argument("--from", dest="src", required=True); p.add_argument("--work", required=True)
     p.add_argument("--box", default=""); p.add_argument("--lam", default="0.1,0.3,1"); p.add_argument("--out", default="")
+    p.add_argument("--lam-floor", type=float, default=0, help="fit: the most lam a floor cell gets (needs --depth)")
+    p.add_argument("--depth", default="", help="depth.npy of a pack with monsters")
     p.add_argument("--every", type=int, default=1, help="fit: measure every Nth heading only")
     p.add_argument("--sweeps", type=int, default=10); p.add_argument("--max-b", type=int, default=64)
     p.add_argument("--cfg", default=str(HERE / "scenes/e1m1_route12.json")); p.add_argument("--soup", default="")
