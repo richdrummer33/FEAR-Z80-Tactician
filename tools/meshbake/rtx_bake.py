@@ -205,13 +205,15 @@ def bake(o, mb, wsl, soup,cfg,out,seed,cart,spots,nodes,lat,c):
     return True
 
 REDO_FILES=('nodes.txt','lattice.json','map.png','palettes.json','vocab.npy','vocab.json','layouts.npy','layouts_b.npy',
-            'bake_stats.npy','view_hash.npy','bake_progress.json')
+            'bake_stats.npy','view_hash.npy','bake_progress.json','areas.npz','areas.json','areas.png')
 
 def redo(o,mb,wsl):
     """A finished bake (--from) again with a new player shadow: only the spots that
     can see the shadow are traced again (TorchTracer.pshadow_reach, exact: the
     rest render the same), and of their views only those whose pixels changed
-    are fitted again. --from is copied to --out first and left as it is."""
+    are fitted again. --redo-box X0,Y0,X1,Y1 instead traces the spots in that
+    box (a lighting change in one part of the map). --from is copied to --out
+    first and left as it is."""
     import numpy as np
     require(o.src,'redo needs --from, the finished bake to start from')
     src=Path(o.src).resolve(); cfg=Path(o.cfg or HERE/'scenes'/SCENES[o.scene][1]).resolve()
@@ -228,10 +230,15 @@ def redo(o,mb,wsl):
         for f in REDO_FILES:
             if (src/f).is_file(): copy_atomic(src/f,out/f)
         nodes,lat,c=validate_nodes(mb,cfg,out)
-        stage('Which spots can see the player shadow')
-        t=mb.torch_tracer(str(soup),c,(),'optix')
-        require(t.ps is not None,'the scene has no -pshadow')
-        only=np.nonzero(t.pshadow_reach(np.array(nodes)[:,1:]))[0].tolist()
+        if o.redo_box:
+            x0,y0,x1,y1=[float(v) for v in o.redo_box.split(',')]
+            p=np.array(nodes)[:,1:3]
+            only=np.nonzero((p[:,0]>=x0)&(p[:,0]<=x1)&(p[:,1]>=y0)&(p[:,1]<=y1))[0].tolist()
+        else:
+            stage('Which spots can see the player shadow')
+            t=mb.torch_tracer(str(soup),c,(),'optix')
+            require(t.ps is not None,'the scene has no -pshadow')
+            only=np.nonzero(t.pshadow_reach(np.array(nodes)[:,1:]))[0].tolist()
         start=lat['start_node']
         if start not in only: only.append(start)
         atomic_json(out/'redo_spots.json',{'spots':only})
@@ -239,7 +246,7 @@ def redo(o,mb,wsl):
     require(json.loads(mark.read_text())['cfg']==digest(cfg),'The scene changed since this redo began; use a new --out')
     nodes,lat,c=validate_nodes(mb,cfg,out)
     only=json.loads((out/'redo_spots.json').read_text())['spots']
-    print(f'Redo: {len(only):,} of {len(nodes):,} spots can see the shadow',flush=True)
+    print(f'Redo: {len(only):,} of {len(nodes):,} spots',flush=True)
     stage('OptiX re-bake of those spots')
     hd=c['headings']; start=lat['start_node']*hd
     ok=mb.rebake(NS(soup=str(soup),cfg=str(cfg),out=str(out),tracer='optix',device=o.tilefit,gain=.05,max_b=o.max_b,batch=o.batch,only=only,limit=o.limit))
@@ -272,6 +279,7 @@ def pack(o,mb,wsl,cfg,out,cart,nodes,lat,c):
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('mode',nargs='?',choices=['ab','bake','pack','smoke','redo'],default='ab')
+    ap.add_argument('--redo-box',default='',help='redo: X0,Y0,X1,Y1, the spots to trace again (default: those that see the player shadow)')
     ap.add_argument('--from',dest='src',help='redo: the finished bake to start from (copied to --out; it stays as it is)')
     ap.add_argument('--scene',choices=SCENES,default='route12'); ap.add_argument('--soup'); ap.add_argument('--cfg'); ap.add_argument('--out'); ap.add_argument('--seed')
     ap.add_argument('--wsl-distro',default=''); ap.add_argument('--wsl-repo',default=os.getenv('FEAR_WSL_REPO',''))

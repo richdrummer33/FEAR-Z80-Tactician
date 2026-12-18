@@ -35,6 +35,9 @@ GPU only (the C tracer ignores them):
   -sunsoft DEG,N       (C tracer: the light cache's soft sun shadows)
   -shaftphase A,B,P    shafts' brightness by angle to the sun: A + B cos^P
                        (default 0.35,0.65,3: bright looking into the sun)
+  -shaftzone X0,Y0,X1,Y1,F[;...]   shafts in that world box times F (one dark
+                       room's shafts dimmed, the rest kept); the C tracer
+                       skips it
   -pshadow FILE,K,SOFT,STRIDE,EYE   the player's shadow: a Doom player sprite
                        (FILE from player_sprites.py) stands at the camera, feet
                        EYE below it, the head's upper middle at the eye, turned
@@ -74,7 +77,8 @@ def parse_args(args):
          "fogsky": 0, "linfog": [0.0, 0.0, 0.0], "linfogcol": [0.62, 0.50, 0.38], "mip": None,
          "camlight": [0.0, 1.0, 0], "tone": [0.0, 1.0], "lcache": 0.0,
          "suncore": None, "bloom": None, "shaft": None, "suntint": None, "sunpath": None,
-         "shaftphase": [0.35, 0.65, 3.0], "pshadow": None, "poison": None, "lamp": None, "mirror": None}
+         "shaftphase": [0.35, 0.65, 3.0], "pshadow": None, "poison": None, "lamp": None, "mirror": None,
+         "shaftzone": []}
     fl = lambda v: [float(x) for x in v.split(",")]
     i = 0
     while i < len(args):
@@ -103,6 +107,8 @@ def parse_args(args):
             a = v.split(","); o[k] = [a[0]] + [float(x) for x in a[1:]]
         elif k in ("poison", "lamp", "mirror"):
             a = v.split(","); o[k] = [[int(m) for m in a[0].split(":")]] + [float(x) for x in a[1:]]
+        elif k == "shaftzone":                   # X0,Y0,X1,Y1,F[;...]: shafts in the box times F
+            o[k] = [fl(z) for z in v.split(";")]
         # -ao -sunrange -lcfocus -w -h -planar -headings: C side / fixed here
     return o
 
@@ -266,6 +272,9 @@ class TorchTracer:
     def _sunpart(self, args, light=True, shaft=True):
         """The C tracer's light cache and shaft grid for these trace args."""
         o = parse_args(args)
+        args = list(args)
+        if "-shaftzone" in args:                 # GPU side only: the C tracer doesn't know it
+            i = args.index("-shaftzone"); del args[i:i + 2]
         lcn = lco = lcd = sh = None
         with tempfile.TemporaryDirectory() as td:
             nodes = os.path.join(td, "n.txt")
@@ -281,6 +290,14 @@ class TorchTracer:
                                       stderr=self.c_stderr)
                 s = o["shaft"]
                 sh = read_shaft(sf, self.dev, int(s[8]) if len(s) > 8 else 1)
+                if o["shaftzone"]:
+                    g, lo, hi = sh
+                    nz, ny, nx = g.shape[2:]
+                    xs = lo[0] + (hi[0] - lo[0]) * torch.arange(nx, device=g.device) / max(nx - 1, 1)
+                    ys = lo[1] + (hi[1] - lo[1]) * torch.arange(ny, device=g.device) / max(ny - 1, 1)
+                    for x0, y0, x1, y1, f in o["shaftzone"]:
+                        m = ((ys >= y0) & (ys <= y1))[:, None] & ((xs >= x0) & (xs <= x1))[None, :]
+                        g[0, 0][:, m] *= f
         return lcn, lco, lcd, sh
 
     def relight(self, trace_args, light=True, shaft=True):

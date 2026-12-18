@@ -589,6 +589,7 @@ static int16_t ease(int16_t v,int8_t dir,int16_t vmax,int16_t acc){
     if(v<t){v+=acc;if(v>t)v=t;}else if(v>t){v-=acc;if(v<t)v=t;}
     return v;
 }
+
 static int16_t round_hi(int32_t v){
     int16_t r=(int16_t)(v>>16);           /* byte moves, no 32-bit add */
     if((uint16_t)v&0x8000u)++r;
@@ -630,11 +631,12 @@ static uint8_t g_start_hold;         /* frames START has been held */
 volatile uint8_t g_tp;
 volatile int32_t g_tp_x,g_tp_y;
 volatile uint16_t g_tp_yaw;
+static uint8_t g_tp_free;           /* a teleport's new heading isn't on screen yet: no turn clamp */
 static void tp_apply(void){
     uint16_t gx=(uint16_t)((g_tp_x+0x8000)>>16),gy=(uint16_t)((g_tp_y+0x8000)>>16),n=node_at(gx,gy);
     g_tp=0u;
     if(n==NONE)return;
-    g_px=g_tp_x;g_py=g_tp_y;g_gx=gx;g_gy=gy;g_want=n;g_yaw=(uint16_t)(g_tp_yaw<<7);
+    g_px=g_tp_x;g_py=g_tp_y;g_gx=gx;g_gy=gy;g_want=n;g_yaw=(uint16_t)(g_tp_yaw<<7);g_tp_free=1u;
 #if FR_MOMENTUM
     g_mx=g_my=0;
 #endif
@@ -666,6 +668,121 @@ static void move(uint8_t keys){
 #else
     if(!(keys&(J_UP|J_DOWN|J_LEFT|J_RIGHT|J_A|J_B))&&!g_vf&&!g_vs&&!g_vw)return;
 #endif
+#if FR_MOMENTUM
+    {
+    /* Momentum, tuned for the Z80 (the plain C took ~31 lines a frame):
+     * - the thrust vector is kept until the speeds or the heading change
+     *   (walking straight: no multiplies, no sine reads);
+     * - the turn limit is checked only while turning;
+     * - positions are summed in statics, which SDCC reaches by address
+     *   (locals sit behind IX, at ~19 cycles a byte);
+     * - while the player stays in the same cell (seven frames in eight at
+     *   a walk) the walk test is two compares. */
+    static int8_t mt_f=0,mt_s=0;
+    static uint16_t mt_yaw=0x0001u;     /* never a yaw & 0xFF80 */
+    static int16_t mt_ax,mt_ay;
+    static int32_t mv_x,mv_y;
+    int16_t rx,ry;
+    uint16_t gx,gy,n,st;
+    int8_t tf,ts;
+    {
+        /* each speed eases toward what the keys want; ease() only when it
+         * isn't there yet (held at full speed or at rest: most frames) */
+        int16_t t;
+        t=(keys&J_UP)?fmax:(keys&J_DOWN)?-fmax:0;
+        if(g_vf!=t)g_vf=ease(g_vf,t>0?1:t<0?-1:0,fmax,FR_FWD_TACC);
+        t=(keys&J_A)?smax:(keys&J_B)?-smax:0;
+        if(g_vs!=t)g_vs=ease(g_vs,t>0?1:t<0?-1:0,smax,FR_STRAFE_TACC);
+        t=(keys&J_RIGHT)?tmax:(keys&J_LEFT)?-tmax:0;
+        if(g_vw!=t)g_vw=ease(g_vw,t>0?1:t<0?-1:0,tmax,FR_TURN_RACC);
+    }
+    tf=(int8_t)g_vf;ts=(int8_t)g_vs;     /* speeds fit a signed byte (92 sprinting) */
+    if(g_vw
+#ifdef FR_EN_TEST
+       ||g_tp_free
+#endif
+      ){
+        /* Never turn past what the scroll can show from the baked heading
+         * on screen (+-8 steps): while a new heading's view is on its way
+         * the turn waits for it, instead of the picture lagging and then
+         * jumping. Not turning, the yaw stays put and the heading on screen
+         * only moves toward it. */
+        uint16_t base;
+        int16_t d;
+        g_yaw+=(uint16_t)g_vw;
+        base=(uint16_t)g_fr_head<<FR_HEADING_SHIFT;
+        d=(int16_t)((((g_yaw>>7)&511u)-base)&511u);
+        if(d>=256)d-=512;
+#ifdef FR_EN_TEST
+        if(g_tp_free){if(d<=8&&d>=-8)g_tp_free=0u;d=0;}
+#endif
+        if(d>8)g_yaw=(uint16_t)(((base+8u)&511u)<<7);
+        else if(d<-8)g_yaw=(uint16_t)(((base-8u)&511u)<<7);
+    }
+    /* Doom-style: momentum lives in world space; friction takes 1/2^F of it
+     * a frame, then the thrust (top speed / 2^F) pushes where you face, so
+     * the top speed is the walk speed and you slide to a stop in ~2^F
+     * frames. Turning doesn't swing the momentum round with the view. */
+    g_mx-=g_mx>>FR_FRIC_SHIFT;
+    g_my-=g_my>>FR_FRIC_SHIFT;
+    if(tf|ts){
+        if(tf!=mt_f||ts!=mt_s||(g_yaw&0xFF80u)!=mt_yaw){
+            /* forward (cos, sin); right = toward increasing yaw: (-sin, cos).
+             * Speeds are Q8 lattice units a frame, sin Q7: products Q15.
+             * (g_yaw>>7)&511 from bytes: SDCC shifts 16 bits a bit at a time */
+            int8_t c,s;
+            st=((uint16_t)(uint8_t)(g_yaw>>8)<<1)|((uint8_t)g_yaw>>7);
+            c=fr_sin[(st+128u)&511u];s=fr_sin[st];
+            mt_f=tf;mt_s=ts;mt_yaw=g_yaw&0xFF80u;
+            mt_ax=(int16_t)(mul8(tf,c)-mul8(ts,s))>>FR_FRIC_SHIFT;
+            mt_ay=(int16_t)(mul8(tf,s)+mul8(ts,c))>>FR_FRIC_SHIFT;
+        }
+        g_mx+=mt_ax;g_my+=mt_ay;
+    }else{                          /* the last crawl: stop */
+        if(g_mx<128&&g_mx>-128)g_mx=0;
+        if(g_my<128&&g_my>-128)g_my=0;
+    }
+    if(g_mx|g_my){
+        /* the step is 2 x momentum (half units, see g_mx), summed in 16-bit
+         * halves: |2 g_mx| < 65536, so its high half is just its sign */
+#define MV_LO(v) (((uint16_t *)&(v))[0])
+#define MV_HI(v) (((int16_t *)&(v))[1])
+        uint16_t xl,yl;
+        int16_t xh,yh;
+        xl=MV_LO(g_px)+((uint16_t)g_mx<<1);xh=MV_HI(g_px)-(g_mx<0);if(xl<MV_LO(g_px))++xh;
+        yl=MV_LO(g_py)+((uint16_t)g_my<<1);yh=MV_HI(g_py)-(g_my<0);if(yl<MV_LO(g_py))++yh;
+        rx=xh+(xl>=0x8000u);ry=yh+(yl>=0x8000u);
+        if(rx==(int16_t)g_gx&&ry==(int16_t)g_gy){
+            MV_LO(g_px)=xl;MV_HI(g_px)=xh;MV_LO(g_py)=yl;MV_HI(g_py)=yh;
+        }else{
+            MV_LO(mv_x)=xl;MV_HI(mv_x)=xh;MV_LO(mv_y)=yl;MV_HI(mv_y)=yh;
+#if FR_STEPS
+            int32_t opx=g_px,opy=g_py;
+#endif
+            /* a new cell: the walk test, and against a wall a slide along
+             * it (the push into it is lost) */
+            if((n=walkable(mv_x,mv_y,&gx,&gy))!=NONE){g_px=mv_x;g_py=mv_y;}
+            else if((n=walkable(mv_x,g_py,&gx,&gy))!=NONE){g_px=mv_x;g_my=0;}
+            else if((n=walkable(g_px,mv_y,&gx,&gy))!=NONE){g_py=mv_y;g_mx=0;}
+            else{g_mx=g_my=0;}
+            if(n!=NONE&&(gx!=g_gx||gy!=g_gy)){
+#if FR_STEPS
+                if(zq(n)!=zq(g_want)){
+                    /* a step: only from rest (no swap in flight); the
+                     * turn speed becomes the vertical move, momentum is
+                     * kept: you carry on at speed after the step */
+                    if(!g_step_ok){g_px=opx;g_py=opy;goto moved;}
+                    g_step_req=1u;g_step_busy=1u;g_vw=0;
+                }
+#endif
+                g_gx=gx;g_gy=gy;g_want=n;
+            }
+        }
+    }
+#if FR_STEPS
+moved:
+#endif
+#else
     {
     int8_t c,s;
     int32_t dx,dy,nx,ny,opx=g_px,opy=g_py;
@@ -692,6 +809,9 @@ static void move(uint8_t keys){
         uint16_t base=(uint16_t)g_fr_head<<FR_HEADING_SHIFT;
         int16_t d=(int16_t)((((g_yaw>>7)&511u)-base)&511u);
         if(d>=256)d-=512;
+#ifdef FR_EN_TEST
+        if(g_tp_free){if(d<=8&&d>=-8)g_tp_free=0u;d=0;}
+#endif
         if(d>8)g_yaw=(uint16_t)(((base+8u)&511u)<<7);
         else if(d<-8)g_yaw=(uint16_t)(((base-8u)&511u)<<7);
     }
@@ -755,6 +875,7 @@ static void move(uint8_t keys){
     }
 #if FR_STEPS
 moved:
+#endif
 #endif
     g_fr_px=g_px;g_fr_py=g_py;g_fr_yaw=g_yaw;
     }

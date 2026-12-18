@@ -521,7 +521,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(o, "-skyk")) g_sky_k = (float)atof(v);
         else if (!strcmp(o, "-sunsoft")) { float dg; if (sscanf(v, "%f,%d", &dg, &g_sunsoft_n) != 2) die("-sunsoft");
                                             g_sunsoft_r = tanf(dg * 3.14159265f / 180); }
-        else if (!strcmp(o, "-sunpath") || !strcmp(o, "-shaftphase") || !strcmp(o, "-pshadow") || !strcmp(o, "-poison") || !strcmp(o, "-lamp") || !strcmp(o, "-mirror")) {}
+        else if (!strcmp(o, "-sunpath") || !strcmp(o, "-shaftphase") || !strcmp(o, "-pshadow") || !strcmp(o, "-poison") || !strcmp(o, "-lamp") || !strcmp(o, "-mirror") || !strcmp(o, "-shaftzone")) {}
         else if (!strcmp(o, "-sunsize")) { if (sscanf(v, "%f,%f", &g_sun_size, &g_sun_glow) != 2) die("-sunsize"); }
         else if (!strcmp(o, "-sat")) g_sat = (float)atof(v);
         else if (!strcmp(o, "-camlight")) { if (sscanf(v, "%f,%f,%d", &g_cl_near, &g_cl_lo, &g_cl_bands) != 3) die("-camlight"); }

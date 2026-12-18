@@ -709,6 +709,31 @@ class BakeCache:
         json.dump({"tileset": key, "views": int(len(H))}, open(m, "w"))
 
 
+def fitters_for(o, dev):
+    """(fitters, fit_of, ps): one PairSnap per area and per area's buffer
+    (shared tiles only) when the bake has areas (areas.py), else one."""
+    import areas as areas_mod
+    ar = areas_mod.load(o.out)
+    if ar is None:
+        ps = PairSnap(o.out, o.gain, o.max_b, dev)
+        return None, None, ps
+    na = len(ar["own"])
+    an = ar["anim"] if "anim" in ar else [None] * na
+    fitters = [PairSnap(o.out, o.gain, o.max_b, dev, areas_mod.vocab_of(ar, a), ar["rgb15"][a], an[a])
+               for a in range(na)]
+    fitters += [PairSnap(o.out, o.gain, o.max_b, dev, ar["shared"], ar["rgb15"][a], an[a]) for a in range(na)]
+    fit_of = (ar["area"].astype(np.int64) + na * ar["buffer"].astype(np.int64))
+    print("areas: %d, %d buffer spots" % (na, int(ar["buffer"].sum())), flush=True)
+    return fitters, fit_of, fitters[0]
+
+
+def fit_groups(fitters, fit_of, ps, ids, hd):
+    if fit_of is None:
+        return [(ps, np.arange(len(ids)))]
+    f = fit_of[ids // hd]
+    return [(fitters[k], np.nonzero(f == k)[0]) for k in np.unique(f)]
+
+
 def bake(o):
     cfg = load_cfg(o.cfg)
     nodes = load_nodes(o.out)
@@ -847,7 +872,7 @@ def rebake(o):
     nodes = load_nodes(o.out)
     hd = cfg["headings"]
     dev = pick_device(o.device)
-    ps = PairSnap(o.out, o.gain, o.max_b, dev)
+    fitters, fit_of, ps = fitters_for(o, dev)
     LA = np.lib.format.open_memmap(os.path.join(o.out, "layouts.npy"), mode="r+")
     LB = np.lib.format.open_memmap(os.path.join(o.out, "layouts_b.npy"), mode="r+")
     H = np.lib.format.open_memmap(os.path.join(o.out, "view_hash.npy"), mode="r+")
@@ -866,10 +891,11 @@ def rebake(o):
     def flush():
         nonlocal batch, bid
         if batch:
-            wa, wb, e1, ep, nb = ps.run(np.stack(batch))
-            ids = np.array(bid)
-            LA[ids], LB[ids] = wa, wb
-            ST[ids] = np.stack([e1, ep, nb], 1)
+            ids, imgs = np.array(bid), np.stack(batch)
+            for fp, sel in fit_groups(fitters, fit_of, ps, ids, hd):
+                wa, wb, e1, ep, nb = fp.run(imgs[sel])
+                LA[ids[sel]], LB[ids[sel]] = wa, wb
+                ST[ids[sel]] = np.stack([e1, ep, nb], 1)
             batch, bid = [], []
 
     def checkpoint():
