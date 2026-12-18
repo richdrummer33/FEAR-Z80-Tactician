@@ -766,10 +766,54 @@ static uint8_t heading_now(void){
     uint16_t st=(uint16_t)(g_yaw>>7)&511u;
     return (uint8_t)(((st+(1u<<(FR_HEADING_SHIFT-1u)))>>FR_HEADING_SHIFT)&HEAD_MASK);
 }
+/* Sideways slide (FR_LAT): between two spots the picture is slid by the
+ * player's sideways offset from the spot on screen, at a mid-depth
+ * parallax (FR_LAT_X32 / 32 px a 1/64 cell: 12 units a cell, half a pixel
+ * a unit at ~160 units), so a diagonal or strafing walk glides instead of
+ * stepping; the next spot's view then lands where the slide was going.
+ * It shares the turn's +-8 px. */
+#if FR_ENEMY
+#ifndef FR_LAT
+#define FR_LAT 1
+#endif
+#else
+#undef FR_LAT
+#define FR_LAT 0
+#endif
+#ifndef FR_LAT_X32
+#define FR_LAT_X32 3
+#endif
+static int8_t g_lat;
+#define LAT_LAST 0x98u             /* the slide's sum starts by this line (it takes ~8) */
+               /* px to add to the next blank's turn scroll */
+#if FR_LAT
+static void node_xy(uint16_t n,uint16_t *x,uint16_t *y);
+static uint16_t lc_n[3]={0xFFFFu,0xFFFFu,0xFFFFu},lc_x[3],lc_y[3];   /* spots' 1/64 cell, last 3 asked */
+static uint8_t lc_k;
+static int16_t lat_px,lat_py;      /* the player, 1/64 cell, this frame */
+static int8_t lat_of(uint16_t n,uint8_t head){
+    uint16_t th;
+    int16_t dx,dy,l;
+    uint8_t k;
+    for(k=0u;k<3u;++k)if(lc_n[k]==n)break;
+    if(k==3u){
+        k=lc_k;if(++lc_k==3u)lc_k=0u;
+        node_xy(n,&lc_x[k],&lc_y[k]);lc_n[k]=n;
+        lc_x[k]<<=6;lc_y[k]<<=6;
+    }
+    dx=lat_px-(int16_t)lc_x[k];dy=lat_py-(int16_t)lc_y[k];
+    if(dx>127)dx=127;else if(dx<-127)dx=-127;
+    if(dy>127)dy=127;else if(dy<-127)dy=-127;
+    th=(uint16_t)head<<FR_HEADING_SHIFT;
+    l=(int16_t)(mul8((int8_t)dy,fr_sin[(th+128u)&511u])-mul8((int8_t)dx,fr_sin[th&511u]))>>7;   /* to the right */
+    return (int8_t)((l*FR_LAT_X32)>>5);
+}
+#endif
 static uint8_t scroll_for(uint8_t head){
     uint16_t st=(uint16_t)(g_yaw>>7)&511u;
     int16_t d=(int16_t)((st-((uint16_t)head<<FR_HEADING_SHIFT))&511u);
     if(d>=256)d-=512;
+    d+=g_lat;
     if(d>8)d=8;
     if(d<-8)d=-8;
     return (uint8_t)(-d);
@@ -1043,6 +1087,12 @@ static uint8_t e_cur;              /* its index */
 /* The monster thinking now, against the player: */
 static int16_t t_dx,t_dy;          /* player - monster */
 static uint16_t t_dist,t_bear;     /* distance, bearing to the player */
+static uint8_t t_bok;              /* t_bear worked out (tbear) */
+static uint16_t atan2_512(int16_t dx,int16_t dy);
+static uint16_t tbear(void){
+    if(!t_bok){t_bok=1u;t_bear=atan2_512(t_dx,t_dy);}
+    return t_bear;
+}
 static uint8_t t_los;              /* 2: not looked yet */
 /* P_CheckSight: the player's spot looking back along the bearing */
 static uint8_t en_sight(void){
@@ -1052,7 +1102,7 @@ static uint8_t en_sight(void){
         t_los=0u;
         if(t_dist<EN_SIGHT){
             dw=(uint16_t)((t_dist>>3)+(t_dist>>4));             /* world units (3/16) */
-            dp=depth_at(g_want,(uint8_t)(((t_bear+256u)&511u)>>1));
+            dp=depth_at(g_want,(uint8_t)(((tbear()+256u)&511u)>>1));
             t_los=(uint8_t)(dp==255u||(uint16_t)dp*8u+16u>=dw);
         }
     }
@@ -1079,7 +1129,17 @@ static uint16_t e_ox,e_oy;              /* E's cell */
  * turn): with 20-odd monsters a direction search checked them all ~9
  * times, ~150 lines */
 static const en_t *e_near[FR_EN_N];
-static uint8_t e_nn;
+static uint8_t e_nn,e_nnok;
+/* The neighbours a think checks its steps against: within EN_NEAR4 x 4
+ * cells (48 units each). A think takes at most EN_STEPS_MAX states, 8
+ * units a step at most, so 3 (~150 units, ~100 past Doom's 40-unit
+ * boxes) is enough; the box was 6 when a think could catch up 24 tics,
+ * and with monsters bunched in a room every step tried them all. */
+#ifndef EN_NEAR4
+#define EN_NEAR4 3u
+#endif
+#define EN_STEPS_MAX 6u
+static uint8_t e_one;                  /* 1: one state at most, no full direction search (the early think) */
 /* where each monster stands, 4 cells a count (0xFF: not solid), so this
  * search reads bytes, not the structs */
 static uint8_t e_hx[EN_NO],e_hy[EN_NO];
@@ -1089,12 +1149,17 @@ static void en_mirror(uint8_t i,const en_t *o){
     e_hy[i]=(uint8_t)((uint16_t)o->y>>8);
 }
 static void en_nearby(uint8_t i){
-    static uint8_t j,x,y;
-    x=(uint8_t)((uint16_t)en[i].x>>8);y=(uint8_t)((uint16_t)en[i].y>>8);e_nn=0u;
-    for(j=0u;j<FR_EN_N;++j){
-        if((uint8_t)(e_hx[j]-x+6u)>12u||(uint8_t)(e_hy[j]-y+6u)>12u||j==i)continue;   /* ~300 units */
-        e_near[e_nn++]=en+j;
-    }
+    /* pointers, not indices: SDCC indexes each array afresh (~200 cycles a monster) */
+    const uint8_t *hx=e_hx,*hy=e_hy;
+    const en_t **w=e_near;
+    const en_t *q=en,*me=en+i;
+    uint8_t j=FR_EN_N,x0,y0;
+    x0=(uint8_t)((uint8_t)((uint16_t)me->x>>8)-EN_NEAR4);y0=(uint8_t)((uint8_t)((uint16_t)me->y>>8)-EN_NEAR4);
+    do{
+        if((uint8_t)(*hx-x0)<=2u*EN_NEAR4&&(uint8_t)(*hy-y0)<=2u*EN_NEAR4&&q!=me)*w++=q;
+        ++hx;++hy;++q;
+    }while(--j);
+    e_nn=(uint8_t)(w-e_near);
 }
 static uint8_t en_move(void){
     static uint8_t d,j,nb,b;
@@ -1103,6 +1168,7 @@ static uint8_t en_move(void){
     static const en_t *q;
     d=E.movedir;
     if(d>=8u)return 0u;
+    if(!e_nnok){e_nnok=1u;en_nearby(e_cur);}   /* 24 tics: 192 units at most */
     nx=E.x+dir_dx[d];ny=E.y+dir_dy[d];
     if(nx<0||ny<0)return 0u;
     if((uint16_t)(nx-g_ppx+192)<384u&&(uint16_t)(ny-g_ppy+192)<384u)return 0u;
@@ -1153,7 +1219,7 @@ static void en_newdir(void){
     if(d1!=DI_NONE&&en_trywalk(d1))return;
     if(d2!=DI_NONE&&en_trywalk(d2))return;
     if(old!=DI_NONE&&en_trywalk(old))return;
-    if(late_line()){E.movedir=DI_NONE;return;}   /* no time for the search: next tic */
+    if(e_one||late_line()){E.movedir=DI_NONE;return;}   /* no time for the search: next tic */
     if(rnd()&1u){
         for(t=0u;t<8u;++t)if(t!=turn&&en_trywalk(t))return;
     }else{
@@ -1179,7 +1245,7 @@ static void en_fire(void){                        /* P_SpawnMissile (P_CheckMiss
     static int8_t c,s;
     for(j=0u,b=en+FR_EN_N;j<FR_EN_BALLS;++j,++b)if(!(b->flags&F_ACTIVE))break;
     if(j>=FR_EN_BALLS)return;
-    c=fr_sin[(t_bear+128u)&511u];s=fr_sin[t_bear&511u];
+    tbear();c=fr_sin[(t_bear+128u)&511u];s=fr_sin[t_bear&511u];
     b->vx=(int16_t)(c*53)>>7;b->vy=(int16_t)(s*53)>>7;   /* 10 units a tic */
     b->x=E.x+(b->vx>>1);b->y=E.y+(b->vy>>1);
     b->left=(int16_t)depth_at(E.node,(uint8_t)(t_bear>>1))*43-26;
@@ -1194,7 +1260,7 @@ static uint8_t en_look(void){                     /* A_Look */
     if(g_en_alert[E.zone]&&(!(E.flags&F_AMBUSH)||en_sight()))goto seeyou;
     if(!en_sight())return NOCHG;
     {
-        int16_t d=angdiff(t_bear,E.yaw);
+        int16_t d=angdiff(tbear(),E.yaw);
         if((d>128||d<-128)&&t_dist>EN_MELEE)return NOCHG;   /* behind, not close */
     }
 seeyou:
@@ -1222,8 +1288,8 @@ static uint8_t en_act(uint8_t a){
     switch(a){
     case A_LOOK:return en_look();
     case A_CHASE:return en_chase();
-    case A_FACE:E.flags&=(uint8_t)~F_AMBUSH;E.yaw=t_bear;break;
-    case A_SHOOT:E.flags&=(uint8_t)~F_AMBUSH;E.yaw=t_bear;++g_en_shots;break;   /* the hitscan: no harm */
+    case A_FACE:E.flags&=(uint8_t)~F_AMBUSH;E.yaw=tbear();break;
+    case A_SHOOT:E.flags&=(uint8_t)~F_AMBUSH;E.yaw=tbear();++g_en_shots;break;   /* the hitscan: no harm */
     case A_TROOP:if(en_melee())++g_en_claws;else en_fire();break;
     }
     return NOCHG;
@@ -1237,9 +1303,23 @@ static void en_set(uint8_t s){
         if(s==NOCHG)return;
     }
 }
+#ifndef EN_LAZY
+#define EN_LAZY 1                      /* see en_pick */
+#endif
+#ifndef EN_THINK_FIRST
+#define EN_THINK_FIRST 0x38u           /* a think starts by this line: its worst case still ends in the window */
+#endif
+#ifndef EN_THINK_BUDGET
+#define EN_THINK_BUDGET 24u            /* lines a catch-up may take past its first state */
+#endif
+#if EN_LAZY
+static uint8_t e_back[FR_EN_N];
+#endif
+#define EN_CATCH_LAST 0x50u            /* no further catch-up state from this line (one can take ~80) */
+static uint8_t e_ethink;               /* an early think ran this frame: no more enemy tasks */
 static void en_think(uint8_t i){
     static en_t *o;
-    static uint8_t el,st,hit;
+    static uint8_t el,st,hit,t0,n;
     static int16_t x,y;
     static uint16_t yaw;
     o=en+i;
@@ -1252,7 +1332,7 @@ static void en_think(uint8_t i){
     e_ox=EN_CELL(E.x+32);e_oy=EN_CELL(E.y+32);
     st=E.st;x=E.x;y=E.y;yaw=E.yaw;
     t_dx=g_ppx-E.x;t_dy=g_ppy-E.y;
-    t_dist=alen(t_dx,t_dy);t_bear=atan2_512(t_dx,t_dy);t_los=2u;
+    t_dist=alen(t_dx,t_dy);t_bok=0u;t_los=2u;   /* the bearing when asked (tbear) */
     if(E.kind==K_BALL){
         do{
             hit=0u;
@@ -1270,16 +1350,22 @@ static void en_think(uint8_t i){
         E.last=(uint8_t)(g_tic-el);
         EN_DIRTY(i)
     }else{
-        if(el>24u)el=24u;                  /* a dormant monster: its last look is enough */
-        en_nearby(i);                      /* 24 tics: 192 units at most */
+        if(el>(uint8_t)((o->flags&F_AWAKE)?36u:24u))el=(uint8_t)((o->flags&F_AWAKE)?36u:24u);   /* a dormant monster: its last look is enough; an awake one catches up a slow turn's steps */
+        e_nnok=0u;                         /* the neighbours when it first steps (en_move) */
+        t0=VDP_VCOUNT;n=0u;
         while(el){
             if(!E.tics){el=0u;break;}          /* the corpse's last frame: for ever */
             if(E.tics>el){E.tics-=el;el=0u;break;}
             if(late_line())break;          /* out of time: the tics left wait for its next turn */
+            if(n&&(e_one||n>=EN_STEPS_MAX||VDP_VCOUNT>=EN_CATCH_LAST||(uint8_t)(VDP_VCOUNT-t0)>EN_THINK_BUDGET))break;   /* a long catch-up: the rest next turn */
             el-=E.tics;
             en_set(st_next[E.st]);
+            ++n;
         }
         E.last=(uint8_t)(g_tic-el);
+#if EN_LAZY
+        e_back[i]=(uint8_t)(el!=0u);       /* steps still owed: due again at once */
+#endif
         if(E.st!=st||E.x!=x||E.y!=y||E.yaw!=yaw)EN_DIRTY(i)
     }
     ecopy(o,&E);
@@ -1321,7 +1407,7 @@ static void en_damage(uint8_t i,uint8_t dmg){
     ecopy(&E,o);
     e_cur=i;
     t_dx=g_ppx-E.x;t_dy=g_ppy-E.y;
-    t_dist=alen(t_dx,t_dy);t_bear=atan2_512(t_dx,t_dy);t_los=2u;
+    t_dist=alen(t_dx,t_dy);t_bear=atan2_512(t_dx,t_dy);t_bok=1u;t_los=2u;e_nnok=0u;
     E.flags|=F_AWAKE;g_en_alert[E.zone]=1u;
     if(dmg>=o->hp){
         o->hp=0u;
@@ -1997,13 +2083,84 @@ done_old:;
  * monster's think (round robin) and the drawing's work (show an upload,
  * project a changed monster, compose). */
 static uint8_t e_ti,e_pi,e_alt,e_pstreak,e_starve,en_early;
+/* While you move the decode leaves only late lines, too late for a think,
+ * so the monsters stand still while you walk. EN_TSTARVE (frames with no
+ * think) turns on a think at the top of the picture (en_think_early). Off
+ * (255): a think's worst case is still ~140 lines, and with the movement
+ * code's ~40 a walking frame that cost a dropped frame per early think. */
+#ifndef EN_TSTARVE
+#define EN_TSTARVE 255u
+#endif
+static uint8_t e_tstarve;
+/* Lazy thinking (EN_LAZY): a monster's turn is skipped, at no cost, while
+ * its state has tics left (nothing would happen), so the task goes to the
+ * next one with work or to the drawing. The ones you see and the two
+ * nearest awake ones think at Doom's pace; the rest at most every
+ * EN_SLOW_TICS (about a second), catching up the steps they missed in one
+ * go (still walking the grid, still blocked by walls). */
+#ifndef EN_LAZY
+#define EN_LAZY 1
+#endif
+#ifndef EN_SLOW_TICS
+#define EN_SLOW_TICS 35u
+#endif
+#ifndef EN_FAST_N
+#define EN_FAST_N 2u
+#endif
+#ifdef FR_EN_TEST
+volatile uint16_t g_en_nth,g_en_nproj;   /* thinks and projections run */
+#endif
+#if EN_LAZY
+static uint8_t e_fast[FR_EN_N],e_ftic,e_idle;   /* e_idle: nobody due this tic */
+/* the EN_FAST_N nearest awake monsters (4-cell units, the e_hx mirror) */
+static void en_nearest(void){
+    static uint8_t j,k,d,px,py,bd[EN_FAST_N],bi[EN_FAST_N];
+    px=(uint8_t)((uint16_t)g_ppx>>8);py=(uint8_t)((uint16_t)g_ppy>>8);
+    for(k=0u;k<EN_FAST_N;++k){bd[k]=255u;bi[k]=0xFFu;}
+    for(j=0u;j<FR_EN_N;++j){
+        uint8_t ax,ay;
+        e_fast[j]=0u;
+        if(e_hx[j]==0xFFu||!(en[j].flags&F_AWAKE))continue;
+        ax=(uint8_t)(e_hx[j]-px);if(ax&0x80u)ax=(uint8_t)-ax;
+        ay=(uint8_t)(e_hy[j]-py);if(ay&0x80u)ay=(uint8_t)-ay;
+        d=ax>ay?ax:ay;
+        for(k=0u;k<EN_FAST_N;++k)if(d<bd[k]){
+            uint8_t m;
+            for(m=EN_FAST_N-1u;m>k;--m){bd[m]=bd[m-1u];bi[m]=bi[m-1u];}
+            bd[k]=d;bi[k]=j;break;
+        }
+    }
+    for(k=0u;k<EN_FAST_N;++k)if(bi[k]!=0xFFu)e_fast[bi[k]]=1u;
+}
+/* the next monster from e_ti with something to do, or 0xFF */
+static uint8_t en_pick(void){
+    static uint8_t c,i,el;
+    static const en_t *o;
+    if(e_ftic!=g_tic){e_ftic=g_tic;e_idle=0u;en_nearest();}
+    else if(e_idle)return 0xFFu;
+    for(c=FR_EN_N,i=e_ti;c;--c){
+        o=en+i;
+        if(++i>=FR_EN_N)i=0u;
+        if(!(o->flags&F_ACTIVE)||!o->tics)continue;          /* gone, or a corpse */
+        el=(uint8_t)(g_tic-o->last);
+        if(el<o->tics)continue;                              /* its state runs on */
+        {uint8_t j=(uint8_t)(o-en);
+        if(!e_vis[j]&&!e_fast[j]&&!e_back[j]&&el<EN_SLOW_TICS)continue;  /* far and unseen: later */
+        e_ti=i;return j;}
+    }
+    e_idle=1u;
+    return 0xFFu;
+}
+#endif
 #ifndef EN_STARVE
 #define EN_STARVE 1u                 /* frames with no task before the tasks go first */
 #endif
 #ifdef FR_EN_TEST
 volatile uint8_t g_en_tmax[5];       /* longest task, lines: ball, flip, project, compose, think */
 volatile uint8_t g_en_lk[3];        /* last task to end past the window: kind, start, end */
-#define TASK_END(k) {uint8_t e=VDP_VCOUNT,d=(uint8_t)(e-v);if(d>g_en_tmax[k])g_en_tmax[k]=d;if(!on_window(e)){g_en_lk[0]=k;g_en_lk[1]=v;g_en_lk[2]=e;}}
+volatile uint8_t g_en_kc[6];
+volatile uint8_t g_en_th[8];        /* thinks by length, 16 lines a bucket */        /* tasks run, by kind (5: a pass with nothing to do) */
+#define TASK_END(k) {uint8_t e=VDP_VCOUNT,d=(uint8_t)(e-v);++g_en_kc[k];if(d>g_en_tmax[k])g_en_tmax[k]=d;if(!on_window(e)){g_en_lk[0]=k;g_en_lk[1]=v;g_en_lk[2]=e;}}
 #else
 #define TASK_END(k)
 #endif
@@ -2015,7 +2172,7 @@ static void en_tasks(void){
     /* the view had it all: while you move it nearly always does (a new
      * view every few frames, each a few frames to decode), so after
      * EN_STARVE such frames the main loop calls this before the decode */
-    if(!on_window(v)||v>=EN_LAST_LINE){if(e_starve<255u)++e_starve;return;}
+    if(!on_window(v)||v>=EN_LAST_LINE){if(!e_ethink&&e_starve<255u)++e_starve;if(e_tstarve<255u)++e_tstarve;e_ethink=0u;return;}
     g_ppx=(int16_t)((((uint16_t *)&g_px)[1]<<6)|(((uint8_t *)&g_px)[1]>>2));   /* 1/64 cell */
     g_ppy=(int16_t)((((uint16_t *)&g_py)[1]<<6)|(((uint8_t *)&g_py)[1]>>2));
     /* a new view: the shown monsters move with it, first task (en_shift) */
@@ -2034,8 +2191,9 @@ static void en_tasks(void){
         }
         memset(e_dirty,1,sizeof e_dirty);e_ndirty=EN_NO;
     }
-    /* ahead of the decode: one task, the view's turn comes next */
-    for(n=0u;n<(en_early?1u:4u);++n){
+    /* ahead of the decode: one task, the view's turn comes next (none
+     * after an early think: it was this frame's) */
+    for(n=0u;n<(e_ethink?0u:en_early?1u:4u);++n){
         v=VDP_VCOUNT;
         if(!on_window(v)||v>=EN_LAST_LINE)break;
         e_starve=0u;
@@ -2066,6 +2224,9 @@ static void en_tasks(void){
             if(i){
                 was=en[e_pi].vis;
                 e_dirty[e_pi]=0u;--e_ndirty;en_project(e_pi);
+#ifdef FR_EN_TEST
+                ++g_en_nproj;
+#endif
                 e_vis[e_pi]=en[e_pi].vis;
                 {
                     const en_t *w=en+e_pi;
@@ -2087,15 +2248,56 @@ static void en_tasks(void){
                 continue;
             }
         }
-        if(v>=EN_THINK_LAST)break;  /* a think can take ~90 lines */
+        if(v>=EN_THINK_FIRST){      /* a think can take ~110 lines: too late for one */
+#ifdef FR_EN_TEST
+            ++g_en_kc[5];
+#endif
+            if(e_alt&&(e_flip||e_ndirty||e_cdirty)){e_alt=0u;continue;}   /* the drawing's turn instead */
+            break;
+        }
         e_alt=0u;
+#if EN_LAZY
+        i=en_pick();
+        if(i==0xFFu){e_tstarve=0u;if(!e_ndirty&&!e_cdirty&&!e_flip)break;continue;}   /* nobody due: the slot is the drawing's */
+#else
         i=e_ti;
         ++e_ti;
         if(e_ti>=FR_EN_N)e_ti=0u;
+#endif
         en_think(i);
+        e_tstarve=0u;
+#ifdef FR_EN_TEST
+        {uint8_t d=(uint8_t)(VDP_VCOUNT-v)>>4;if(d>7u)d=7u;++g_en_th[d];}
+#endif
+#ifdef FR_EN_TEST
+        ++g_en_nth;
+#endif
         TASK_END(4)
     }
-    if(!n&&e_starve<255u)++e_starve;
+    if(!n&&!e_ethink&&e_starve<255u)++e_starve;
+    if(e_tstarve<255u)++e_tstarve;
+    e_ethink=0u;
+}
+/* A think at the top of the picture, before input and the decode, when
+ * the later lines have had none for EN_TSTARVE frames (while you walk the
+ * decode takes them all): the monsters keep acting, one think in a few
+ * frames, and the worst one still ends in the window. */
+static void en_think_early(void){
+    uint8_t i;
+    if(e_tstarve<EN_TSTARVE||VDP_VCOUNT>=EN_THINK_FIRST)return;
+    g_ppx=(int16_t)((((uint16_t *)&g_px)[1]<<6)|(((uint8_t *)&g_px)[1]>>2));
+    g_ppy=(int16_t)((((uint16_t *)&g_py)[1]<<6)|(((uint8_t *)&g_py)[1]>>2));
+#if EN_LAZY
+    i=en_pick();
+    if(i==0xFFu){e_tstarve=0u;return;}
+#else
+    i=e_ti;if(++e_ti>=FR_EN_N)e_ti=0u;
+#endif
+    e_one=1u;en_think(i);e_one=0u;e_ethink=1u;
+    e_tstarve=0u;
+#ifdef FR_EN_TEST
+    ++g_en_nth;
+#endif
 }
 static void en_init(void){
     uint8_t c,i,k;
@@ -2333,6 +2535,9 @@ void main(void){
     {
     uint16_t ta_node,tb_node,pend_node;
     uint8_t ta_head,tb_head,pend_head,stage,phase;
+#if FR_LAT
+    uint16_t lat_n=0xFFFFu;uint8_t lat_h=0u;int8_t lat_v=0;int32_t lat_ox=0,lat_oy=0;
+#endif
 #if FR_BLEND
     uint16_t ram_node=NONE;   /* RAM holds this view's A layout, unpatched (ram_ok) */
     uint8_t ram_head=0u,ram_ok=0u;
@@ -2468,6 +2673,13 @@ step_shown:
 #if FR_STEPS
 step_blank_done:
 #endif
+#if FR_LAT
+        g_lat=
+#if FR_STEPS
+              st_k?0:
+#endif
+              (sh_node==lat_n&&sh_head==lat_h)?lat_v:0;
+#endif
         s=scroll_for(sh_head);
         set_scroll(s);
 #if FR_BOB_PX16
@@ -2521,6 +2733,9 @@ step_blank_done:
 #ifdef FR_EN_TEST
         if(g_tp)tp_apply();
         if(g_fr_t[0]>0x18u&&g_fr_t[0]<BLANK_LINE)++g_fr_dlate;   /* the blank ran into the picture (the GG shows from line 24) */
+#endif
+#if FR_ENEMY
+        en_think_early();
 #endif
         keys=joypad();
 #ifdef FR_EN_TEST
@@ -2668,6 +2883,23 @@ work_done:
         /* The enemies take what the view leaves: they run only with time
          * left before the blank (the decode above had first call). */
         if(!en_early){g_en_tm[0]=VDP_VCOUNT;en_tasks();g_en_tm[1]=VDP_VCOUNT;}
+#endif
+#if FR_LAT
+        /* the slide for the spot the next blank shows: the decoded view
+         * if one goes out, else the other table (they alternate). Once a
+         * frame, only when the player or that spot moved, and only with
+         * the time for it (else the last one stands). */
+        if(on_window(VDP_VCOUNT)&&VDP_VCOUNT<LAT_LAST){
+            uint16_t n;uint8_t h;
+            if(stage==1u){n=pend_node;h=pend_head;}
+            else if(phase){n=ta_node;h=ta_head;}else{n=tb_node;h=tb_head;}
+            if(n!=lat_n||h!=lat_h||g_px!=lat_ox||g_py!=lat_oy){
+                lat_n=n;lat_h=h;lat_ox=g_px;lat_oy=g_py;
+                lat_px=(int16_t)((((uint16_t *)&g_px)[1]<<6)|(((uint8_t *)&g_px)[1]>>2));
+                lat_py=(int16_t)((((uint16_t *)&g_py)[1]<<6)|(((uint8_t *)&g_py)[1]>>2));
+                lat_v=lat_of(n,h);
+            }
+        }
 #endif
         g_fr_t[2]=VDP_VCOUNT;
         g_fr_vline=VDP_VCOUNT;
