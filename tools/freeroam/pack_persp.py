@@ -216,7 +216,11 @@ def main():
     layb = np.load(bpath) if os.path.exists(bpath) else None
     if layb is not None:
         assert len(vocab) <= 384, "dither needs VRAM 0x3000 for the B name table"
-    assert len(lay) == nnodes * H, (len(lay), nnodes * H)
+    # fine.npy (tools/meshbake/steady.py fine): the spots shown as four quarter
+    # cells; their views follow the spots' own in layouts.npy
+    fpath = os.path.join(a.tiles, "fine.npy")
+    fine = np.load(fpath) if os.path.exists(fpath) else np.zeros(0, np.int64)
+    assert len(lay) == (nnodes + 4 * len(fine)) * H, (len(lay), nnodes * H, len(fine))
     # areas (tools/meshbake/areas.py): each area its own first palette and
     # tiles SHARED..359; boot loads the start area's
     apath = os.path.join(a.tiles, "areas.npz")
@@ -310,6 +314,18 @@ def main():
             abytes += t + b"\xff" * (BANK - len(t))
         area_bank = index_bank
         index_bank += len(abytes) // BANK
+    if len(fine):
+        # each spot's first fine view (0xFFFF: none), then each fine spot's spot
+        assert nnodes + 4 * len(fine) < 0xFFFF and len(fine) * 2 <= BANK
+        fmap = np.full(nnodes, 0xFFFF, np.uint16)
+        fmap[fine] = nnodes + 4 * np.arange(len(fine))
+        fb = fmap.astype("<u2").tobytes()
+        fmap_banks = -(-len(fb) // BANK)
+        fb += b"\xff" * (fmap_banks * BANK - len(fb))
+        fb += fine.astype("<u2").tobytes()
+        fine_bank = index_bank
+        abytes += fb + b"\xff" * (-len(fb) % BANK)
+        index_bank += fmap_banks + 1
     view_bank = index_bank + ibanks
     vbanks, cur, index = [], bytearray(), bytearray()
     for s in streams:
@@ -377,6 +393,9 @@ def main():
                 "#define FR_AREA_SHARED %du" % len(ar["shared"]),
                 "#define FR_AREA_OWN %du" % ar["own"].shape[1],
                 "#define FR_AREA_START %du" % start_area]
+    if len(fine):
+        hdr += ["#define FR_FINE %d" % len(fine), "#define FR_FINE_BANK %du" % fine_bank,
+                "#define FR_FINE_MAP_BANKS %du" % fmap_banks]
     hdr += [
            "#define FR_SHORT {%s}" % ",".join("0x%04X" % w for w in table)]
     floor = lat.get("node_floor")

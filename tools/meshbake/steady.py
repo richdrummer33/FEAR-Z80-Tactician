@@ -9,6 +9,7 @@ by sweeps over the grid: the choices are its own best pair and the pairs its
 8 neighbours show now. lam is in the fitter's error unit (per pixel).
 
   steady.py render --from BAKE --work DIR --box GX0,GY0,GX1,GY1   (lattice cells)
+  steady.py fine   --from BAKE --work DIR --depth D.npy --near 44  (spots by walls: four quarter views)
   steady.py fit    --from BAKE --work DIR --lam 0.1,0.3,1         (measures only)
   steady.py fit    --from BAKE --work DIR --lam 0.3 --out NEWBAKE (and writes it)
 """
@@ -50,6 +51,89 @@ def render(o, mb, src, work):
     print("done: %d of %d views match the finished bake's pixels" % (same, len(ids) * hd), flush=True)
 
 
+def fine(o, mb, src, work):
+    """The spots of WORK with a wall within --near units in their worst heading
+    (the nearest tenth of any 90 degree view) get four views more, one for each
+    quarter of their cell, 3 units from its middle each way: half the spacing.
+    Order: x left / right, then lattice y up / down (world y is minus lattice y)."""
+    cfg = mb.load_cfg(o.cfg)
+    nodes = mb.load_nodes(str(src)); ids = np.load(work / "ids.npy"); hd = cfg["headings"]
+    D = np.load(o.depth, mmap_mode="r")[ids].astype(np.float32) * 8 + 4
+    view = (np.arange(64)[:, None] * 4 + np.arange(-32, 32)) % 256
+    near = np.stack([np.partition(d[view], 6, axis=1)[:, 6].min() for d in D])
+    F = ids[near <= o.near]
+    q = cfg["spacing"] / 4
+    todo = [(4 * i + k, nodes[c][1] + (q if k & 1 else -q), nodes[c][2] - (q if k & 2 else -q), nodes[c][3])
+            for i, c in enumerate(F) for k in range(4)]
+    print("%d of %d spots are fine: %d views more" % (len(F), len(ids), len(todo) * hd), flush=True)
+    V = np.lib.format.open_memmap(str(work / "views_fine.npy"), mode="w+", dtype=np.uint8, shape=(len(todo), hd, 144, 160, 3))
+    t0 = time.time()
+    for k, h, img in mb.stream_views(o.soup, cfg, todo, str(work / "nodes.txt"), tracer="optix"):
+        V[k, h] = img
+        if h == hd - 1 and (k + 1) % 25 == 0:
+            print("view spot %d / %d  eta %.1f min" % (k + 1, len(todo), (time.time() - t0) / (k + 1) * (len(todo) - k - 1) / 60), flush=True)
+    V.flush()
+    mb._TT.clear()
+    import torch
+    torch.cuda.empty_cache()
+    fitters, fit_of, _ = mb.fitters_for(argparse.Namespace(out=str(src), gain=.05, max_b=o.max_b), torch.device("cuda"))
+    A, B = np.empty((2, len(todo), hd, 360), np.uint16)
+    for i, c in enumerate(F):
+        for k in range(4 * i, 4 * i + 4):
+            A[k], B[k] = fitters[fit_of[c]].run(np.array(V[k]))[:2]
+    np.save(work / "fine_ab.npy", np.stack([A, B])); np.save(work / "fine.npy", F)
+    print("done", flush=True)
+
+
+def graph(g, ids, F, allow):
+    """Neighbours of the views shown side by side: (n + 4 len(F), 8) indices
+    into ids + fine views + the spots outside (returned too), and weights."""
+    pos = {int(g[y, x]): (4 * x, 4 * y) for y, x in zip(*np.nonzero(g >= 0))}
+    isf = set(int(c) for c in F)
+    spot, xy, kind = [], [], []                  # kind: 0 a spot, 1 a quarter, 2 a fine spot's middle (steps only)
+    for c in ids:
+        spot.append(int(c)); xy.append(pos[int(c)]); kind.append(2 if int(c) in isf else 0)
+    for c in F:
+        for k in range(4):
+            x, y = pos[int(c)]
+            spot.append(int(c)); xy.append((x + (1 if k & 1 else -1), y + (1 if k & 2 else -1))); kind.append(1)
+    inside, ext = set(int(c) for c in ids), []
+    for c in ids:
+        x, y = pos[int(c)]
+        for dy in range(-1, 2):
+            for dx in range(-1, 2):
+                q = (y // 4 + dy, x // 4 + dx)
+                if 0 <= q[0] < g.shape[0] and 0 <= q[1] < g.shape[1]:
+                    q = int(g[q])
+                    if q >= 0 and q not in inside:
+                        inside.add(q); ext.append(q); spot.append(q); xy.append(pos[q]); kind.append(0)
+    m = len(spot)
+    at = {}
+    for i, p in enumerate(xy):
+        at.setdefault(p, i)
+    reach = {(0, 0): 4, (0, 1): 3, (1, 0): 3, (1, 1): 2, (2, 1): 1, (1, 2): 1}
+    nb, wt = np.full((m, 8), -1), np.zeros((m, 8), np.float32)
+    for i in range(m):
+        c = []
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                j = at.get((xy[i][0] + dx, xy[i][1] + dy))
+                if j is None or j == i or max(abs(dx), abs(dy)) > reach.get((kind[i], kind[j]), 0) or not allow(spot[i], spot[j]):
+                    continue
+                c.append((abs(dx) + abs(dy), j, 1. if min(abs(dx), abs(dy)) <= 1 and (dx, dy) != (1, 1) else .7))
+        for k, (_, j, w) in enumerate(sorted(c)[:8]):
+            nb[i, k], wt[i, k] = j, w
+    col = np.full(m, -1)                         # no two neighbours change in one step
+    back = [[] for _ in range(m)]
+    for i in range(m):
+        for j in nb[i][nb[i] >= 0]:
+            back[j].append(i)
+    for i in range(m):
+        used = {col[j] for j in list(nb[i][nb[i] >= 0]) + back[i]}
+        col[i] = next(c for c in range(99) if c not in used)
+    return np.array(spot), np.array(ext, int), nb, wt, col
+
+
 def floor_cells(depth, hd):
     """(spots, headings, 360) bool: the cells that show floor. depth: pack_enemy's
     table, the distance / 8 to the first wall along 256 directions at eye height."""
@@ -72,28 +156,26 @@ def fit(o, mb, src, work):
     LA, LB = (np.load(src / f, mmap_mode="r") for f in ("layouts.npy", "layouts_b.npy"))
     fitters, fit_of, _ = mb.fitters_for(argparse.Namespace(out=str(src), gain=.05, max_b=o.max_b), dev)
     na = len(fitters) // 2
-    fo = fit_of[ids]
-    at = np.full(g.max() + 2, -1); at[ids] = np.arange(n)
-    pos = {int(g[y, x]): (x, y) for y, x in zip(*np.nonzero(g >= 0))}
-    xy = np.array([pos[int(k)] for k in ids])
-    # neighbours inside the box (free to change) and outside (fixed); same area only,
-    # since a slot number means another tile elsewhere
-    nb = np.full((n, 8), -1)
-    for j, (dx, dy) in enumerate(NB):
-        x, y = xy[:, 0] + dx, xy[:, 1] + dy
-        ok = (x >= 0) & (y >= 0) & (x < g.shape[1]) & (y < g.shape[0])
-        q = np.where(ok, g[y.clip(0, g.shape[0] - 1), x.clip(0, g.shape[1] - 1)], -1)
-        nb[:, j] = np.where((q >= 0) & (fit_of[q] % na == fo % na), q, -1)
-    ext = np.unique(nb[(nb >= 0)]); ext = ext[at[ext] < 0]
-    at[ext] = n + np.arange(len(ext))
-    allid = np.concatenate([ids, ext])
-    nbi = torch.from_numpy(np.where(nb >= 0, at[nb], -1)).to(dev)
-    wt = torch.tensor([1., 1, 1, 1, .7, .7, .7, .7], device=dev) * (nbi >= 0)
-    colour = torch.from_numpy((xy[:, 0] & 1) + 2 * (xy[:, 1] & 1)).to(dev)
+    F = np.load(work / "fine.npy") if o.fine else np.zeros(0, np.int64)
+    spot, ext, nb, wt, col = graph(g, ids, F, lambda i, j: fit_of[i] % na == fit_of[j] % na)
+    if len(F):
+        V = [V, np.load(work / "views_fine.npy", mmap_mode="r")]
+        FA, FB = np.load(work / "fine_ab.npy").astype(np.int64)
+    n0, n = n, n + 4 * len(F)
+    sp = spot[:n]
+    fo = fit_of[sp]
+    nbi = torch.from_numpy(nb[:n]).to(dev)
+    wt = torch.from_numpy(wt[:n]).to(dev)
+    colour = torch.from_numpy(col[:n]).to(dev)
+
+    def images(sel, h):
+        if not len(F):
+            return np.array(V[sel, h])
+        return np.concatenate([np.array(V[0][sel[sel < n0], h]), np.array(V[1][sel[sel >= n0] - n0, h])])
     cand = [torch.from_numpy(f.cand).to(dev) for f in fitters]
     K = [f.K for f in fitters]
     lams = [float(v) for v in o.lam.split(",")]
-    FL = floor_cells(np.load(o.depth, mmap_mode="r")[ids], hd) if o.lam_floor else None
+    FL = floor_cells(np.load(o.depth, mmap_mode="r")[sp], hd) if o.lam_floor else None
     rep = {l: np.zeros(6) for l in [0.] + lams}
     outA = {l: np.empty((n, hd, 360), np.uint16) for l in lams}
     outB = {l: np.empty((n, hd, 360), np.uint16) for l in lams}
@@ -109,7 +191,7 @@ def fit(o, mb, src, work):
     for h in hs:
         T = torch.empty((n, 360, 192), device=dev)
         for k, sel in groups:
-            T[sel] = torch.from_numpy(mb.truth_features(np.array(V[sel.cpu().numpy(), h]), fitters[k].anim or [])).to(dev).reshape(-1, 360, 192)
+            T[sel] = torch.from_numpy(mb.truth_features(images(sel.cpu().numpy(), h), fitters[k].anim or [])).to(dev).reshape(-1, 360, 192)
 
         def err(sel, k, wa, wb):            # (m, 360) words -> error per pixel
             ia, ib = index(wa, k), index(wb, k)
@@ -120,8 +202,9 @@ def fit(o, mb, src, work):
                 e[s] = (d * d).sum(-1) / 64
             return torch.where((ia < 0) | (ib < 0), float("inf"), e)
 
-        A0 = torch.from_numpy(np.array(LA[allid * hd + h]).astype(np.int64)).to(dev)
-        B0 = torch.from_numpy(np.array(LB[allid * hd + h]).astype(np.int64)).to(dev)
+        A0, B0 = [torch.from_numpy(np.concatenate([np.array(L[ids * hd + h]).astype(np.int64)] + ([X[:, h]] if len(F) else []) +
+                                                  [np.array(L[ext * hd + h]).astype(np.int64)])).to(dev)
+                  for L, X in ((LA, FA if len(F) else None), (LB, FB if len(F) else None))]
         e0 = torch.empty((n, 360), device=dev)
         for k, sel in groups:
             e0[sel] = err(sel, k, A0[sel], B0[sel])
@@ -152,7 +235,7 @@ def fit(o, mb, src, work):
             if fl is not None:
                 lc = torch.where(fl, min(l, o.lam_floor), lc)
             for sweep in range(o.sweeps):
-                for c in range(4):
+                for c in range(int(col.max()) + 1):
                     for k, gs in groups:
                         sel = gs[colour[gs] == c]
                         if not len(sel):
@@ -203,17 +286,26 @@ def fit(o, mb, src, work):
         v = (ids[:, None] * hd + np.arange(hd)).reshape(-1)
         for f, a in (("layouts.npy", outA[l]), ("layouts_b.npy", outB[l])):
             m = np.lib.format.open_memmap(str(out / f), mode="r+")
-            m[v] = a.reshape(-1, 360); m.flush()
+            m[v] = a[:n0].reshape(-1, 360); m.flush()
+            if len(F):                           # the quarter views follow the spots' own
+                m = np.concatenate([np.array(m), a[n0:].reshape(-1, 360)])
+                np.save(out / ("fine_" + f), m); del m
+        if len(F):
+            for f in ("layouts.npy", "layouts_b.npy"):
+                os.replace(out / ("fine_" + f), out / f)
+            np.save(out / "fine.npy", F)
         print("wrote", out, "lam", l)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("mode", choices=["render", "fit"])
+    p.add_argument("mode", choices=["render", "fine", "fit"])
     p.add_argument("--from", dest="src", required=True); p.add_argument("--work", required=True)
     p.add_argument("--box", default=""); p.add_argument("--lam", default="0.1,0.3,1"); p.add_argument("--out", default="")
     p.add_argument("--lam-floor", type=float, default=0, help="fit: the most lam a floor cell gets (needs --depth)")
     p.add_argument("--depth", default="", help="depth.npy of a pack with monsters")
+    p.add_argument("--near", type=float, default=44, help="fine: a wall this near makes a spot fine (units)")
+    p.add_argument("--fine", action="store_true", help="fit: with the fine mode's quarter views")
     p.add_argument("--every", type=int, default=1, help="fit: measure every Nth heading only")
     p.add_argument("--sweeps", type=int, default=10); p.add_argument("--max-b", type=int, default=64)
     p.add_argument("--cfg", default=str(HERE / "scenes/e1m1_route12.json")); p.add_argument("--soup", default="")
@@ -222,7 +314,7 @@ def main():
     o.soup = o.soup or str(ROOT / "build/meshbake" / SCENES["route12"][0])
     os.chdir(ROOT)
     import rtx_meshbake as mb
-    (render if o.mode == "render" else fit)(o, mb, Path(o.src).resolve(), Path(o.work).resolve())
+    {"render": render, "fine": fine, "fit": fit}[o.mode](o, mb, Path(o.src).resolve(), Path(o.work).resolve())
 
 
 if __name__ == "__main__":

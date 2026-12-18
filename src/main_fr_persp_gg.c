@@ -716,6 +716,25 @@ static uint8_t zq(uint16_t n){
 #define zq(n) fr_zq[n]
 #endif
 
+/* Fine spots (pack_persp.py, fine.npy): beside walls and pillars a spot's cell
+ * is shown as four, one view for each quarter, a quarter cell from its middle.
+ * Their views come after the spots' own, four a fine spot in the order
+ * (x left, y up), right, down, both; everything but the picture (floor, area,
+ * walls, walking) goes by the spot. */
+#ifndef FR_FINE
+#define FR_FINE 0
+#endif
+#if FR_FINE
+static uint16_t spot_of(uint16_t v){           /* a view's spot */
+    if(v<FR_NODES)return v;
+    v=(uint16_t)(v-FR_NODES)>>2;
+    map2(FR_FINE_BANK+FR_FINE_MAP_BANKS);
+    return ((const uint16_t *)0x8000u)[v];
+}
+#else
+#define spot_of(v) (v)
+#endif
+
 /* Map the view's stream into slot 2 and point g_dsrc at it. */
 static void locate(uint16_t node,uint8_t head){
     uint32_t v=(uint32_t)node*FR_HEADINGS+head;
@@ -1052,6 +1071,26 @@ moved:
 
 /* Baked heading nearest the player's, and the scroll that turns it the rest
  * of the way: one 1/512 step is ~0.98 px; content moves left as yaw grows. */
+/* The view to show: the spot's, or at a fine one its quarter under the player. */
+#if FR_FINE
+static uint16_t view_now(void){
+    static uint16_t fn=0xFFFFu,fb;
+    uint16_t v;
+    if(g_want!=fn){
+        fn=g_want;
+        map2((uint16_t)(FR_FINE_BANK+(fn>>13)));
+        fb=((const uint16_t *)0x8000u)[fn&0x1FFFu];
+    }
+    if(fb==0xFFFFu)return fn;
+    v=fb;
+    /* a spot's cell is half a cell each way: a fraction under a half is past its middle */
+    if(!(((uint8_t *)&g_px)[1]&0x80u))v+=1u;
+    if(!(((uint8_t *)&g_py)[1]&0x80u))v+=2u;
+    return v;
+}
+#else
+#define view_now() g_want
+#endif
 static uint8_t heading_now(void){
     uint16_t st=(uint16_t)(g_yaw>>7)&511u;
     return (uint8_t)(((st+(1u<<(FR_HEADING_SHIFT-1u)))>>FR_HEADING_SHIFT)&HEAD_MASK);
@@ -1077,7 +1116,7 @@ static int8_t g_lat;
 #define LAT_LAST 0x98u             /* the slide's sum starts by this line (it takes ~8) */
                /* px to add to the next blank's turn scroll */
 #if FR_LAT
-static void node_xy(uint16_t n,uint16_t *x,uint16_t *y);
+static void view_xy(uint16_t n,uint16_t *x,uint16_t *y);
 static uint16_t lc_n[3]={0xFFFFu,0xFFFFu,0xFFFFu},lc_x[3],lc_y[3];   /* spots' 1/64 cell, last 3 asked */
 static uint8_t lc_k;
 static int16_t lat_px,lat_py;      /* the player, 1/64 cell, this frame */
@@ -1088,8 +1127,7 @@ static int8_t lat_of(uint16_t n,uint8_t head){
     for(k=0u;k<3u;++k)if(lc_n[k]==n)break;
     if(k==3u){
         k=lc_k;if(++lc_k==3u)lc_k=0u;
-        node_xy(n,&lc_x[k],&lc_y[k]);lc_n[k]=n;
-        lc_x[k]<<=6;lc_y[k]<<=6;
+        view_xy(n,&lc_x[k],&lc_y[k]);lc_n[k]=n;
     }
     dx=lat_px-(int16_t)lc_x[k];dy=lat_py-(int16_t)lc_y[k];
     if(dx>127)dx=127;else if(dx<-127)dx=-127;
@@ -1352,6 +1390,18 @@ static void node_xy(uint16_t n,uint16_t *x,uint16_t *y){
     map2((uint16_t)(FR_EN_XY_BANK+(n>>12)));
     p=(const uint16_t *)(0x8000u+((n&4095u)<<2));
     *x=p[0];*y=p[1];
+}
+/* where a view was taken, 1/64 cell */
+static void view_xy(uint16_t v,uint16_t *x,uint16_t *y){
+    node_xy(spot_of(v),x,y);
+    *x<<=6;*y<<=6;
+#if FR_FINE
+    if(v>=FR_NODES){
+        v-=FR_NODES;
+        if(v&1u)*x+=16u;else *x-=16u;
+        if(v&2u)*y+=16u;else *y-=16u;
+    }
+#endif
 }
 
 /* node_at for the enemies: the grid row's start from the packer's table
@@ -1804,16 +1854,18 @@ static int16_t ratio128(int16_t r,int16_t f){
     return r<0?-(int16_t)q:(int16_t)q;
 }
 /* view node's spot, read once per view */
-static uint16_t e_vgx,e_vgy;
+static uint16_t e_vgx,e_vgy;         /* 1/64 cell */
+static uint16_t e_vspot;
 static int8_t e_vcs,e_vsn;
 static uint8_t e_vbase;
 static uint8_t e_vz;                 /* the view's floor */
 static void en_view(void){
     uint16_t th=(uint16_t)g_en_vhead<<FR_HEADING_SHIFT;
-    node_xy(g_en_vnode,&e_vgx,&e_vgy);
+    view_xy(g_en_vnode,&e_vgx,&e_vgy);
     e_vcs=fr_sin[(th+128u)&511u];e_vsn=fr_sin[th&511u];
     e_vbase=(uint8_t)(th>>1);
-    e_vz=zq(g_en_vnode);
+    e_vspot=spot_of(g_en_vnode);
+    e_vz=zq(e_vspot);
 }
 /* Where a monster at depth f, across r (units 1 << sh of 1/64 cell) goes
  * on screen: sx / px, its height h, feet vyf, bearing. -> x, or NOPLACE
@@ -1863,7 +1915,6 @@ static void en_shift(int16_t dgx,int16_t dgy){
     static uint8_t i,sh;
     /* the step in 1/64 cell (|d| < 4 cells), turned into the view: each
      * product fits 16 bits */
-    dgx<<=6;dgy<<=6;
     df=((dgx*e_vcs)>>7)+((dgy*e_vsn)>>7);
     dr=((dgy*e_vcs)>>7)-((dgx*e_vsn)>>7);
     for(i=0u;i<EN_NO;++i){
@@ -1899,7 +1950,7 @@ static void en_project(uint8_t i){
     o=en+i;
     o->vis=0u;
     if(!(o->flags&F_ACTIVE))return;
-    rx=o->x-(int16_t)(e_vgx<<6);ry=o->y-(int16_t)(e_vgy<<6);
+    rx=o->x-(int16_t)e_vgx;ry=o->y-(int16_t)e_vgy;
     len=(int16_t)alen(rx,ry);
     o->len=(uint16_t)len;
     /* units 1/16, 1/8, 1/4 or 1/2 cell, so that |rx|, |ry| < 128: the
@@ -1926,8 +1977,8 @@ static void en_project(uint8_t i){
     if(c0<0)c0=0;
     if(c1>19)c1=19;
     if(c0>c1)return;
-    map2((uint16_t)(FR_EN_DEPTH_BANK+(g_en_vnode>>6)));
-    dp=(const uint8_t *)(0x8000u+((g_en_vnode&63u)<<8));
+    map2((uint16_t)(FR_EN_DEPTH_BANK+(e_vspot>>6)));
+    dp=(const uint8_t *)(0x8000u+((e_vspot&63u)<<8));
     cm=o->cm;
     memset(cm,0,20u);
     cm+=c0;cd=e_cdir+c0;any=0u;
@@ -2477,7 +2528,7 @@ static void en_tasks(void){
 #endif
         if(EN_SHIFT&&same){
             int16_t dx=(int16_t)(e_vgx-ox),dy=(int16_t)(e_vgy-oy);
-            if(dx>-4&&dx<4&&dy>-4&&dy<4)en_shift(dx,dy);
+            if(dx>-256&&dx<256&&dy>-256&&dy<256)en_shift(dx,dy);
         }
         memset(e_dirty,1,sizeof e_dirty);e_ndirty=EN_NO;
     }
@@ -2692,6 +2743,7 @@ static uint16_t ar_wnode=0xFFFFu;
 volatile uint8_t g_ar_wait;     /* test: frames a view waited for its tiles */
 static uint8_t ar_ws;           /* frames the decoded view has waited */
 static uint8_t area_of(uint16_t node){
+    node=spot_of(node);
     map2(FR_AREA_BANK);
     return *(const uint8_t *)(0x8000u+node);
 }
@@ -3063,7 +3115,7 @@ step_blank_done:
         }
 #endif
         if(g_step_req&&stage==0u&&ta_node==tb_node&&ta_head==tb_head){
-            int16_t dz=(int16_t)zq(g_want)-(int16_t)zq(ta_node);   /* 2 units a count */
+            int16_t dz=(int16_t)zq(g_want)-(int16_t)zq(spot_of(ta_node));   /* 2 units a count */
             uint8_t az=(uint8_t)(dz<0?-dz:dz);
             g_step_req=0u;
             pend_node=g_want;pend_head=ta_head;
@@ -3143,12 +3195,14 @@ step_blank_done:
             ar_w=ar_q;
 #endif
         }
-        if(g_dq==0u&&(g_want!=l_node||want_head!=l_head)
+        {
+        uint16_t vw=view_now();
+        if(g_dq==0u&&(vw!=l_node||want_head!=l_head)
 #if FR_STEPS
            &&!g_step_req
 #endif
            ){
-            q_node=l_node=g_want;q_head=l_head=want_head;
+            q_node=l_node=vw;q_head=l_head=want_head;
 #if FR_AREAS
             ar_q=area_of(q_node);
 #endif
@@ -3156,6 +3210,7 @@ step_blank_done:
             locate(q_node,q_head);
             dec_begin_at(q_buf);q_vbank=g_dvbank;
             g_dq=1u;
+        }
         }
         if(g_dq==1u){
             dec_some(0u);
