@@ -1415,6 +1415,7 @@ static int16_t qmul(int16_t a,int16_t b){              /* |a| + |b| < 512 */
 /* 128 r / f for |r| <= 1.5 f, f > 0: eight restoring-division steps */
 static int16_t e_f[EN_NO],e_r[EN_NO];   /* each monster's last depth and offset (en_project, en_shift) */
 static uint8_t e_sh[EN_NO];              /* ... and their unit */
+static uint8_t e_fh[EN_NO];              /* ... and the view heading they are for */
 static int16_t ratio128(int16_t r,int16_t f){
     uint16_t n=(uint16_t)(r<0?-r:r),d=(uint16_t)f;
     uint8_t q=0u,b=64u;
@@ -1468,8 +1469,10 @@ static int16_t en_place(en_t *o,int16_t f,int16_t r,uint8_t sh){
     if(h>127)h=127;
     o->h=(uint8_t)h;
     if(fr_en_lodsel[((uint16_t)o->type<<7)+(uint8_t)h]==0xFFu)return NOPLACE;
-    o->sx=x;o->px=x;o->pvh=g_en_vhead;
-    o->bear=(uint16_t)(((uint16_t)g_en_vhead<<FR_HEADING_SHIFT)+(uint16_t)(int16_t)fr_en_atan[x<0?0:x>159?159:(uint8_t)x])&511u;
+    /* tagged with the heading it was worked out for (en_view's), not the
+     * one now: the blank slides it across from there if the view turned */
+    o->sx=x;o->px=x;o->pvh=e_phead;
+    o->bear=(uint16_t)(((uint16_t)e_phead<<FR_HEADING_SHIFT)+(uint16_t)(int16_t)fr_en_atan[x<0?0:x>159?159:(uint8_t)x])&511u;
     return x;
 }
 /* The view moved to a new spot (same heading): every shown monster's depth
@@ -1488,7 +1491,7 @@ static void en_shift(int16_t dgx,int16_t dgy){
     df=((dgx*e_vcs)>>7)+((dgy*e_vsn)>>7);
     dr=((dgy*e_vcs)>>7)-((dgx*e_vsn)>>7);
     for(i=0u;i<EN_NO;++i){
-        if(!e_vis[i])continue;
+        if(!e_vis[i]||e_fh[i]!=e_phead)continue;   /* for another heading: its projection fixes it */
         sh=e_sh[i];
         e_pdf[i]+=df>>sh;e_pdr[i]+=dr>>sh;e_spend=1u;
     }
@@ -1499,6 +1502,7 @@ static void en_shift_apply(void){
     e_spend=0u;
     for(i=0u;i<EN_NO;++i){
         if(!e_vis[i]||!(e_pdf[i]|e_pdr[i]))continue;
+        if(e_fh[i]!=e_phead){e_pdf[i]=e_pdr[i]=0;continue;}   /* the view turned since: drop it */
         {uint8_t v=VDP_VCOUNT;if(!on_window(v)||v>=0x60u){e_spend=1u;return;}}   /* the rest next task */
         sh=e_sh[i];
         f=e_f[i]-e_pdf[i];r=e_r[i]-e_pdr[i];
@@ -1535,7 +1539,7 @@ static void en_project(uint8_t i){
     r=(qmul(ry,e_vcs)-qmul(rx,e_vsn))>>7;
     if(f<(sh==2u?3:1))return;                              /* behind, or at the eye */
     if(r>f+(f>>1)||r<-f-(f>>1))return;                     /* well off the side */
-    e_f[i]=f;e_r[i]=r;e_sh[i]=sh;e_pdf[i]=e_pdr[i]=0;
+    e_f[i]=f;e_r[i]=r;e_sh[i]=sh;e_fh[i]=e_phead;e_pdf[i]=e_pdr[i]=0;
     x=en_place(o,f,r,sh);
     if(x==NOPLACE)return;
     h=o->h;
@@ -2018,6 +2022,7 @@ static void en_tasks(void){
     if(g_en_vnode!=e_pnode||g_en_vhead!=e_phead){
         uint16_t ox=e_vgx,oy=e_vgy;
         uint8_t same=(uint8_t)(g_en_vhead==e_phead&&e_pnode!=NONE);
+        if(!same){memset(e_pdf,0,sizeof e_pdf);memset(e_pdr,0,sizeof e_pdr);e_spend=0u;}   /* a turn: queued steps are for the old heading */
         e_pnode=g_en_vnode;e_phead=g_en_vhead;
         en_view();
 #ifndef EN_SHIFT
