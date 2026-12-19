@@ -12,6 +12,8 @@ by sweeps over the grid: the choices are its own best pair and the pairs its
   steady.py fine   --from BAKE --work DIR --depth D.npy --near 44  (spots by walls: four quarter views)
   steady.py fit    --from BAKE --work DIR --lam 0.1,0.3,1         (measures only)
   steady.py fit    --from BAKE --work DIR --lam 0.3 --out NEWBAKE (and writes it)
+  steady.py map    --from BAKE --work DIR --depth D.npy --fine-spots 1300 --lam .. --lam-floor .. --out NEWBAKE
+                   (the whole bake, area by area; resumable: run it again; --only 7 one area, no NEWBAKE)
 """
 import argparse, json, os, shutil, sys, time
 from pathlib import Path
@@ -85,6 +87,83 @@ def fine(o, mb, src, work):
     print("done", flush=True)
 
 
+def need(depth):
+    """Per spot, the nearest wall of its worst heading (the nearest tenth of a
+    90 degree view, units), then the mean over its 16 worst headings (for ties)."""
+    view = (np.arange(64)[:, None] * 4 + np.arange(-32, 32)) % 256
+    a = np.concatenate([np.partition((depth[i:i + 512].astype(np.float32) * 8 + 4)[:, view], 6, axis=2)[:, :, 6]
+                        for i in range(0, len(depth), 512)])
+    return a.min(1), np.sort(a, 1)[:, :16].mean(1)
+
+
+def whole_map(o, mb, src, work):
+    """Every area: its spots and its fine spots' quarters rendered to disk (4 bits a
+    channel), then fitted together (cells only follow neighbours of their own area)."""
+    import torch
+    cfg = mb.load_cfg(o.cfg); hd = cfg["headings"]; q = cfg["spacing"] / 4
+    nodes = mb.load_nodes(str(src))
+    area = np.load(src / "areas.npz")["area"]
+    w, tie = need(np.load(o.depth))
+    F = np.sort(np.lexsort((tie, w))[:o.fine_spots])
+    H = np.load(src / "view_hash.npy", mmap_mode="r")
+    parts = [(a, work / ("area%d" % a)) for a in np.argsort(np.bincount(area)) if o.only < 0 or a == o.only]
+    plan = {a: (np.nonzero(area == a)[0], F[area[F] == a]) for a, _ in parts}
+    total = sum(len(i) + 4 * len(f) for i, f in plan.values())
+    print("%d spots, %d of them fine (walls within %.0f units): %d view spots" % (
+        sum(len(i) for i, _ in plan.values()), sum(len(f) for _, f in plan.values()), w[F].max(), total), flush=True)
+    t0, shot = time.time(), 0
+    left = sum(len(plan[a][0]) + 4 * len(plan[a][1]) for a, d in parts if not (d / "rendered.json").exists())
+    for a, d in parts:
+        ids, f = plan[a]
+        if (d / "rendered.json").exists():
+            assert np.array_equal(np.load(d / "ids.npy"), ids) and np.array_equal(np.load(d / "fine.npy"), f), "another plan: use a new --work"
+            continue
+        d.mkdir(parents=True, exist_ok=True)
+        np.save(d / "ids.npy", ids); np.save(d / "fine.npy", f)
+        todo = [(i, *nodes[c][1:]) for i, c in enumerate(ids)]
+        todo += [(len(ids) + 4 * i + k, nodes[c][1] + (q if k & 1 else -q), nodes[c][2] - (q if k & 2 else -q), nodes[c][3])
+                 for i, c in enumerate(f) for k in range(4)]
+        same = 0
+        V = np.lib.format.open_memmap(str(d / "v16.npy"), mode="w+", dtype=np.uint16, shape=(len(todo), hd, 144, 160))
+        for k, h, img in mb.stream_views(o.soup, cfg, todo, str(d / "nodes.txt"), tracer="optix"):
+            p = img.astype(np.uint16) // 17
+            V[k, h] = p[..., 0] | p[..., 1] << 4 | p[..., 2] << 8
+            if k < len(ids):
+                same += bool(mb.view_hash(img) == H[ids[k] * hd + h])
+            if h == hd - 1:
+                shot += 1
+                if shot % 50 == 0:
+                    print("1/2 rendering area %d: %d / %d  eta %.0f min" % (a, shot, left, (time.time() - t0) / shot * (left - shot) / 60), flush=True)
+        V.flush(); del V
+        print("area %d: %d of %d views match the old bake's pixels" % (a, same, len(ids) * hd), flush=True)
+        json.dump({"same": same}, open(d / "rendered.json", "w"))
+    mb._TT.clear(); torch.cuda.empty_cache()
+    for a, d in parts:
+        if not (d / "fit.npy").exists():
+            print("2/2 fitting area %d (%d spots)" % (a, len(plan[a][0]) + 4 * len(plan[a][1])), flush=True)
+            fit(o, mb, src, d, part=True)
+            torch.cuda.empty_cache()
+    if o.only >= 0:
+        return
+    out = Path(o.out); out.mkdir(parents=True, exist_ok=True)
+    from rtx_bake import REDO_FILES
+    for f in REDO_FILES:
+        if (src / f).is_file() and not f.startswith("layouts"):
+            shutil.copy2(src / f, out / f)
+    order = np.concatenate([plan[a][1] for a, _ in parts])
+    for j, f in enumerate(("layouts.npy", "layouts_b.npy")):
+        L = np.empty((len(area) + 4 * len(order), hd, 360), np.uint16)
+        at = len(area)
+        for a, d in parts:
+            R = np.load(d / "fit.npy", mmap_mode="r")[j]
+            ids, fi = plan[a]
+            L[ids] = R[:len(ids)]
+            L[at:at + 4 * len(fi)] = R[len(ids):]; at += 4 * len(fi)
+        np.save(out / f, L.reshape(-1, 360))
+    np.save(out / "fine.npy", order)
+    print("wrote", out, flush=True)
+
+
 def graph(g, ids, F, allow):
     """Neighbours of the views shown side by side: (n + 4 len(F), 8) indices
     into ids + fine views + the spots outside (returned too), and weights."""
@@ -146,19 +225,24 @@ def floor_cells(depth, hd):
     return (zf[None, None, :, None] < z[:, :, None, :]).reshape(len(depth), hd, 360)
 
 
-def fit(o, mb, src, work):
+def fit(o, mb, src, work, part=False):
     import torch
     dev = torch.device("cuda")
     ids = np.load(work / "ids.npy")
-    V = np.load(work / "views.npy", mmap_mode="r")
+    V = np.load(work / "v16.npy") if part else np.load(work / "views.npy", mmap_mode="r")
     g = np.array(json.load(open(src / "lattice.json"))["grid"])
     hd, n = V.shape[1], len(ids)
     LA, LB = (np.load(src / f, mmap_mode="r") for f in ("layouts.npy", "layouts_b.npy"))
     fitters, fit_of, _ = mb.fitters_for(argparse.Namespace(out=str(src), gain=.05, max_b=o.max_b), dev)
     na = len(fitters) // 2
-    F = np.load(work / "fine.npy") if o.fine else np.zeros(0, np.int64)
+    F = np.load(work / "fine.npy") if o.fine or part else np.zeros(0, np.int64)
     spot, ext, nb, wt, col = graph(g, ids, F, lambda i, j: fit_of[i] % na == fit_of[j] % na)
-    if len(F):
+    if part and len(F):                          # the quarters' own best tiles
+        FA, FB = np.empty((2, 4 * len(F), hd, 360), np.int64)
+        for k in range(4 * len(F)):
+            p = V[len(ids) + k]
+            FA[k], FB[k] = fitters[fit_of[F[k // 4]]].run((np.stack([p & 15, p >> 4 & 15, p >> 8], -1) * 17).astype(np.uint8))[:2]
+    elif len(F):
         V = [V, np.load(work / "views_fine.npy", mmap_mode="r")]
         FA, FB = np.load(work / "fine_ab.npy").astype(np.int64)
     n0, n = n, n + 4 * len(F)
@@ -172,13 +256,27 @@ def fit(o, mb, src, work):
         if not len(F):
             return np.array(V[sel, h])
         return np.concatenate([np.array(V[0][sel[sel < n0], h]), np.array(V[1][sel[sel >= n0] - n0, h])])
+    luma = torch.tensor(mb.LUMA, device=dev)
+
+    def truth(sel, h, k):                        # mb.truth_features on the GPU, from the 4-bit views
+        out = []
+        for q in range(0, len(sel), 256):
+            p = torch.from_numpy(V[sel[q:q + 256], h].astype(np.int32)).to(dev)
+            rgb = torch.stack([p & 15, p >> 4 & 15, p >> 8], -1).float()
+            rgb = rgb.reshape(-1, 18, 8, 20, 8, 3).permute(0, 1, 3, 2, 4, 5).reshape(-1, 64, 3)
+            y = rgb @ luma
+            f = torch.stack([y, .5 * (rgb[..., 0] - y), .5 * (rgb[..., 2] - y)], 2)
+            for c, e in fitters[k].anim or []:
+                f[((rgb - torch.from_numpy(c).to(dev)).abs() < 1e-3).all(-1)] = torch.from_numpy(mb.vp.sentinel(e)).to(dev)
+            out.append(f.reshape(-1, 360, 192))
+        return torch.cat(out)
     cand = [torch.from_numpy(f.cand).to(dev) for f in fitters]
     K = [f.K for f in fitters]
     lams = [float(v) for v in o.lam.split(",")]
     FL = floor_cells(np.load(o.depth, mmap_mode="r")[sp], hd) if o.lam_floor else None
     rep = {l: np.zeros(6) for l in [0.] + lams}
-    outA = {l: np.empty((n, hd, 360), np.uint16) for l in lams}
-    outB = {l: np.empty((n, hd, 360), np.uint16) for l in lams}
+    outA = {lams[-1]: np.empty((n, hd, 360), np.uint16)}
+    outB = {lams[-1]: np.empty((n, hd, 360), np.uint16)}
 
     def index(w, k):                        # a name word -> candidate row (slot + flips), -1 when not this fitter's
         s = w & 511
@@ -187,11 +285,11 @@ def fit(o, mb, src, work):
     groups = [(k, torch.from_numpy(np.nonzero(fo == k)[0]).to(dev)) for k in np.unique(fo)]
     t0 = time.time()
     hs = range(0, hd, o.every)
-    assert not o.out or o.every == 1
+    assert part or not o.out or o.every == 1
     for h in hs:
         T = torch.empty((n, 360, 192), device=dev)
         for k, sel in groups:
-            T[sel] = torch.from_numpy(mb.truth_features(images(sel.cpu().numpy(), h), fitters[k].anim or [])).to(dev).reshape(-1, 360, 192)
+            T[sel] = truth(sel.cpu().numpy(), h, k) if part else torch.from_numpy(mb.truth_features(images(sel.cpu().numpy(), h), fitters[k].anim or [])).to(dev).reshape(-1, 360, 192)
 
         def err(sel, k, wa, wb):            # (m, 360) words -> error per pixel
             ia, ib = index(wa, k), index(wb, k)
@@ -267,14 +365,18 @@ def fit(o, mb, src, work):
                 cut = two & (rank >= o.max_b)
                 A[sel], B[sel], e[sel] = torch.where(cut, wS, A[sel]), torch.where(cut, wS, B[sel]), torch.where(cut, e1, e[sel])
             measure(l, A, B, e)
-            outA[l][:, h] = A[:n].cpu().numpy(); outB[l][:, h] = B[:n].cpu().numpy()
+            if l in outA:
+                outA[l][:, h] = A[:n].cpu().numpy(); outB[l][:, h] = B[:n].cpu().numpy()
         if h % 8 == 7:
             print("heading %d / %d  %.0fs" % (h + 1, hd, time.time() - t0), flush=True)
     print("   lam  err/px  A changed  B changed  either  B patches  p99 view err rise")
     for l, r in rep.items():
         print("%6.2f  %6.3f  %8.1f%%  %8.1f%%  %5.1f%%  %9.1f  %6.3f" % (l, r[0], 100 * r[1], 100 * r[2], 100 * r[3], r[4], r[5]))
     json.dump({str(l): r.tolist() for l, r in rep.items()}, open(work / "report.json", "w"))
-    if o.out:
+    if part:
+        np.save(work / "fit.tmp.npy", np.stack([outA[lams[-1]], outB[lams[-1]]]))
+        os.replace(work / "fit.tmp.npy", work / "fit.npy")
+    elif o.out:
         out = Path(o.out); l = lams[-1]
         assert out.resolve() != src.resolve()
         if not out.exists():
@@ -299,13 +401,15 @@ def fit(o, mb, src, work):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("mode", choices=["render", "fine", "fit"])
+    p.add_argument("mode", choices=["render", "fine", "fit", "map"])
     p.add_argument("--from", dest="src", required=True); p.add_argument("--work", required=True)
     p.add_argument("--box", default=""); p.add_argument("--lam", default="0.1,0.3,1"); p.add_argument("--out", default="")
     p.add_argument("--lam-floor", type=float, default=0, help="fit: the most lam a floor cell gets (needs --depth)")
     p.add_argument("--depth", default="", help="depth.npy of a pack with monsters")
     p.add_argument("--near", type=float, default=44, help="fine: a wall this near makes a spot fine (units)")
     p.add_argument("--fine", action="store_true", help="fit: with the fine mode's quarter views")
+    p.add_argument("--fine-spots", type=int, default=1300, help="map: how many spots, tightest first, get half spacing")
+    p.add_argument("--only", type=int, default=-1, help="map: one area only")
     p.add_argument("--every", type=int, default=1, help="fit: measure every Nth heading only")
     p.add_argument("--sweeps", type=int, default=10); p.add_argument("--max-b", type=int, default=64)
     p.add_argument("--cfg", default=str(HERE / "scenes/e1m1_route12.json")); p.add_argument("--soup", default="")
@@ -314,7 +418,7 @@ def main():
     o.soup = o.soup or str(ROOT / "build/meshbake" / SCENES["route12"][0])
     os.chdir(ROOT)
     import rtx_meshbake as mb
-    {"render": render, "fine": fine, "fit": fit}[o.mode](o, mb, Path(o.src).resolve(), Path(o.work).resolve())
+    {"render": render, "fine": fine, "fit": fit, "map": whole_map}[o.mode](o, mb, Path(o.src).resolve(), Path(o.work).resolve())
 
 
 if __name__ == "__main__":
