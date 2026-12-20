@@ -2721,6 +2721,9 @@ static void error_screen(void){
     for(;;){}
 }
 
+#if defined(FR_HOTSWAP) && FR_HOTSWAP
+static void hs_reset(void);
+#endif
 /* --- areas (tools/meshbake/areas.py) ---------------------------------------- */
 /* Each area has its own first palette and tiles FR_AREA_SHARED..359 (its
  * own); tiles below are shared. A spot in a buffer (bit 7 of its area byte)
@@ -2779,7 +2782,11 @@ static void ar_stream(uint8_t n){
     while(n){
         v=VDP_VCOUNT;
         if(v<BLANK_LINE||v>=0xE8u)break;
-        if(!ar_k)ar_tiles=0xFFu;
+        if(!ar_k){ar_tiles=0xFFu;
+#if FR_HOTSWAP
+            hs_reset();
+#endif
+        }
         vram_addr((uint16_t)((FR_AREA_SHARED+(uint16_t)ar_k)<<5));
         g_ar_n=32u;ar_out((const uint8_t *)(0x8000u+((uint16_t)ar_k<<5)));
         ++ar_k;--n;
@@ -2818,6 +2825,183 @@ static void ar_track(uint16_t node){
     a=(uint8_t)(ar_want&0x7Fu);
     if(a!=ar_tiles&&a!=ar_str){ar_str=a;ar_k=0u;}
     else if(a==ar_tiles&&ar_str!=0xFFu&&!ar_k)ar_str=0xFFu;   /* back before a tile went out */
+}
+#endif
+
+
+/* --- hot slots (tools/meshbake/hotswap.py, tools/freeroam/hspatch.py) ------- */
+/* In area HS_AREA, 64 of the area's own VRAM slots (HS_SLOTS) are HOT: every
+ * view of the area has a base layout on the other 296 tiles only, and a spot
+ * of the test box has, per 45 degree sector, a wish list of pool tiles (best
+ * first; entry = pool tile | home slot << 10) and each of its views a list of
+ * upgrades (a cell, its name word on a hot slot, the tile it needs).
+ *   - the writer's view: its upgrades whose tile is loaded go into the RAM
+ *     copy before each name write (A, and B after its patches);
+ *   - hs_swap (blank, when no name write is pending): the next wish-list
+ *     tiles not loaded, into their home slots, a few a blank while moving,
+ *     many at rest; a slot that a cell on screen shows (pinned) is skipped;
+ *   - hs_fix (blank): a tile that came in goes onto the cells of the views on
+ *     screen that want it (both tables).
+ * A swap so never changes a cell on screen. The area's tile streaming
+ * (ar_stream) rewrites the hot slots with the area's own tiles: nothing is
+ * loaded after that. */
+#ifndef FR_HOTSWAP
+#define FR_HOTSWAP 0
+#endif
+#if FR_HOTSWAP
+#include "hs_data.h"
+#define HS_NONE 0xFFFFu
+static const uint8_t hs_slot[64]=HS_SLOTS;   /* VRAM slot - 200 */
+static uint16_t hs_res[64];          /* pool tile | home << 10 in each hot slot, HS_NONE */
+static uint8_t hs_pin[64];           /* hot slot shown: bit 0 table A, bit 1 table B, bit 2 the writer's copy */
+static uint16_t hs_list[63];         /* the wish list now */
+static uint8_t hs_ln,hs_lk;          /* its length, the cursor */
+static uint16_t hs_lrec=HS_NONE;     /* its record */
+static uint8_t hs_quiet;             /* blanks since the writer took a view */
+static uint8_t hs_fixme;             /* a tile came in or a table changed: hs_fix */
+static uint8_t hs_need;              /* the writer's view still wants hs_apply */
+static uint8_t hs_dirty;             /* a hot slot holds a pool tile */
+/* upgrade lists: [0] table A, [1] table B, [2] the writer's: bank, address,
+ * count, and per entry 1 once its word is in */
+static uint16_t hs_ub[3];
+static const uint8_t *hs_uu[3];
+static uint8_t hs_un[3];
+static uint8_t hs_ud[3][32];
+
+/* A node's first record (sector 0), HS_NONE when it has none. */
+static uint16_t hs_rec(uint16_t node){
+    map2((uint16_t)(HS_NODE_BANK+(node>>13)));   /* past FR_NODES (fine views): 0xFFFF */
+    return ((const uint16_t *)0x8000u)[node&0x1FFFu];
+}
+/* The writer took a view: its wish list into RAM, its upgrade list (after the B patches). */
+static void hs_take(uint16_t node,uint8_t head,uint16_t bank,const uint8_t *bsrc){
+    uint16_t r=hs_rec(node);
+    const uint8_t *p;
+    hs_un[2]=0u;hs_quiet=0u;hs_need=1u;
+    if(r==HS_NONE){hs_ln=0u;hs_lrec=r;return;}
+    r+=(uint16_t)(head>>3);
+    if(r!=hs_lrec){
+        hs_lrec=r;hs_lk=0u;
+        map2((uint16_t)(HS_LIST_BANK+(r>>7)));
+        p=(const uint8_t *)(0x8000u+((r&127u)<<7));
+        hs_ln=p[0];
+        memcpy(hs_list,p+1,(uint16_t)hs_ln<<1);
+    }
+    map2(bank);
+    p=bsrc+1u+3u*(uint16_t)bsrc[0];
+    hs_ub[2]=bank;hs_un[2]=p[0];hs_uu[2]=p+1;
+}
+/* Walk list u (0, 1 a table, 2 the writer's copy): every entry not in yet
+ * whose tile is loaded goes in, into VRAM (tables, in the blank) or into the
+ * RAM copy; its slot is pinned. */
+static void hs_walk(uint8_t u){
+    const uint8_t *e;
+    uint8_t k,h,*d=hs_ud[u],*w;
+    uint16_t c=0u,t;
+    map2(hs_ub[u]);
+    e=hs_uu[u];
+    for(k=0u;k<hs_un[u];++k,e+=5u){
+        c+=e[0];
+        if(d[k])continue;
+        t=*(const uint16_t *)(e+3);
+        h=(uint8_t)(t>>10);
+        if(hs_res[h]!=t)continue;
+        if(u==2u){
+            w=(uint8_t *)(((uint16_t)g_wbuf_hi<<8)+(c<<1));
+            w[0]=e[1];w[1]=e[2];
+        }else{
+            uint8_t v=VDP_VCOUNT,r=0u,x;
+            uint16_t a,cc=c;
+            if(v<BLANK_LINE||v>=0xE8u){hs_fixme=1u;return;}   /* the rest next blank */
+            while(cc>=20u){cc-=20u;++r;}
+            x=(uint8_t)cc;
+            /* map row 3 + r, column 6 + x; fr_write repeats the edge columns and rows */
+            a=(uint16_t)((u?0x3000u:0x3800u)+((uint16_t)(NT_ROW0+r)<<6)+((uint16_t)(6u+x)<<1));
+            for(;;){
+                vram_addr(a);VDP_DATA=e[1];VDP_DATA=e[2];
+                if(x==0u){vram_addr((uint16_t)(a-2u));VDP_DATA=e[1];VDP_DATA=e[2];}
+                else if(x==19u){vram_addr((uint16_t)(a+2u));VDP_DATA=e[1];VDP_DATA=e[2];}
+                if(r==0u){a-=64u;r=0xFFu;}
+                else if(r==17u){a+=64u;r=0xFFu;}
+                else break;
+            }
+        }
+        d[k]=1u;
+        hs_pin[h]|=(uint8_t)(1u<<u);
+    }
+}
+/* The writer's loaded upgrades into its RAM copy (before each name write). */
+static void hs_apply(void){
+    uint8_t k;
+    for(k=0u;k<64u;++k)hs_pin[k]&=3u;
+    memset(hs_ud[2],0,32);
+    if(hs_un[2]&&ar_tiles==HS_AREA&&ar_str==0xFFu)hs_walk(2u);
+}
+/* A name write of the writer's view went into table tab (0 A, 1 B); with
+ * bare, without its upgrades (a step, boot: hs_fix adds them). */
+static void hs_wrote(uint8_t tab,uint8_t bare){
+    uint8_t k,m=(uint8_t)(1u<<tab);
+    for(k=0u;k<64u;++k){
+        hs_pin[k]&=(uint8_t)~m;
+        if(!bare&&(hs_pin[k]&4u))hs_pin[k]|=m;
+    }
+    hs_ub[tab]=hs_ub[2];hs_uu[tab]=hs_uu[2];hs_un[tab]=hs_un[2];
+    if(bare)memset(hs_ud[tab],0,32);else memcpy(hs_ud[tab],hs_ud[2],32);
+    hs_lk=0u;hs_fixme=1u;                    /* pins changed: the list again */
+}
+/* The area's tiles were rewritten (ar_stream): nothing loaded, nothing shown. */
+static void hs_reset(void){
+    uint8_t k;
+    for(k=0u;k<64u;++k)hs_res[k]=HS_NONE;
+    memset(hs_pin,0,64);memset(hs_ud,0,64);
+    hs_dirty=0u;
+    hs_lk=0u;
+}
+/* A tile (32 bytes in slot 2) into hot slot h. */
+static void hs_tile(uint8_t h,const uint8_t *src){
+    vram_addr((uint16_t)((200u+hs_slot[h])<<5));
+    g_ar_n=32u;ar_out(src);
+}
+/* In the blank: up to n wish-list tiles into their home slots. */
+static void hs_swap(uint8_t n){
+    uint16_t t;
+    uint8_t h,v;
+    while(n&&hs_lk<hs_ln){
+        t=hs_list[hs_lk];
+        h=(uint8_t)(t>>10);
+        if(hs_res[h]!=t&&!hs_pin[h]){              /* not loaded, not on screen */
+            v=VDP_VCOUNT;
+            if(v<BLANK_LINE||v>=0xE8u)return;
+            map2((uint16_t)(HS_POOL_BANK+((t&1023u)>>9)));
+            hs_tile(h,(const uint8_t *)(0x8000u+((t&511u)<<5)));
+            hs_res[h]=t;hs_fixme=1u;hs_dirty=1u;--n;
+        }
+        ++hs_lk;
+    }
+}
+/* The area's own views outside the box use the hot slots' own tiles: such a
+ * view waits (hs_ok) until hs_restore has put them back. */
+static uint8_t hs_ok(uint16_t node){
+    return (uint8_t)(!hs_dirty||area_of(node)!=HS_AREA||hs_rec(node)!=HS_NONE);
+}
+static void hs_restore(void){
+    uint8_t h,v;
+    map2((uint16_t)(FR_AREA_BANK+1u+HS_AREA));
+    for(h=0u;h<64u;++h){
+        if(hs_res[h]==HS_NONE)continue;
+        v=VDP_VCOUNT;
+        if(v<BLANK_LINE||v>=0xE8u)return;
+        hs_tile(h,(const uint8_t *)(0x8000u+((uint16_t)hs_slot[h]<<5)));
+        hs_res[h]=HS_NONE;
+    }
+    hs_dirty=0u;
+}
+/* The blank's hot-slot work (no name write pending). */
+static void hs_blank(void){
+    if(ar_tiles!=HS_AREA||ar_str!=0xFFu)return;
+    if(hs_quiet<255u)++hs_quiet;
+    hs_swap(hs_quiet<2u?0u:(hs_quiet<9u?HS_WALK_TILES:HS_REST_TILES));
+    if(hs_fixme){hs_fixme=0u;hs_walk(0u);hs_walk(1u);}
 }
 #endif
 
@@ -2901,6 +3085,11 @@ void main(void){
     g_wtab=TAB_A;fr_write();
     map2(g_vbank);fr_patch();
     g_wtab=TAB_B;fr_write();
+#if FR_HOTSWAP
+    hs_reset();
+    hs_take(pend_node,pend_head,g_dvbank,g_bsrc);hs_need=0u;
+    hs_wrote(0u,1u);hs_wrote(1u,1u);
+#endif
     phase=0u;set_r2(R2_A);
     set_scroll(scroll_for(ta_head));
     stage=0u;
@@ -2929,7 +3118,12 @@ void main(void){
             /* a step: sub-height st_k (1..4), its first blank writes */
             uint8_t ok=(uint8_t)(s>=BLANK_LINE&&s<WRITE_LAST);
             if(st_need){
-                if(ok){g_wtab=st_need;fr_write();g_fr_wend=VDP_VCOUNT;st_need=0u;
+                if(ok){g_wtab=st_need;fr_write();g_fr_wend=VDP_VCOUNT;
+#if FR_HOTSWAP
+                    hs_take(pend_node,pend_head,g_dvbank,g_bsrc);hs_need=0u;
+                    hs_wrote((uint8_t)(st_need!=TAB_A),1u);
+#endif
+                    st_need=0u;
 #if FR_AREAS
                     if((uint8_t)(ar_w&0x7Fu)!=ar_pal)ar_palette((uint8_t)(ar_w&0x7Fu));
 #endif
@@ -2989,10 +3183,16 @@ void main(void){
             uint8_t to_a=(uint8_t)(stage==1u?phase:w_in_b);
             g_fr_t[3]=s;
             if(to_a){g_wtab=TAB_A;fr_write();ta_node=pend_node;ta_head=pend_head;phase=0u;
+#if FR_HOTSWAP
+                hs_wrote(0u,0u);
+#endif
 #if FR_AREAS
                 ar_ta=ar_w;
 #endif
             }else{g_wtab=TAB_B;fr_write();tb_node=pend_node;tb_head=pend_head;phase=1u;
+#if FR_HOTSWAP
+                hs_wrote(1u,0u);
+#endif
 #if FR_AREAS
                 ar_tb=ar_w;
 #endif
@@ -3048,6 +3248,14 @@ step_blank_done:
 #if FR_AREAS
         /* the next area's tiles: a few a blank, the whole blank while a view waits for them */
         ar_stream((uint8_t)(g_dq==2u&&!ar_ready(ar_q)?255u:(stage==0u&&g_dq==0u?16u:8u)));
+#if FR_HOTSWAP
+        if(hs_dirty&&ar_tiles==HS_AREA&&!hs_ok(g_want))hs_restore();
+        else if(stage==0u
+#if FR_STEPS
+           &&!st_k
+#endif
+           )hs_blank();
+#endif
         {uint8_t v=VDP_VCOUNT;if(v>=BLANK_LINE&&v<0xF0u)ar_anim();}
 #endif
 #if !FR_BLEND
@@ -3060,11 +3268,17 @@ step_blank_done:
 #if FR_AREAS
            &&ar_ready(ar_q)
 #endif
+#if FR_HOTSWAP
+           &&hs_ok(q_node)
+#endif
            ){
             pend_node=q_node;pend_head=q_head;w_buf=q_buf;w_vbank=q_vbank;w_bsrc=q_bsrc;
             g_wbuf_hi=w_buf;g_dq=0u;stage=1u;
 #if FR_AREAS
             ar_w=ar_q;
+#endif
+#if FR_HOTSWAP
+            hs_take(pend_node,pend_head,w_vbank,w_bsrc);
 #endif
         }
 #endif
@@ -3114,7 +3328,11 @@ step_blank_done:
             ar_track(g_want);goto work_done;                         /* a step into an area not loaded: later */
         }
 #endif
-        if(g_step_req&&stage==0u&&ta_node==tb_node&&ta_head==tb_head){
+        if(g_step_req&&stage==0u&&ta_node==tb_node&&ta_head==tb_head
+#if FR_HOTSWAP
+           &&hs_ok(g_want)
+#endif
+           ){
             int16_t dz=(int16_t)zq(g_want)-(int16_t)zq(spot_of(ta_node));   /* 2 units a count */
             uint8_t az=(uint8_t)(dz<0?-dz:dz);
             g_step_req=0u;
@@ -3175,6 +3393,9 @@ step_blank_done:
             map2(w_vbank);g_bsrc=w_bsrc;g_wbuf_hi=w_buf;
             fr_patch();
             stage=3u;
+#if FR_HOTSWAP
+            hs_need=1u;
+#endif
         }
 #if FR_AREAS
         ar_track(g_want);
@@ -3188,11 +3409,17 @@ step_blank_done:
 #if FR_AREAS
            &&ar_ready(ar_q)
 #endif
+#if FR_HOTSWAP
+           &&hs_ok(q_node)
+#endif
            ){            /* the writer takes the decoded view */
             pend_node=q_node;pend_head=q_head;w_buf=q_buf;w_vbank=q_vbank;w_bsrc=q_bsrc;
             g_wbuf_hi=w_buf;g_dq=0u;stage=1u;
 #if FR_AREAS
             ar_w=ar_q;
+#endif
+#if FR_HOTSWAP
+            hs_take(pend_node,pend_head,w_vbank,w_bsrc);
 #endif
         }
         {
@@ -3246,6 +3473,10 @@ work_done:
                 lat_v=lat_of(n,h);
             }
         }
+#endif
+#if FR_HOTSWAP
+        /* the writer's view: its loaded upgrades into the RAM copy, before its write */
+        if(hs_need&&(stage==1u||stage==3u)){hs_need=0u;hs_apply();}
 #endif
         g_fr_t[2]=VDP_VCOUNT;
         g_fr_vline=VDP_VCOUNT;

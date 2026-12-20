@@ -303,6 +303,7 @@ def fit(o, src, work):
     say("upgrades, at most %d cells a view" % o.cap)
     UC = np.full((n, hd, o.cap), 0xFFFF, np.uint16)
     UW = np.zeros((n, hd, o.cap), np.uint16)
+    UT = np.full((n, hd, o.cap), -1, np.int16)
     eh = np.empty((n, hd, 360), np.float16)
     hot_word = hot_slots[home]                                 # pool tile -> VRAM slot
     for i in range(n):
@@ -329,10 +330,11 @@ def fit(o, src, work):
             order = np.sort(order)                              # cells in screen order (gap coding)
             UC[i, h, :len(order)] = order
             tt, ff = lt[j[order] % len(lt)], j[order] // len(lt)
+            UT[i, h, :len(order)] = tt
             UW[i, h, :len(order)] = (hot_word[tt] | ((ff & 1) << 9) | ((ff >> 1) << 10) | (pool[tt, 0].astype(np.int64) << 11))
             e2 = eb.copy(); e2[order] = dm[order]
             eh[i, h] = e2
-    np.savez(work / "upgrades.npz", cell=UC, word=UW, hot_slots=hot_slots, static=static, area=a)
+    np.savez(work / "upgrades.npz", cell=UC, word=UW, tile=UT, hot_slots=hot_slots, static=static, area=a)
 
     # report
     pain_w = E[3].astype(np.float32)                                                  # importance
@@ -557,7 +559,7 @@ def main():
     p.add_argument("--from", dest="src", required=True); p.add_argument("--work", required=True)
     p.add_argument("--box", default="")
     p.add_argument("--depth", default="", help="depth.npy of the bake's pack (pack_enemy's wall distances)")
-    p.add_argument("--pool", type=int, default=1024); p.add_argument("--cap", type=int, default=32)
+    p.add_argument("--pool", type=int, default=1000); p.add_argument("--cap", type=int, default=31)
     p.add_argument("--max-b", type=int, default=64); p.add_argument("--sample", type=int, default=400)
     p.add_argument("--max-train", type=int, default=150000); p.add_argument("--iters", type=int, default=8)
     p.add_argument("--blur", type=int, default=2); p.add_argument("--lam", type=float, default=0.6)
