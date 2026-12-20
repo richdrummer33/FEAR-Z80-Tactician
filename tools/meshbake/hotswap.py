@@ -114,7 +114,7 @@ def render(o, src, work):
     t0, same, done = time.time(), 0, 0
     print("rendering %d spots x %d headings" % (len(ids), hd), flush=True)
     for k, h, img in mb.stream_views(soup, cfg, [nodes[i] for i in ids], str(work / "nodes.txt"), tracer="optix"):
-        p = img.astype(np.uint16) // 17
+        p = (img.astype(np.uint16) + 8) // 17  # round, not floor: floor darkened every target by ~half a step
         V[at[k], h] = p[..., 0] | p[..., 1] << 4 | p[..., 2] << 8
         same += bool(mb.view_hash(img) == H[k * hd + h])
         if h == hd - 1:
