@@ -394,7 +394,7 @@ def sheet(o, src, work, mb, full, pool, hot_slots, home, rgb):
     from PIL import Image, ImageDraw
     V = np.load(work / "v16.npy", mmap_mode="r")
     TAB = np.load(work / "today_ab.npy", mmap_mode="r"); BAB = np.load(work / "base_ab.npy", mmap_mode="r")
-    U = np.load(work / "upgrades.npz"); LST = np.load(work / "lists.npy")
+    U = dict(np.load(work / "upgrades.npz")); LST = np.load(work / "lists.npy")
     E = np.load(work / "err.npy", mmap_mode="r")
     n, hd = V.shape[:2]
     prgb = np.asarray(rgb, np.float32)
@@ -432,7 +432,7 @@ def sim(o, src, work):
     ids = np.load(work / "ids.npy"); V = np.load(work / "v16.npy", mmap_mode="r")
     n, hd = V.shape[:2]
     TAB = np.load(work / "today_ab.npy", mmap_mode="r"); BAB = np.load(work / "base_ab.npy", mmap_mode="r")
-    U = np.load(work / "upgrades.npz"); LST = np.load(work / "lists.npy"); home = np.load(work / "homes.npy")
+    U = dict(np.load(work / "upgrades.npz")); LST = np.load(work / "lists.npy"); home = np.load(work / "homes.npy")
     pool = np.load(work / "pool.npy")
     ar = A.load(str(src)); a = int(U["area"]); rgb = ar["rgb15"][a]; full = A.vocab_of(ar, a)
     hot_slots = U["hot_slots"]; prgb = np.asarray(rgb, np.float32)

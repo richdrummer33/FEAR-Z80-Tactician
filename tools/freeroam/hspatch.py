@@ -86,7 +86,7 @@ def main():
     work = a.work
     ids = np.load(os.path.join(work, "ids.npy"))
     BAB = np.load(os.path.join(work, "base_ab.npy"), mmap_mode="r")
-    U = np.load(os.path.join(work, "upgrades.npz"))
+    U = dict(np.load(os.path.join(work, "upgrades.npz")))
     LST = np.load(os.path.join(work, "lists.npy")); home = np.load(os.path.join(work, "homes.npy"))
     pool = np.load(os.path.join(work, "pool.npy"))
     hot_slots, area_id = U["hot_slots"], int(U["area"])
