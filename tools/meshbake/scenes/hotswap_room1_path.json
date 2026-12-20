@@ -1,0 +1,6 @@
+{
+ "comment": "hotswap.py sim: room 1's pillar rectangle (box 211,117,247,154 on route12). Walk west 16 spots at a pillar's face, stand 2 s, look round, then walk north between the pillars and sprint back.",
+ "start": [237, 147],
+ "script": [["hold", 30], ["walk", [221, 147]], ["hold", 120], ["turn", 360, 120], ["hold", 30],
+            ["walk", [229, 147]], ["walk", [229, 119]], ["hold", 90], ["walk", [229, 150], 256], ["hold", 60]]
+}
