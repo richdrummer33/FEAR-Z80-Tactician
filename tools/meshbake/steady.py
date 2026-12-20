@@ -126,7 +126,7 @@ def whole_map(o, mb, src, work):
         same = 0
         V = np.lib.format.open_memmap(str(d / "v16.npy"), mode="w+", dtype=np.uint16, shape=(len(todo), hd, 144, 160))
         for k, h, img in mb.stream_views(o.soup, cfg, todo, str(d / "nodes.txt"), tracer="optix"):
-            p = img.astype(np.uint16) // 17
+            p = (img.astype(np.uint16) + 8) // 17  # round, not floor (floor darkens ~half a step)
             V[k, h] = p[..., 0] | p[..., 1] << 4 | p[..., 2] << 8
             if k < len(ids):
                 same += bool(mb.view_hash(img) == H[ids[k] * hd + h])
