@@ -25,15 +25,16 @@ typedef struct { uint8_t first[TILE_W + 2], row[RUNS]; uint16_t depth[RUNS]; } w
 #define RBUF_BYTES (14 * SECTOR)
 #define STRIP_W 8
 
-/* The index, memory-mapped in the 4 MiB external flash. Little endian. */
+/* The index, in the chip's own flash behind the program. Little endian. */
 typedef struct {
-    uint32_t magic;                     /* "WIO3" */
+    uint32_t magic;                     /* "WIO4" */
     uint16_t nx, ny, spots, spacing;    /* walking grid, panorama count, world units per cell */
     uint16_t pal[256];                  /* RGB565, bytes swapped for the LCD */
-    /* then: uint32_t sector[spots]; uint16_t size[spots][TILE_N], cell[spots][3] (where
+    /* then: uint32_t sector[spots]; uint8_t len[spots][TILE_N / 2] (sectors a tile
+     * takes, two to a byte, low half first); uint16_t cell[spots][3] (where
      * each was baked: column, row, eye height), grid[ny][nx] (the spot nearest a cell, 0xFFFF: a wall) */
 } wio_index_t;
-#define WIO_MAGIC 0x334F4957u
+#define WIO_MAGIC 0x344F4957u
 
 typedef struct {
     uint32_t frames;                    /* pictures sent to the LCD */

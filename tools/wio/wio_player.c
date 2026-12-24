@@ -31,7 +31,7 @@ static struct {
     uint16_t strip[2][STRIP_W * LCD_H];
     uint32_t key[SLOTS];                /* what a slot holds, or will once unpacked */
     uint8_t loaded[SLOTS];
-    struct { uint8_t state, slot; uint16_t size; } rb[2];
+    struct { uint8_t state, slot, n; } rb[2];
     uint16_t col_yaw[LCD_W];            /* angle of each screen column from the middle */
     float col_cos[LCD_W];               /* panorama rows per screen row */
     const uint8_t *col[VIEW_TILES * TILE_W];    /* the view's panorama columns, left to right */
@@ -39,7 +39,7 @@ static struct {
     uint16_t pal[256];                  /* a copy: read for every pixel, and external flash is slow */
     const wio_index_t *ix;
     const uint32_t *sector;
-    const uint16_t *size;
+    const uint8_t *len;
     const uint16_t *cell;
     const uint16_t *grid;
     int load_spot;
@@ -138,15 +138,15 @@ static int start_read(int rb, int spot, int tile, int urgent)
 {
     int s = victim(urgent);
     if (s < 0) return 0;
-    const uint16_t *sz = g.size + spot * TILE_N;
+    const uint8_t *len = g.len + spot * (TILE_N / 2);
     uint32_t sec = g.sector[spot];
-    for (int i = 0; i < tile; i++) sec += (sz[i] + SECTOR - 1u) / SECTOR;
-    uint32_t n = (sz[tile] + SECTOR - 1u) / SECTOR;
+    for (int i = 0; i < tile; i++) sec += len[i >> 1] >> (i & 1) * 4 & 15;
+    uint32_t n = len[tile >> 1] >> (tile & 1) * 4 & 15;
     g.key[s] = KEY(spot, tile);
     g.loaded[s] = 0;
     g.rb[rb].state = RB_READING;
     g.rb[rb].slot = (uint8_t)s;
-    g.rb[rb].size = sz[tile];
+    g.rb[rb].n = (uint8_t)n;
     g.st.sd_bytes += n * SECTOR;
     hal_sd_start(sec, n, g.rbuf[rb]);
     return 1;
@@ -189,8 +189,9 @@ static void pump(void)
     for (int i = 0; i < 2; i++)
         if (g.rb[i].state == RB_READY) {
             int s = g.rb[i].slot;
-            uint32_t seqs = 0;
-            if (lz4_unpack(g.rbuf[i], g.rb[i].size, g.slot[s], SLOT_BYTES, &seqs) != (int)SLOT_BYTES) {
+            uint32_t seqs = 0, size = g.rbuf[i][0] | (uint32_t)g.rbuf[i][1] << 8;     /* a tile starts with its size */
+            if (size > g.rb[i].n * (uint32_t)SECTOR - 2
+                || lz4_unpack(g.rbuf[i] + 2, size, g.slot[s], SLOT_BYTES, &seqs) != (int)SLOT_BYTES) {
                 g.st.errors++;
                 g.key[s] = NONE;
             }
@@ -467,8 +468,8 @@ int wio_init(const void *flash, float x, float y, uint16_t yaw, float walk, floa
     if (g.ix->magic != WIO_MAGIC) return -1;
     memcpy(g.pal, g.ix->pal, sizeof g.pal);
     g.sector = (const uint32_t *)(g.ix + 1);
-    g.size = (const uint16_t *)(g.sector + g.ix->spots);
-    g.cell = g.size + (uint32_t)g.ix->spots * TILE_N;
+    g.len = (const uint8_t *)(g.sector + g.ix->spots);
+    g.cell = (const uint16_t *)(g.len + (uint32_t)g.ix->spots * (TILE_N / 2));
     g.grid = g.cell + (uint32_t)g.ix->spots * 3;
     for (int i = 0; i < SLOTS; i++) g.key[i] = NONE;
     for (int i = 0; i < LCD_W; i++) {

@@ -75,7 +75,7 @@ class Wio:
         x, y = x - J["x0"], y - J["y0"]
         if spot is None:
             n = int(np.frombuffer(self.flash, "<u2", 1, 8)[0])
-            g = np.frombuffer(self.flash, "<u2", J["nx"] * J["ny"], 524 + n * 74).reshape(J["ny"], J["nx"])
+            g = np.frombuffer(self.flash, "<u2", J["nx"] * J["ny"], 524 + n * 26).reshape(J["ny"], J["nx"])
             spot = int(g[int(y / J["spacing"] + 0.5), int(x / J["spacing"] + 0.5)])
         assert self.d.wio_look(spot, x, y, J["spots"][spot][2] if z is None else z, int(yaw)) == 0 and self.d.host_bad() == 0
         return self.rgb()

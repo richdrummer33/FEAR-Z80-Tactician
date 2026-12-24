@@ -14,6 +14,7 @@ hardware. **No real Wio was involved.**
 | `host_hal.c` | Those functions on a simulated clock: LCD wire, card, CPU |
 | `wio_sim.py` | `test`, `record` (mp4 beside the Game Gear bake), `play` (a window) |
 | `m4_sim.py`, `qemu/` | The same player as real ARM code on an emulated Cortex-M4, cycles counted |
+| `device/` | The real Wio's drivers, start-up and hardware check, and a pretend Wio to test them on: [DEVICE.md](DEVICE.md) |
 | `armcheck.sh` | Compiles the player for Cortex-M4F with clang in WSL: size and assembly |
 
 ## Run
@@ -129,6 +130,6 @@ pretend LCD and card (`qemu/m4_board.c`, not counted) run beside it.
   real core should need fewer.
 - The warped player's code is bigger than the SAMD51's 4 KiB cache: about 87,000
   misses in 10 s, under 0.1% of the time at an assumed 10 cycles each.
-- Not counted: DMA slowing the CPU's RAM accesses, reads of the index in external
-  flash, interrupts. The real drivers are not written; each start is charged 300
-  cycles and each poll 10, both guesses.
+- Not counted: DMA slowing the CPU's RAM accesses, reads of the index in
+  flash, interrupts. The drivers in `device/` are not part of this count; each start is
+  charged 300 cycles and each poll 10, both guesses.

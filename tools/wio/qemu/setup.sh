@@ -10,7 +10,7 @@ mkdir -p "$W"/{debs,apt/lists/partial,apt/cache/archives/partial}
 cd "$W/debs"
 O="-o Dir::State::Lists=$W/apt/lists -o Dir::Cache=$W/apt/cache"
 apt-get $O update > /dev/null
-apt-get $O download libglib2.0-dev libglib2.0-dev-bin libcapstone-dev libcapstone4 libpcre3-dev libffi-dev \
+apt-get $O download mtools libglib2.0-dev libglib2.0-dev-bin libcapstone-dev libcapstone4 libpcre3-dev libffi-dev \
     zlib1g-dev libmount-dev libblkid-dev libselinux1-dev libsepol-dev libpcre2-dev \
     gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-dev libnewlib-arm-none-eabi
 for d in *.deb; do dpkg -x "$d" "$R"; done

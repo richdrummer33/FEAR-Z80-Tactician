@@ -1,35 +1,60 @@
 # Getting the player onto a real Wio Terminal
 
-Not built yet, and never run on a real Wio. Pins and limits come from Seeed's board
-files and schematic, the SAM D5x and ILI9341 datasheets, Zephyr, TinyGo and LovyanGFX.
+Built, but never run on a real Wio. Pins and limits come from Seeed's board files and
+schematic, the SAM D5x and ILI9341 datasheets, Zephyr, TinyGo and LovyanGFX.
 
-## What changes in the code
+    python tools/wio/device/device.py build/wio/route          # writes build/wio/route/device/
+    python tools/wio/device/device.py build/wio/room12 --test  # also runs it on a pretend Wio, 50 s
 
-`wio_player.c` stays as it is: it reaches hardware only through `wio_hal.h`. New is
-one file with that header's six functions, start-up, and a loader:
+| File | What |
+|---|---|
+| `wio_check.uf2` | hardware check: colour bars, buttons, card speed; nothing of Doom's in it |
+| `wio_player.uf2` | the player, display clock 25 MHz: at most 20 fps |
+| `wio_fast.uf2` | the same at 50 MHz: about 37 fps, if the display takes it |
+| `WIO.BIN` | the pictures, for the card |
+
+All but the check derive from the Doom WAD: never commit or publish them.
+
+## The code, in `device/`
+
+`wio_player.c` is the same file the PC and the emulator run. It reaches hardware only
+through the six functions of `wio_hal.h`, which `wio_board.c` provides:
 
 | Function | On the Wio |
 |---|---|
-| `hal_us` | a 32-bit timer counting microseconds |
+| `hal_us` | the CPU's cycle counter over 120 |
 | `hal_buttons` | read ports C and D, flip (pressed = 0) |
 | `hal_lcd_start`, `hal_lcd_done` | set a window, then one DMA transfer of 3,840 bytes |
-| `hal_sd_start`, `hal_sd_done` | read command, wait for the card's start token, DMA; the wait has to run from `hal_sd_done`, not block |
+| `hal_sd_start`, `hal_sd_done` | read command, then it runs by itself: a 20 us tick looks for each block's start token, DMA moves the block, its interrupt goes on to the next |
+
+`wio_main.c` has start-up, the loader and the check. `samd51.h` has the register
+numbers. `wio_model.c` is the pretend Wio: the chip's registers, an ILI9341 and an SD
+card, byte by byte, on QEMU's Cortex-M4. It stops at any register, bit or order it does
+not expect.
+
+Tested on it: the player's pictures equal the PC's (over 99.99% of pixels) at both
+display speeds; the card is read through a real FAT32 image, with and without a
+partition table; a file in pieces and a missing card give a message. 73 register numbers
+were also compared with Microchip's own C headers: all equal. The model comes from the
+same reading of the datasheets as the drivers, so it cannot show a misread one, and it
+says nothing about signal quality or real timing.
 
 ## Memory
 
 | Where | Address | Size | What |
 |---|---|---|---|
 | Internal flash | 0x00000000 | 16 KB | the bootloader: never touch |
-| Internal flash | 0x00004000 | 496 KB | the program, about 15 KB |
-| RAM | 0x20000000 | 192 KB | player 175 KB, the rest for stack and drivers |
-| External flash (W25Q32), mapped by the QSPI unit | 0x04000000 | 4 MB | the index, `flash.bin`; about 1 MB for the whole route |
-| microSD | | 1.7 GB | `sd.bin`, a plain file on a FAT32 card |
+| Internal flash | 0x00004000 | 496 KB | the program, 17 KB, then the index: 425 KB for the whole route |
+| RAM | 0x20000000 | 192 KB | player 175 KB, drivers 7 KB, stack 6 KB kept (1 KB used) |
+| External flash (W25Q32) | | 4 MB | not used |
+| microSD | | 1.7 GB | `WIO.BIN`, a plain file on a FAT32 card |
 
 - The program must link at 0x4000. The emulator build links at 0.
-- `flash.bin` also goes on the card. On first start the program copies it to the
-  external flash, so nothing has to write that chip over USB. That erases whatever
-  the external flash held.
-- `sd.bin` must lie in one piece on the card, because the player reads by sector
+- The index holds a spot's place on the card, its tiles' lengths in sectors (half a byte
+  each) and the grid that finds the nearest spot. A map over about 1.15 times the
+  route's size would not fit and needs the external flash.
+- The program checks that the card's file has the size it was built with.
+- `WIO.BIN` must lie in one piece on the card, because the player reads by sector
   number. Format the card, copy the file first; the loader checks and says if not.
 
 ## Display: ILI9341, 320x240, write over SPI
@@ -48,15 +73,15 @@ one file with that header's six functions, start-up, and a loader:
 - Our strips go down columns, so the chip should scan its native portrait way:
   `36 C8` (MX, MY, BGR; no MV). That is Seeed's upright rotation 3 (`E8`) with the
   row/column swap off. Then `2A` rows 0-239, `2B` columns x to x+7, `2C`, pixels.
-  Worked out from the datasheet, so check it first on the device.
+  Worked out from the datasheet, so the check program shows it first.
 - Speed: panel datasheet 10 MHz, Zephyr 24, Seeed 27, LovyanGFX 60. Chip limit 50.
-  Start at 24 and step up. Reads are far slower and the player needs none.
+  Start at 25 and step up. Reads are far slower and the player needs none.
 - No tearing signal reaches the processor on the schematic.
 
 ## microSD: SPI only
 
 Clock PC17, data to the card PC16, data back PC18, select PC19, card present PD21,
-unit SERCOM6. Only one data line is used, so about 2.4 MB/s in practice at 24 MHz. It is a
+unit SERCOM6. Only one data line is used, so about 2 MB/s at 25 MHz on the pretend card. It is a
 separate bus from the display, so both can run at once by DMA.
 
 ## Buttons
@@ -75,17 +100,19 @@ Seeed, Zephyr and TinyGo agree on these. MicroPython and the schematic use the
 names SWITCH_X to SWITCH_U in another order: go by the pins, not by those names.
 The stick is a switch, not analog, so there is no half speed.
 
+Which top button is on the left comes from a forum post, not from Seeed: C left, A
+right. The player steps left with the left one and right with the right one.
+
 ## Upload
 
-Slide the power switch down twice, quickly. The Wio shows up as a USB drive named
-Arduino; copy a `.uf2` file onto it and it restarts into the program. The bootloader
-stays, so a bad program can be replaced the same way.
+1. Format a card of 32 GB or less as FAT32 and copy `WIO.BIN` onto it before anything else.
+   Put it in the Wio.
+2. Slide the power switch down twice, quickly. The Wio shows up as a USB drive named
+   Arduino. Copy `wio_check.uf2` onto it; it restarts into the program.
+3. Look: white bar on the left, black on the right, text upright. Each button lights its
+   square. The card's speed shows in green, or a fault in red. Pressing the stick steps
+   the display clock through 25, 50 and 16.7 MHz; torn or speckled bars mean too fast.
+4. The same way, `wio_player.uf2`, then `wio_fast.uf2` if 50 MHz looked clean.
 
-## Order
-
-1. Colour bars, for wiring, rotation and colour order. Raise the clock until it breaks.
-2. Show the buttons on screen.
-3. Read a known file from the card, check it, time it.
-4. Copy the index to external flash and check it.
-5. The player with the one-room pack (95 MB), then the whole route. Compare its
-   frame times with the emulator's.
+The bootloader stays, so a bad program is replaced the same way. If the screen stays
+dark, the fault is in start-up or the display code. A message on screen names the rest.

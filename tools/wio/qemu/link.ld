@@ -12,7 +12,7 @@ SECTIONS {
     .vectors : { KEEP(*(.vectors)) } > FLASH
     .hal : ALIGN(16) {
         hal_start = .;
-        *m4_board.o(.text .text.* .rodata .rodata.*)
+        *m4_*.o(.text .text.* .rodata .rodata.*)
         hal_end = .;
     } > FLASH
     .player : ALIGN(16) {
@@ -24,8 +24,8 @@ SECTIONS {
     .ARM.exidx : { *(.ARM.exidx*) } > FLASH
     .data : ALIGN(4) { data_start = .; *(.data .data.*) . = ALIGN(4); data_end = .; } > RAM AT > FLASH
     data_load = LOADADDR(.data);
-    .bss (NOLOAD) : ALIGN(4) { bss_start = .; *(.bss .bss.*) *(COMMON) . = ALIGN(4); bss_end = .; } > RAM
+    .bss (NOLOAD) : ALIGN(4) { bss_start = .; *(EXCLUDE_FILE(*m4_model.o) .bss EXCLUDE_FILE(*m4_model.o) .bss.*) *(COMMON) . = ALIGN(4); bss_end = .; } > RAM
     .stack (NOLOAD) : ALIGN(8) { stack_low = .; . += stack_size; } > RAM
-    .lcd (NOLOAD) : { *(.lcd) } > LCD
+    .lcd (NOLOAD) : { *(.lcd) *m4_model.o(.bss .bss.*) } > LCD
     stack_top = ORIGIN(RAM) + LENGTH(RAM);
 }

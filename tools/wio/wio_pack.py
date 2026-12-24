@@ -5,7 +5,8 @@
 --every 2 keeps every second spot each way: a quarter of the card space.
 sd.bin     every panorama as 32 LZ4 tiles, each starting on a 512-byte sector:
            pixels, then the surfaces its columns cross (wio_runs_t in wio_player.h)
-flash.bin  the index the player keeps in external flash: palette, sizes, spot grid
+           each tile starts with its packed size, 2 bytes
+flash.bin  the index that goes in the chip's flash: palette, tile lengths, spot grid
 Derived from the Doom WAD: build output only, never committed.
 """
 import argparse
@@ -136,6 +137,7 @@ def main():
             sector[k] = pos
             count += m
             for i, b in enumerate(tiles):
+                b = len(b).to_bytes(2, "little") + b
                 assert len(b) <= 14 * 512, len(b)
                 sizes[k, i] = len(b)
                 f.write(b + bytes(-len(b) % 512))
@@ -143,8 +145,9 @@ def main():
     v = (c565[:, 0] << 11) | (c565[:, 1] << 5) | c565[:, 2]
     pal16 = np.zeros(256, np.uint16)
     pal16[:len(v)] = v
+    length = ((sizes + 511) // 512).astype(np.uint8)   # sectors a tile, 1 to 14
     head = np.array([J["nx"], J["ny"], n, int(J["spacing"])], np.uint16)
-    flash = b"WIO3" + head.tobytes() + pal16.byteswap().tobytes() + sector.tobytes() + sizes.tobytes() \
+    flash = b"WIO4" + head.tobytes() + pal16.byteswap().tobytes() + sector.tobytes() + (length[:, ::2] | length[:, 1::2] << 4).tobytes() \
         + np.column_stack([cell[keep], np.round([J["spots"][k][2] for k in keep])]).astype("<u2").tobytes() + grid.tobytes()
     open(os.path.join(out, "flash.bin"), "wb").write(flash)
     if out != D:
