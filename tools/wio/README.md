@@ -43,10 +43,17 @@ The bake output comes from the Doom WAD: keep it in `build/`, never commit it.
   it at most. The ILI9341's own datasheet rates writes at 10 MHz (100 ns a
   bit), so every useful speed overclocks the panel: Zephyr uses 24 MHz, Seeed's
   library 27, LovyanGFX 60 (which also needs the SERCOM clocked past its rating).
+  On a real Wio at 60 MHz, Zephyr PR 121084 reports 29 to 35 full screens a
+  second from its own renderer: treat our 40 as a best case.
 - Card: 2 MB/s plus 1 ms per jump. Adafruit measured 2.4 MB/s reading on a
-  PyPortal, a SAMD51 board with SPI at 24 MHz. The 1 ms is a guess. Seeed's SD
+  PyPortal, a SAMD51 board with SPI at 24 MHz. The 1 ms is a guess, near the
+  0.78 ms (some cards 1 ms) Alkgrove timed for one block on a SAMD51. Seeed's SD
   library defaults to 4 MHz, 0.5 MB/s at best: raise it.
 - CPU: 10 cycles a pixel, 4 a byte plus 45 a sequence for LZ4. Estimated by
-  reading clang's Cortex-M4 output, not timed.
+  reading clang's Cortex-M4 output, not timed. Internal flash needs 5 wait states
+  at 120 MHz (tables 54-38/39); the 4 KB cache has to hide them in the hot loops.
+- Look-ahead: only turning has it (`read_ahead`). It cut the tour's waits from
+  244 to 72 ms. A trial that also loaded the next spot along the walking
+  direction moved the picture's mean position error from 3.1 to 2.7 units; not kept.
 - Not modelled: interrupts, DMA and CPU competing for RAM, flash wait states,
   sound, monsters.

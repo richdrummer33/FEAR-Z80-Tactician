@@ -32,6 +32,7 @@ static struct {
     struct { uint8_t state, slot; uint16_t size; } rb[2];
     uint16_t col_yaw[LCD_W];            /* angle of each screen column from the middle */
     uint32_t col_step[LCD_W];           /* 16.16 panorama rows per screen row */
+    uint16_t pal[256];                  /* a copy: read for every pixel, and external flash is slow */
     const wio_index_t *ix;
     const uint32_t *sector;
     const uint16_t *size;
@@ -220,7 +221,7 @@ static void draw(void)
         uint16_t *d = g.strip[g.which];
         for (int i = 0; i < STRIP_W; i++, d += LCD_H) {
             uint32_t c = (uint16_t)(g.st.shown_yaw + g.col_yaw[x + i]) >> 6;
-            wio_draw_column(d, tile[c / TILE_W] + (c % TILE_W) * LCD_H, g.ix->pal, g.col_step[x + i]);
+            wio_draw_column(d, tile[c / TILE_W] + (c % TILE_W) * LCD_H, g.pal, g.col_step[x + i]);
         }
         uint32_t cy = STRIP_W * (LCD_H * CYC_PIXEL + CYC_COLUMN);
         g.st.cyc_draw += cy;
@@ -270,6 +271,7 @@ int wio_init(const void *flash, float x, float y, uint16_t yaw, float walk, floa
     memset(&g, 0, sizeof g);
     g.ix = flash;
     if (g.ix->magic != WIO_MAGIC) return -1;
+    memcpy(g.pal, g.ix->pal, sizeof g.pal);
     g.sector = (const uint32_t *)(g.ix + 1);
     g.size = (const uint16_t *)(g.sector + g.ix->spots);
     g.grid = (const int16_t *)(g.size + (uint32_t)g.ix->spots * TILE_N);
