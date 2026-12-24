@@ -106,6 +106,9 @@ int main(void)
     if (*(const uint32_t *)(wio_index + 12) != size) stop("CARD AND PROGRAM DIFFER");
     int rc = wio_init(wio_index + 16, start[0], start[1], (uint16_t)start[2], 200, 150);
     if (rc) stop(sd_error() ? sd_error() : rc == -3 ? "CARD DATA BAD" : "BAD INDEX");
+#ifdef WIO_MODEL
+    wio_slide(1);                       /* off as shipped, but tested */
+#endif
     for (;;) {
         wio_frame();
         if (sd_error()) stop(sd_error());

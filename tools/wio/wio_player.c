@@ -50,6 +50,7 @@ static struct {
     float spin;                         /* yaw units / s now: it eases towards turn */
     float yawf, vx, vy, z;              /* z: eye height, eased over steps */
     uint32_t last_us, turn_us;
+    int edge;                           /* black columns at each side: EDGE with scrolling, else 0 */
     int slide, off;                     /* the panel's scrolling: used at all; where it is, always even */
     uint16_t screen_yaw;                /* the yaw the picture on the panel is lined up with */
     int first, count;                   /* the tiles in col: the first, and their columns */
@@ -552,7 +553,7 @@ static void draw(void)
     }
     g.screen_yaw = g.st.shown_yaw;
     uint32_t slid = hal_us();
-    const int lo = EDGE, hi = LCD_W - EDGE;
+    const int lo = g.edge, hi = LCD_W - g.edge;
     for (int x = right ? hi : lo; right ? x > lo : x < hi; ) {
         int w = right ? x - lo : hi - x;
         if (w > STRIP_W) w = STRIP_W;
@@ -677,7 +678,6 @@ int wio_init(const void *flash, float x, float y, uint16_t yaw, float walk, floa
     if (g.ix->magic != WIO_MAGIC) return -1;
     g.bright = 1;
     g.eyes = 1;
-    g.slide = 1;
     g.spin_up = SPIN_UP;
     g.spin_down = SPIN_DOWN;
     hal_lcd_scroll(0);
@@ -759,7 +759,18 @@ void wio_tune(int dark, float bright, int eyes)
 }
 
 void wio_ease(float up, float down) { g.spin_up = up; g.spin_down = down; }
-void wio_slide(int on) { g.slide = on; }
+void wio_slide(int on)
+{
+    g.slide = on;
+    g.edge = on ? EDGE : 0;
+    g.dirty = 1;
+    if (!on) return;
+    while (!hal_lcd_done()) ;
+    memset(g.strip[0], 0, sizeof g.strip[0]);
+    send(g.strip[0], 0, EDGE);
+    send(g.strip[0], LCD_W - EDGE, EDGE);
+    while (!hal_lcd_done()) ;
+}
 
 const wio_stats_t *wio_stats(void) { return &g.st; }
 uint32_t wio_ram_bytes(void) { return sizeof g; }

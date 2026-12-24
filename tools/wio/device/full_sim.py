@@ -52,6 +52,7 @@ def load(room, name):
 
 def check(room, name, fr, e, every):
     w = sim.Wio(room)
+    w.d.wio_slide(1)
     J, same = w.J, []
     for f in [f for f in fr if f["kept"]][::every]:
         same.append(m4_sim.compare(w, J, f)[0])

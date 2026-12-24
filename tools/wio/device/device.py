@@ -89,6 +89,7 @@ def main():
         assert "%s exit %d" % (n, code) in said, n
     from PIL import Image
     w = sim.Wio(room)
+    w.d.wio_slide(1)
     for name in ("player", "fast", "flips"):
         os.replace(os.path.join(D, "model_%s.bin" % name), os.path.join(D, "m4.bin"))
         fr, e = m4_sim.read(D)
