@@ -47,6 +47,9 @@ The bake output comes from the Doom WAD: keep it in `build/`, never commit it.
 - Between spots the picture is warped by its depth, below.
 - The LCD is fed column by column, its native portrait order.
 
+Walking has Doom's friction: speed closes on what the buttons ask for by 1 - 0.90625
+every 1/35 s, and letting go glides to a stop. For a real Wio, see [DEVICE.md](DEVICE.md).
+
 ## The depth warp
 
 Every column of a panorama crosses a few surfaces, and in this level each is a wall
@@ -72,8 +75,11 @@ Against panoramas baked at 120 places between the spots, three views each:
 
 Known flaws: a revealed strip beside near pillars is a guess; far edges of ledges and
 overhangs seen past a near wall can sit a few pixels off; the top and bottom rows
-repeat when the player stands behind the spot. Eye height is fixed: stairs would need
-one more term. This room is flat.
+repeat when the player stands behind the spot.
+
+Steps: each spot keeps its eye height, and the player's eye eases to the height of
+the ground it is on. For an eye `up` units above the spot's, a wall slides down by
+up x R / r rows and a floor or ceiling stretches by its new height over its old.
 
 ## What is modelled, and how
 

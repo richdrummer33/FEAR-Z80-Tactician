@@ -8,6 +8,7 @@ that checkout's rtx_env.bat, which sets up CUDA/MSVC and changes to its root:
 
 Writes OUT/pano.npy (N,240,1024,3 uint8), OUT/spots.json and OUT/surf.npz, the
 surfaces every column crosses (see Pano.surfaces), for the depth warp.
+    --level         the whole route instead of one room (about 15 minutes, 8.5 GB)
     --geometry      only surf.npz, for a room already baked
     --truth N       only OUT/truth.npz: N panoramas from random places between the
                     spots, what a perfect warp would show
@@ -30,6 +31,7 @@ ap.add_argument("--box", default="-1248,3408,-864,3660")
 ap.add_argument("--spacing", type=float, default=6)
 ap.add_argument("--ss", type=int, default=2)
 ap.add_argument("--limit", type=int, default=0)
+ap.add_argument("--level", action="store_true", help="the whole route: every spot of --lattice, 12 units apart")
 ap.add_argument("--geometry", action="store_true")
 ap.add_argument("--truth", type=int, default=0)
 o = ap.parse_args()
@@ -89,14 +91,19 @@ def strip(a, *flags):
 
 cfg = mb.load_cfg(o.scene)
 soup = "build/meshbake/e1m1_route.soup"
-# off: effects tied to one heading (the player's shadow and reflection), the Game
-# Gear's palette animation, and the sun's walk west (one room needs one sun)
-args = strip(cfg["trace"], "-pshadow", "-mirror", "-poison", "-lamp", "-sunpath", "-ss", "-camlight", "-lcfocus")
-args += ["-ss", str(o.ss), "-camlight", "128,0.55,0", "-lcfocus", "-1056,3540,900"] + mb.sky_args(cfg, soup)
+# off: effects tied to one heading (the player's shadow and reflection) and the
+# Game Gear's palette animation. One room also needs only one sun, not its walk west
+args = strip(cfg["trace"], "-pshadow", "-mirror", "-poison", "-lamp", "-ss", "-camlight")
+if not o.level:
+    args = strip(args, "-sunpath", "-lcfocus") + ["-lcfocus", "-1056,3540,900"]
+args += ["-ss", str(o.ss), "-camlight", "128,0.55,0"] + mb.sky_args(cfg, soup)
 
-x0, y0, x1, y1 = map(float, o.box.split(","))
 nodes = np.loadtxt(os.path.join(o.lattice, "nodes.txt"))
-near = nodes[(abs(nodes[:, 1] - (x0 + x1) / 2) < x1 - x0) & (abs(nodes[:, 2] - (y0 + y1) / 2) < y1 - y0)]
+if o.level:
+    o.spacing = 12
+    o.box = "%g,%g,%g,%g" % (*nodes[:, 1:3].min(0), *nodes[:, 1:3].max(0))
+x0, y0, x1, y1 = map(float, o.box.split(","))
+near = nodes if o.level else nodes[(abs(nodes[:, 1] - (x0 + x1) / 2) < x1 - x0) & (abs(nodes[:, 2] - (y0 + y1) / 2) < y1 - y0)]
 have = {(int(a), int(b)): z for _, a, b, z in near}
 s = o.spacing
 nx, ny = int((x1 - x0) / s) + 1, int((y1 - y0) / s) + 1

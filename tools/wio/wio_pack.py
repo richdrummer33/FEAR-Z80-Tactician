@@ -102,6 +102,7 @@ def main():
     P = np.load(os.path.join(D, "pano.npy"), mmap_mode="r")
     J = json.load(open(os.path.join(D, "spots.json")))
     n = len(P)
+    J["spots"] = [tuple(s) for s in J["spots"]]
     assert n == len(J["spots"]), "partial bake"
     rng = np.random.default_rng(0)
     s = np.concatenate([P[k].reshape(-1, 3)[rng.integers(0, W * H, 1500)] for k in range(0, n, max(1, n // 200))])
@@ -141,8 +142,8 @@ def main():
     pal16 = np.zeros(256, np.uint16)
     pal16[:len(v)] = v
     head = np.array([J["nx"], J["ny"], n, int(J["spacing"])], np.uint16)
-    flash = b"WIO2" + head.tobytes() + pal16.byteswap().tobytes() + sector.tobytes() + sizes.tobytes() \
-        + cell[keep].astype("<u2").tobytes() + grid.tobytes()
+    flash = b"WIO3" + head.tobytes() + pal16.byteswap().tobytes() + sector.tobytes() + sizes.tobytes() \
+        + np.column_stack([cell[keep], np.round([J["spots"][k][2] for k in keep])]).astype("<u2").tobytes() + grid.tobytes()
     open(os.path.join(out, "flash.bin"), "wb").write(flash)
     if out != D:
         json.dump(dict(J, room=os.path.abspath(D), spots=[J["spots"][k] for k in keep]), open(os.path.join(out, "spots.json"), "w"))

@@ -44,9 +44,9 @@ static struct {
     const uint16_t *grid;
     int load_spot;
     float walk, turn;                   /* world units / s, yaw units / s */
-    float yawf;
+    float yawf, vx, vy, z;              /* z: eye height, eased over steps */
     uint32_t last_us;
-    int32_t shown_x, shown_y;           /* where the picture was drawn for */
+    int32_t shown_x, shown_y, shown_z;  /* where the picture was drawn for */
     int which, dirty, turning, flat;
     wio_stats_t st;
 } g;
@@ -297,12 +297,12 @@ static void find_owners(int count, float c, float s, float dx, float dy, float a
     }
 }
 
-/* One screen column, seen from `ahead` units along its ray and `right` units
- * beside the spot. at: its panorama column in g.col if the player stood on the
+/* One screen column, seen from `ahead` units along its ray, `right` units
+ * beside and `up` above the spot. at: its panorama column in g.col if the player stood on the
  * spot. For a point at distance r from the spot, on a row v from eye level:
- *   the player sees it on row    v / (1 - ahead / r)
+ *   the player sees it on row    (v + up * PANO_R / r) / (1 - ahead / r)
  *   and in the panorama it is    asin(right / r) further round. */
-static void draw_column(uint16_t *d, float at, float cosa, float ahead, float right, float last)
+static void draw_column(uint16_t *d, float at, float cosa, float ahead, float right, float up, float last)
 {
     int q = g.owner[(int)(clampf(at, 0, last) + 0.5f)];
     if (q & GAP) {                              /* stretch what is behind it */
@@ -312,7 +312,7 @@ static void draw_column(uint16_t *d, float at, float cosa, float ahead, float ri
     }
     int k = q % TILE_W;
     const wio_runs_t *rn = runs_of(q);
-    float inv = 1.0f / cosa, r0 = 0;
+    float inv = 1.0f / cosa, r0 = 0, lift = up * PANO_R;
     int y = 0, i = rn->first[k], end = rn->first[k + 1];
     do {
         uint16_t depth = rn->depth[i];
@@ -321,13 +321,14 @@ static void draw_column(uint16_t *d, float at, float cosa, float ahead, float ri
         if (i + 1 < end) {                      /* an edge moves with the nearer of its two surfaces */
             r1 = rn->row[i + 1];
             float v = r1 - LCD_H / 2, a = nearness(depth, v), b = nearness(rn->depth[i + 1], v);
-            float e = 1.0f - ahead * (a > b ? a : b);
-            y1 = (int)(clampf(v * inv / (e < 0.1f ? 0.1f : e), -120, 120) + LCD_H / 2 + 0.5f);
+            if (b > a) a = b;
+            float e = 1.0f - ahead * a;
+            y1 = (int)(clampf((v + lift * a) * inv / (e < 0.1f ? 0.1f : e), -120, 120) + LCD_H / 2 + 0.5f);
         }
         float lo = r0, hi = r1 - 0.01f;
         if (y1 > y && !(depth & 0x8000)) {
             float n = nearness(depth, 0), s = right * n, step = cosa * (1.0f - ahead * n);
-            float f = LCD_H / 2 + (y - (LCD_H / 2 - 0.5f)) * step;
+            float f = LCD_H / 2 - lift * n + (y - (LCD_H / 2 - 0.5f)) * step;
             const uint8_t *src = g.col[(int)(clampf(at + PANO_R * (s + s * s * s * (1.0f / 6)), 0, last) + 0.5f)];
             /* rows that were hidden, or above or below the panorama: repeat its last */
             for (uint16_t p = g.pal[src[(int)lo]]; f < lo && y < y1; f += step) d[y++] = p;
@@ -342,9 +343,14 @@ static void draw_column(uint16_t *d, float at, float cosa, float ahead, float ri
             y = y1;
         } else if (y1 > y) {
             float n = (depth & 0x7FFF) * (1.0f / 67108864), f = 0, cf = 0;
+            /* the surface's height from the player's eye, over that from the spot's */
+            float tall = r0 + r1 > LCD_H ? 1.0f + lift * n : 1.0f - lift * n;
+            if (tall < 0.1f) tall = 0.1f;
             for (int p = y, m = 0;; p += m) {   /* exact every SPAN rows, straight between */
                 float v = (p - (LCD_H / 2 - 0.5f)) * cosa, a = fabsf(v) * n;
-                float w = 1.0f / (1.0f + ahead * a), s = right * a * w;
+                float w = tall + ahead * a, s;
+                w = 1.0f / (w < 0.1f ? 0.1f : w);
+                s = right * a * w;
                 float e = clampf(LCD_H / 2 + v * w * (1.0f - 0.5f * s * s), lo, hi);
                 float ce = clampf(at + PANO_R * (s - s * s * s * (1.0f / 3)), 0, last) + 0.5f;
                 if (m) {
@@ -372,9 +378,10 @@ static void draw(void)
     }
     /* the player's place relative to the spot: ahead and to the right */
     float th = g.st.shown_yaw * (6.2831853f / 65536.0f), c = cosf(th), s = sinf(th);
-    float dx = g.st.x * (1.0f / 65536) - (float)(g.cell[spot * 2] * g.ix->spacing);
-    float dy = (float)(g.cell[spot * 2 + 1] * g.ix->spacing) - g.st.y * (1.0f / 65536);
-    if (g.flat) dx = dy = 0;
+    float dx = g.st.x * (1.0f / 65536) - (float)(g.cell[spot * 3] * g.ix->spacing);
+    float dy = (float)(g.cell[spot * 3 + 1] * g.ix->spacing) - g.st.y * (1.0f / 65536);
+    float up = g.st.z * (1.0f / 65536) - g.cell[spot * 3 + 2];
+    if (g.flat) dx = dy = up = 0;
     float ahead = dx * c + dy * s, right = dy * c - dx * s;
     float last = (float)(n * TILE_W - 1);
     float at0 = (uint16_t)(g.st.shown_yaw - a * (65536 / TILE_N)) * (1.0f / 64) - 0.5f;
@@ -384,7 +391,7 @@ static void draw(void)
         for (int i = x; i < x + STRIP_W; i++, d += LCD_H) {
             float ca = g.col_cos[i], sa = ca * ((i + 0.5f - LCD_W / 2) * (1.0f / PANO_R));
             float at = (uint16_t)(g.st.shown_yaw + g.col_yaw[i] - a * (65536 / TILE_N)) * (1.0f / 64) - 0.5f;
-            draw_column(d, at, ca, ahead * ca + right * sa, right * ca - ahead * sa, last);
+            draw_column(d, at, ca, ahead * ca + right * sa, right * ca - ahead * sa, up, last);
         }
         uint32_t cy = STRIP_W * (LCD_H * CYC_PIXEL + CYC_COLUMN);
         g.st.cyc_draw += cy;
@@ -397,6 +404,10 @@ static void draw(void)
 }
 
 /* ---------------------------------------------------------------- the game */
+
+#define FRICTION 3.445f                  /* a second: Doom keeps 0.90625 of the speed each 1/35 s */
+#define STOP_SPEED 3.0f
+#define STEP_EASE 10.0f
 
 static int spot_at(float x, float y)
 {
@@ -418,13 +429,32 @@ static void simulate(float dt)
     if (g.yawf < 0) g.yawf += 65536.0f;
     if (g.yawf >= 65536.0f) g.yawf -= 65536.0f;
     g.st.yaw = (uint16_t)g.yawf;
-    if (fwd == 0 && side == 0) return;
-    float th = g.yawf * (6.2831853f / 65536.0f), c = cosf(th), s = sinf(th);
-    float k = g.walk * dt * (fwd != 0 && side != 0 ? 0.7071f : 1.0f);
+    /* ease the eye up and down steps */
+    float dz = g.cell[g.st.want_spot * 3 + 2] - g.z, ease = dt * STEP_EASE;
+    if (dz) {
+        g.z += dz > -0.1f && dz < 0.1f ? dz : dz * (ease < 1 ? ease : 1);
+        g.st.z = (int32_t)(g.z * 65536.0f);
+    }
+    /* Doom's friction: speed closes on what the buttons ask for by the same
+     * share every moment, so letting go glides to a stop */
+    float wx = 0, wy = 0;
+    if (fwd != 0 || side != 0) {
+        float th = g.yawf * (6.2831853f / 65536.0f), c = cosf(th), s = sinf(th);
+        float k = g.walk * (fwd != 0 && side != 0 ? 0.7071f : 1.0f);
+        wx = (fwd * c - side * s) * k;
+        wy = (-fwd * s - side * c) * k;
+    } else if (g.vx * g.vx + g.vy * g.vy < STOP_SPEED * STOP_SPEED) {
+        g.vx = g.vy = 0;
+        return;
+    }
+    float k = FRICTION * dt, keep = 1 / (1 + k * (1 + k * (0.5f + k * (1.0f / 6))));      /* e^-k */
+    float gone = (1 - keep) * (1 / FRICTION);
+    float dx = wx * dt + (g.vx - wx) * gone, dy = wy * dt + (g.vy - wy) * gone;
+    g.vx = wx + (g.vx - wx) * keep;
+    g.vy = wy + (g.vy - wy) * keep;
     float x = (float)g.st.x / 65536.0f, y = (float)g.st.y / 65536.0f;
-    float dx = (fwd * c - side * s) * k, dy = (-fwd * s - side * c) * k;
-    if (spot_at(x + dx, y) >= 0) x += dx;       /* slide along walls */
-    if (spot_at(x, y + dy) >= 0) y += dy;
+    if (spot_at(x + dx, y) >= 0) x += dx; else g.vx = 0;        /* slide along walls */
+    if (spot_at(x, y + dy) >= 0) y += dy; else g.vy = 0;
     g.st.x = (int32_t)(x * 65536.0f);
     g.st.y = (int32_t)(y * 65536.0f);
     g.st.want_spot = spot_at(x, y);
@@ -439,7 +469,7 @@ int wio_init(const void *flash, float x, float y, uint16_t yaw, float walk, floa
     g.sector = (const uint32_t *)(g.ix + 1);
     g.size = (const uint16_t *)(g.sector + g.ix->spots);
     g.cell = g.size + (uint32_t)g.ix->spots * TILE_N;
-    g.grid = g.cell + (uint32_t)g.ix->spots * 2;
+    g.grid = g.cell + (uint32_t)g.ix->spots * 3;
     for (int i = 0; i < SLOTS; i++) g.key[i] = NONE;
     for (int i = 0; i < LCD_W; i++) {
         float a = atanf((i + 0.5f - LCD_W / 2) / PANO_R);
@@ -454,6 +484,8 @@ int wio_init(const void *flash, float x, float y, uint16_t yaw, float walk, floa
     g.st.y = (int32_t)(y * 65536.0f);
     g.st.want_spot = g.st.shown_spot = g.load_spot = spot_at(x, y);
     if (g.st.want_spot < 0) return -2;
+    g.z = g.cell[g.st.want_spot * 3 + 2];
+    g.st.z = (int32_t)(g.z * 65536.0f);
     while (!complete(g.st.shown_spot, yaw)) {
         pump();
         if (g.st.errors > 50) return -3;
@@ -481,14 +513,14 @@ void wio_frame(void)
         if (yaw != g.st.shown_yaw) g.dirty = 1;
         g.st.shown_spot = show;
         g.st.shown_yaw = yaw;
-        if (g.st.x != g.shown_x || g.st.y != g.shown_y) g.dirty = 1;
+        if (g.st.x != g.shown_x || g.st.y != g.shown_y || g.st.z != g.shown_z) g.dirty = 1;
     } else {
         g.st.held++;
     }
     /* finish a spot before chasing the next one, or a fast walk shows none */
     if (g.load_spot == g.st.shown_spot || complete(g.load_spot, yaw)) g.load_spot = g.st.want_spot;
 
-    if (g.dirty) { draw(); g.shown_x = g.st.x; g.shown_y = g.st.y; g.dirty = 0; }
+    if (g.dirty) { draw(); g.shown_x = g.st.x; g.shown_y = g.st.y; g.shown_z = g.st.z; g.dirty = 0; }
     else { hal_charge(12000); pump(); } /* nothing new: 0.1 ms, keep loading */
 }
 
@@ -496,10 +528,11 @@ const wio_stats_t *wio_stats(void) { return &g.st; }
 uint32_t wio_ram_bytes(void) { return sizeof g; }
 
 #ifdef WIO_HOST
-int wio_look(int spot, float x, float y, uint16_t yaw)
+int wio_look(int spot, float x, float y, float z, uint16_t yaw)
 {
     g.st.x = (int32_t)(x * 65536.0f);
     g.st.y = (int32_t)(y * 65536.0f);
+    g.st.z = (int32_t)(z * 65536.0f);
     g.yawf = g.st.yaw = g.st.shown_yaw = yaw;
     g.st.want_spot = g.st.shown_spot = g.load_spot = spot;
     while (!complete(spot, yaw)) {

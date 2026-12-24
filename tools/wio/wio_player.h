@@ -27,13 +27,13 @@ typedef struct { uint8_t first[TILE_W + 2], row[RUNS]; uint16_t depth[RUNS]; } w
 
 /* The index, memory-mapped in the 4 MiB external flash. Little endian. */
 typedef struct {
-    uint32_t magic;                     /* "WIO2" */
+    uint32_t magic;                     /* "WIO3" */
     uint16_t nx, ny, spots, spacing;    /* walking grid, panorama count, world units per cell */
     uint16_t pal[256];                  /* RGB565, bytes swapped for the LCD */
-    /* then: uint32_t sector[spots]; uint16_t size[spots][TILE_N], cell[spots][2] (where
-     * each was baked), grid[ny][nx] (the spot nearest a cell, 0xFFFF: a wall) */
+    /* then: uint32_t sector[spots]; uint16_t size[spots][TILE_N], cell[spots][3] (where
+     * each was baked: column, row, eye height), grid[ny][nx] (the spot nearest a cell, 0xFFFF: a wall) */
 } wio_index_t;
-#define WIO_MAGIC 0x324F4957u
+#define WIO_MAGIC 0x334F4957u
 
 typedef struct {
     uint32_t frames;                    /* pictures sent to the LCD */
@@ -42,6 +42,7 @@ typedef struct {
     uint32_t tiles, sd_bytes, errors;
     uint32_t cyc_draw, cyc_unpack;      /* modelled, host only */
     int32_t x, y;                       /* 16.16 world units from the grid's corner */
+    int32_t z;                          /* eye height, 16.16 */
     uint16_t yaw, shown_yaw;            /* 65536 = a turn, growing to the right, 0 = east */
     int32_t want_spot, shown_spot;
 } wio_stats_t;
@@ -50,7 +51,7 @@ int wio_init(const void *flash, float x, float y, uint16_t yaw, float walk, floa
 void wio_frame(void);
 const wio_stats_t *wio_stats(void);
 #ifdef WIO_HOST
-int wio_look(int spot, float x, float y, uint16_t yaw);     /* tests: draw this */
+int wio_look(int spot, float x, float y, float z, uint16_t yaw);     /* tests: draw this */
 void wio_warp(int on);
 #endif
 uint32_t wio_ram_bytes(void);

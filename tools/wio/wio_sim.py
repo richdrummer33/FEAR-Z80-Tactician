@@ -27,7 +27,7 @@ RAM = 192 * 1024
 class Stats(C.Structure):
     _fields_ = [(n, C.c_uint32) for n in ("frames", "new_spots", "held", "tiles", "sd_bytes", "errors",
                                           "cyc_draw", "cyc_unpack")] + \
-               [("x", C.c_int32), ("y", C.c_int32), ("yaw", C.c_uint16), ("shown_yaw", C.c_uint16),
+               [("x", C.c_int32), ("y", C.c_int32), ("z", C.c_int32), ("yaw", C.c_uint16), ("shown_yaw", C.c_uint16),
                 ("want_spot", C.c_int32), ("shown_spot", C.c_int32)]
 
 
@@ -53,7 +53,7 @@ class Wio:
         d.wio_init.argtypes = [C.c_void_p, C.c_float, C.c_float, C.c_uint16, C.c_float, C.c_float]
         for f in ("host_time", "host_lcd_busy", "host_sd_busy"):
             getattr(d, f).restype = C.c_double
-        d.wio_look.argtypes = [C.c_int, C.c_float, C.c_float, C.c_uint16]
+        d.wio_look.argtypes = [C.c_int] + [C.c_float] * 3 + [C.c_uint16]
         d.wio_stats.restype = C.POINTER(Stats)
         d.host_fb.restype = C.POINTER(C.c_uint16)
         d.host_config(self.sd.ctypes.data, len(self.sd) // 512, cpu, lcd, sd, lat, stall[0], stall[1])
@@ -67,15 +67,16 @@ class Wio:
     def t(self):
         return self.d.host_time() - self.t0
 
-    def look(self, x, y, yaw, spot=None):
-        """The picture from world place x, y. spot: which panorama; default the nearest."""
+    def look(self, x, y, yaw, spot=None, z=None):
+        """The picture from world place x, y. spot: which panorama; default the nearest.
+        z: eye height; default that spot's."""
         J = self.J
         x, y = x - J["x0"], y - J["y0"]
         if spot is None:
             n = int(np.frombuffer(self.flash, "<u2", 1, 8)[0])
-            g = np.frombuffer(self.flash, "<u2", J["nx"] * J["ny"], 524 + n * 72).reshape(J["ny"], J["nx"])
+            g = np.frombuffer(self.flash, "<u2", J["nx"] * J["ny"], 524 + n * 74).reshape(J["ny"], J["nx"])
             spot = int(g[int(y / J["spacing"] + 0.5), int(x / J["spacing"] + 0.5)])
-        assert self.d.wio_look(spot, x, y, int(yaw)) == 0 and self.d.host_bad() == 0
+        assert self.d.wio_look(spot, x, y, J["spots"][spot][2] if z is None else z, int(yaw)) == 0 and self.d.host_bad() == 0
         return self.rgb()
 
     def frame(self, buttons):
@@ -136,7 +137,7 @@ def pictures(room):
             row = []
             for warp in (0, 1):
                 w.d.wio_warp(warp)
-                got = w.look(at[k][0], at[k][1], yaw)
+                got = w.look(at[k][0], at[k][1], yaw, z=at[k][2])
                 row.append(psnr(got, expected(w, pano[k])))
             r.append(row)
     r = np.array(r)
@@ -276,7 +277,7 @@ def compare(room, before, fps=60):
 
     def each(w, b):
         while len(poses) <= w.t * fps:
-            poses.append((w.J["x0"] + w.st.x / 65536, w.J["y0"] + w.st.y / 65536, w.st.shown_yaw))
+            poses.append((w.J["x0"] + w.st.x / 65536, w.J["y0"] + w.st.y / 65536, w.st.shown_yaw, w.st.z / 65536))
             pics.append(w.rgb())
     tour(w, each)
     old = Wio(before)
@@ -293,7 +294,7 @@ def compare(room, before, fps=60):
     ff = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s",
                            "%dx%d" % (W, H), "-r", str(fps), "-i", "-", "-c:v", "libx264", "-crf", "18",
                            "-pix_fmt", "yuv420p", "-movflags", "+faststart", out], stdin=subprocess.PIPE)
-    for k, ((x, y, yaw), im) in enumerate(zip(poses, pics)):
+    for k, ((x, y, yaw, z), im) in enumerate(zip(poses, pics)):
         f = base.copy()
         f[56:776, 0:960] = old.look(x, y, yaw).repeat(3, 0).repeat(3, 1)
         f[56:776, 968:1928] = im.repeat(3, 0).repeat(3, 1)
