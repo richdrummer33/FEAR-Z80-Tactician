@@ -157,6 +157,12 @@ the pictures, so the player is unchanged.
   it is lit, distance darkens towards black (`FADE`), and the minimum shrinks in tight corners.
 - The air outside is clear: haze, sun shafts and fade count only the part of a line of sight that
   has a roof over it, so the far walls outside show as you walk up to a window.
+- Scattering: Doom's textures are dark, so what a surface passes on is lifted towards real materials
+  (`SPREAD`), the sun is passed on 2.5 times as strong as shown (`INDIRECT`), and the sunlit dust
+  lights what is round it (`AIR`). Hallway off the first room: 16 to 30 of 255. `AO` darkens what has
+  something within 72 units, more than the tracing does by itself.
+- Whole route: 11,469 spots, 1.6 GB, about 30 minutes on an RTX 3080. Start to end in 27 s at 18.7
+  pictures a second with the display at 25 MHz (PC simulation), no errors.
 - `play.bat` opens the start room, the hallway and the second room lit this way, if they are baked
   (6,157 spots, 927 MB, about 8 minutes); `play.bat route` the whole route with the flat light; `play_full.bat`
   the whole route lit this way.

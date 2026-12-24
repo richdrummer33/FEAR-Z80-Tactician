@@ -22,11 +22,22 @@ import torch_trace
 GAMMA = 2.2
 SHOW = float(os.environ.get("WIO_SHOW", 1.7))     # light to display values; under GAMMA it falls off faster on screen
 SUN = 1.5                       # linear light of the baker's sun, for each unit of its
+# The screen stops at white, so the sun is far weaker against the rest than a real one. What it
+# passes on is this much stronger than what it shows (Bakery's indirect intensity)
+INDIRECT = float(os.environ.get("WIO_INDIRECT", 2.5))
 SKY = (1.10, 1.25, 1.50)        # linear light of an open sky
 LEAST = 0.005                   # light in the open, so nothing is quite black; less in a corner
 FADE = float(os.environ.get("WIO_FADE", 0.4))       # how dark the most indoor air makes a surface
+# the tracing darkens corners by itself; this adds to it close by, for show
+AO = float(os.environ.get("WIO_AO", 0.9))           # how much darker with everything near
+AO_REACH = 72.0                 # units
+OUTSIDE = 0.65                  # what is out of doors shows this much of its light: daylight is all white otherwise
 OPEN = 160.0                    # units of free space around a point that count as open
 BOOST = 1.6                     # surfaces reflect this much more than their texture says
+# and to this power: Doom's textures are painted dark, at 0.02 to 0.1 of the light where real
+# concrete, metal and carpet pass on 0.1 to 0.4. Under 1 it lifts the dark ones most
+AIR = float(os.environ.get("WIO_AIR", 1.0))         # light from sunlit dust, 1 being as bright as it looks
+SPREAD = float(os.environ.get("WIO_SPREAD", 0.6))
 # lamps by material: the light a whole panel gives off, averaged over it. Not worked out from
 # the texels: TLITE6_5 is a few red dots, yet the map sets the floor below it to full brightness
 LAMPS = {53: (1.45, 1.27, 1.10), 54: (1.45, 1.27, 1.10),        # TLITE6_1, TLITE6_4: a white diamond
@@ -116,7 +127,7 @@ def sunlight(T, to, rays=64, batch=1 << 22):
             to.sun[a + j, 0] = free.reshape(-1, rays).float().mean(1) * cos[j] * T.o["sun"][2]
 
 
-def gather(T, to, frm, rays, batch=1 << 22):
+def gather(T, to, frm, rays, batch=1 << 22, ao=0.0):
     """Fill grid `to` with what its points see, surfaces being lit as in `frm`."""
     dev = T.P.device
     k = torch.arange(rays, device=dev) + 0.5
@@ -138,7 +149,7 @@ def gather(T, to, frm, rays, batch=1 << 22):
         m = T.M[tri]
         face = ((T.N[tri] * d).sum(1) > 0).long()
         u, v = tuv[:, 1], tuv[:, 2]
-        E = frm.at(tri, u, v, face) + frm.at(tri, u, v, face, frm.sun) * T.msun[m][:, None] * T.suncol * SUN
+        E = frm.at(tri, u, v, face) + frm.at(tri, u, v, face, frm.sun) * T.msun[m][:, None] * T.suncol * SUN * INDIRECT
         f = T.focus[m]
         beam = (T.N[tri] * d).sum(1).abs().clamp_min(1e-4) ** f * (f + 2) / 2       # as much light in all
         c = T.albedo[m] * E + T.glow[m] * beam[:, None]
@@ -146,7 +157,49 @@ def gather(T, to, frm, rays, batch=1 << 22):
         # the same everywhere, it would paint corners and dark rooms one flat tone
         free = torch.where(hit, (tuv[:, 0] / OPEN).clamp(0, 1), torch.ones_like(u)).reshape(b - a, rays).mean(1)
         out[a:b] = c.reshape(b - a, rays, 3).mean(1) + LEAST * free[:, None]
+        if ao:
+            near = torch.where(hit, (tuv[:, 0] / AO_REACH).clamp(0, 1), torch.ones_like(u)).reshape(b - a, rays).mean(1)
+            out[a:b] *= (1 - ao * (1 - near))[:, None]
     to.L = out
+
+
+def airlight(T, to, rays=96, steps=24, reach=1400.0, batch=1 << 21):
+    """Light on each point of a grid from the sunlit dust itself: what _shafts() paints over
+    the picture, seen from there and turned back into light. Dust out of doors does not count."""
+    dev = T.P.device
+    out = torch.zeros((to.count, 3), device=dev)
+    if T.shaft is None or AIR <= 0:
+        return out
+    g, lo, hi = T.shaft
+    lo_t = torch.tensor(lo, device=dev)
+    span = torch.tensor(hi, device=dev) - lo_t
+    a_, b_, pw = T.o["shaftphase"]
+    k_ = T.o["shaft"][7] if len(T.o["shaft"]) > 7 else 0.3
+    k = torch.arange(rays, device=dev) + 0.5
+    r, th = (k / rays).sqrt(), k * 2.39996323
+    disc = torch.stack([r * th.cos(), r * th.sin(), (1 - r * r).sqrt()], 1)
+    for a in range(0, to.count, batch // rays):
+        b = min(a + batch // rays, to.count)
+        p, n = to.points(T, a, b)
+        up = torch.where(n[:, 2:].abs() < 0.9, torch.tensor([0., 0, 1], device=dev), torch.tensor([1., 0, 0], device=dev))
+        x = torch.nn.functional.normalize(torch.cross(up, n, dim=1), dim=1)
+        y = torch.cross(n, x, dim=1)
+        d = (disc[None, :, :1] * x[:, None] + disc[None, :, 1:2] * y[:, None] + disc[None, :, 2:] * n[:, None]).reshape(-1, 3)
+        q = p.repeat_interleave(rays, 0)
+        tri, tuv = T.optix_hits(q, d)
+        t = torch.where(tri >= 0, tuv[:, 0], torch.full_like(tuv[:, 0], reach)).clamp_max(reach)
+        acc = torch.zeros_like(t)
+        for i in range(steps):
+            at = q + d * (t * ((i + 0.5) / steps))[:, None]
+            v = torch.nn.functional.grid_sample(g, ((at - lo_t) / span * 2 - 1)[None, None, None], align_corners=True,
+                                                padding_mode="zeros")[0, 0, 0, 0]
+            lit_ = (v > 0).nonzero()[:, 0]
+            v[lit_[outdoors(T, at[lit_])]] = 0
+            acc += v
+        glow = acc / steps * t / 1000.0 * k_ * (a_ + b_ * (d @ T.sund).clamp_min(0) ** pw)
+        glow = (glow[:, None] * T.suncol).clamp(0, 1) ** SHOW / T.lexp * AIR
+        out[a:b] = glow.reshape(b - a, rays, 3).mean(1)
+    return out
 
 
 def light(T, box, sunsoft=6.0, bounces=4, texel=4.0, rays=512, exposure=2.1, margin=250):
@@ -161,26 +214,41 @@ def light(T, box, sunsoft=6.0, bounces=4, texel=4.0, rays=512, exposure=2.1, mar
         o, w, h = int(T.loff[i, 0]), int(T.lw[i, 0]), int(T.lh[i, 0])
         px = T.atlas[o:o + w * h]
         lin = px ** GAMMA
-        T.albedo[i] = (lin.mean(0) * BOOST).clamp_max(0.85)
+        a = lin.mean(0) * BOOST
+        a = a * 0.85 + a.amax() * 0.15                  # some light glances off undyed
+        y = a.mean().clamp_min(1e-4)                    # by the brightness, so the hue stays
+        T.albedo[i] = (a * y ** (SPREAD - 1)).clamp_max(0.85)
         if i in LAMPS:
             T.lampk[i] = 1
             T.focus[i] = FOCUS.get(i, 0)
             T.glow[i] = torch.tensor(LAMPS[i], device=dev)
     coarse = Grid(T, 24.0)
     sunlight(T, coarse, 256)
+    T.lexp = exposure
+    air = airlight(T, coarse)
+    print("sunlit air: mean light %.4f, %.1f s" % (air.mean(), time.time() - t0), flush=True)
     for k in range(bounces):
         gather(T, coarse, coarse, 256)
+        coarse.L += air
         print("bounce %d: %d points, mean light %.4f, %.1f s" % (k + 1, coarse.count, coarse.L.mean(), time.time() - t0), flush=True)
+    if os.environ.get("WIO_DEBUG"):
+        c = T.P.mean(1)
+        here = (c[:, 0] > -1500) & (c[:, 0] < -800) & (c[:, 1] > 2500) & (c[:, 1] < 3650)
+        ar = torch.cross(T.E1, T.E2, dim=1).norm(dim=1) / 2 * here
+        by = torch.zeros(T.nmat, device=dev).index_add_(0, T.M, ar)
+        for i in by.argsort(descending=True)[:12].tolist():
+            print("material %d: %.0f%% of the area, passes on %s" % (i, 100 * by[i] / ar.sum(), " ".join("%.2f" % v for v in T.albedo[i])), flush=True)
     x0, y0, x1, y1 = box
     T.lmap = Grid(T, texel, (x0 - margin, y0 - margin, x1 + margin, y1 + margin))
-    gather(T, T.lmap, coarse, rays)
+    gather(T, T.lmap, coarse, rays, ao=AO)
     sunlight(T, T.lmap)
     T.lfar = Grid(T, 16.0)              # beyond the fine grid
-    gather(T, T.lfar, coarse, 256)
+    gather(T, T.lfar, coarse, 256, ao=AO)
     sunlight(T, T.lfar)
     print("fine: %d points, %.1f s, %.0f million rays" % (T.lmap.count, time.time() - t0,
           (coarse.count * 256 * bounces + T.lmap.count * rays) / 1e6), flush=True)
-    T.lexp = exposure
+    T.lair = Grid(T, 24.0)              # soft, so the coarse grid will do
+    T.lair.L = air
     use(T)
 
 
@@ -189,6 +257,7 @@ def lit(T, tri, u, v, face, m, px):
     near = T.lmap.n[tri] > 0
     E = torch.where(near[:, None], T.lmap.at(tri, u, v, face), T.lfar.at(tri, u, v, face))
     sun = torch.where(near[:, None], T.lmap.at(tri, u, v, face, T.lmap.sun), T.lfar.at(tri, u, v, face, T.lfar.sun))[:, 0] * T.msun[m]
+    E = E + T.lair.at(tri, u, v, face)
     L = ((E + sun[:, None] * T.suncol * SUN) * T.lexp).clamp_min(0) ** (1 / SHOW)
     lamp = (T.lampk[m] > 0) & (px.amax(1) > LIT)
     return torch.where(lamp[:, None], L.clamp_min(1.3), L)
@@ -238,7 +307,7 @@ def use(T):
     # The baker also mixes everything towards one dark grey: half at 300 units, all of it at
     # 1400. That paints far walls flat, so fade to black instead, never fully, and only for
     # the way indoors: from a window, what is outside is clear
-    for a, b in (("c = x + (fogc - x) * f[:, None]", "c = x * (1 - FADE * f)[:, None]"),
+    for a, b in (("c = x + (fogc - x) * f[:, None]", "c = x * ((1 - FADE * f) * torch.where(ti < t - 1, OUTSIDE, 1.0))[:, None]"),
                  ("f = (torch.log(1 + t / d0)", "ti = way[sel]\n    f = (torch.log(1 + ti / d0)"),
                  ("lf = ((t - l0)", "lf = ((ti - l0)"),
                  ("torch.where((t >= fmax)[:, None], fogc, c)", "c"),
@@ -247,7 +316,7 @@ def use(T):
                  ("w0 = 1 - u - v\n", "way = torch.full((len(out),), 1e9, device=self.dev)\n    way[sel] = t\n    way = _indoors(self, o, dall, way)\n    w0 = 1 - u - v\n")):
         assert s.count(a) == 1, a
         s = s.replace(a, b)
-    env = dict(vars(torch_trace), _lit=lit, _indoors=indoors, FADE=FADE)
+    env = dict(vars(torch_trace), _lit=lit, _indoors=indoors, FADE=FADE, OUTSIDE=OUTSIDE)
     exec(s.replace(old, "L = _lit(self, t_i, u, v, face, m, px)"), env)
     T.o["tone"] = [0.0, T.o["tone"][1]]         # no lifting of the dark either
     T._shade = types.MethodType(env["_shade"], T)

@@ -386,7 +386,7 @@ def route(room, walk=200, fps=60):
         while n <= w.t * fps:
             im = w.rgb()
             ff.stdin.write(im.tobytes())
-            if n % 400 == 399:
+            if n % 100 == 99:
                 shots.append(im)
             n += 1
         assert w.t < 200, "stuck at %g %g" % (x + J["x0"], y + J["y0"])
