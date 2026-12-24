@@ -57,6 +57,7 @@ static struct {
     int first, count;                   /* the tiles in col: the first, and their columns */
     int32_t shown_x, shown_y, shown_z;  /* where the picture was drawn for */
     int which, dirty, turning, flat;
+    int slow;                           /* wio_slow() */
     int dark, eyes;                     /* wio_tune() */
     float bright;
     float seen, eye;                    /* the view's mean level, 0 to 255; how much the eye has opened up */
@@ -584,6 +585,8 @@ static void draw(void)
 #define FRICTION 3.445f                  /* a second: Doom keeps 0.90625 of the speed each 1/35 s */
 #define STOP_SPEED 3.0f
 #define RUN 2.0f                        /* times the walk, as in Doom */
+#define SLOW 0.5f                       /* wio_slow(): times the walk, and the turn */
+#define SLOW_TURN (2.0f / 3)
 #define TAP 0.0f                        /* seconds a turn begins slowly for, at once but at this share of its speed */
 #define TAP_SPEED 0.42f                 /* Doom: 0.17 s at half speed */
 #define SPIN_UP 0.0f                    /* a second: how fast a turn gathers speed. 0: at once; easing in felt laggy */
@@ -608,7 +611,7 @@ static void steer(void)
     if (dt > 0.1f) dt = 0.1f;
     /* with g.tap, time stands in for a stick's travel: a tap nudges, a hold turns fast */
     if (turn != g.held_way) { g.held_way = turn; g.held = 0; }
-    float slow = g.tap - g.held, full = turn * g.turn, aim = slow > dt ? full * TAP_SPEED : full;
+    float slow = g.tap - g.held, full = turn * g.turn * (g.slow && !(b & BTN_B) ? SLOW_TURN : 1.0f), aim = slow > dt ? full * TAP_SPEED : full;
     slow = slow < 0 ? 0 : slow > dt ? dt : slow;
     g.held += dt;
     /* and the speed may close on that by the same share every moment, as walking does */
@@ -638,7 +641,7 @@ static void simulate(float dt)
     float wx = 0, wy = 0;
     if (fwd != 0 || side != 0) {
         float th = g.yawf * (6.2831853f / 65536.0f), c = cosf(th), s = sinf(th);
-        float k = g.walk * (b & BTN_B ? RUN : 1.0f) * (fwd != 0 && side != 0 ? 0.7071f : 1.0f);
+        float k = g.walk * (b & BTN_B ? RUN : g.slow ? SLOW : 1.0f) * (fwd != 0 && side != 0 ? 0.7071f : 1.0f);
         wx = (fwd * c - side * s) * k;
         wy = (-fwd * s - side * c) * k;
     } else if (g.vx * g.vx + g.vy * g.vy < STOP_SPEED * STOP_SPEED) {
@@ -773,6 +776,7 @@ void wio_ease(float turn_deg, float up, float down, float tap)
     g.spin_down = down;
     g.tap = tap;
 }
+void wio_slow(int on) { g.slow = on; }
 void wio_slide(int on)
 {
     g.slide = on;

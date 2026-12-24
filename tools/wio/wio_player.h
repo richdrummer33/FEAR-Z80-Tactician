@@ -59,6 +59,7 @@ void wio_frame(void);
  * them adjusting. */
 void wio_tune(int dark, float bright, int eyes);
 void wio_ease(float turn_deg, float up, float down, float tap);     /* degrees a second; how fast a turn gathers speed and stops, a second; 0: at once. tap: seconds it begins slowly */
+void wio_slow(int on);                  /* walk at half speed and turn by a third less; sprinting wins */
 void wio_slide(int on);                 /* turn by the panel's own scrolling during redraws; between wio_frame()s only. On at first */
 const wio_stats_t *wio_stats(void);
 #ifdef WIO_HOST

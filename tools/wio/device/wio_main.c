@@ -104,11 +104,13 @@ int main(void)
     /* which card file this index belongs to: sizes must match */
     const float *start = (const float *)wio_index;      /* x, y, yaw; then the card file's size */
     if (*(const uint32_t *)(wio_index + 12) != size) stop("CARD AND PROGRAM DIFFER");
-    int rc = wio_init(wio_index + 16, start[0], start[1], (uint16_t)start[2], 200, 150);
+    int rc = wio_init(wio_index + 16, start[0], start[1], (uint16_t)start[2], 200, 180);
     if (rc) stop(sd_error() ? sd_error() : rc == -3 ? "CARD DATA BAD" : "BAD INDEX");
-    for (uint32_t was = 0, slide = 1;;) {
-        uint32_t b = hal_buttons();
+    for (uint32_t was = 0, slide = 1, slow = 0, down = 0;;) {
+        uint32_t b = hal_buttons(), now = hal_us();
         if (b & ~was & BTN_PRESS) wio_slide((int)(slide ^= 1));     /* the smooth scrolling, on and off */
+        if (b & ~was & BTN_B) down = now;               /* B sprints while held; a tap: slow walk, on and off */
+        if (~b & was & BTN_B && now - down < 300000) wio_slow((int)(slow ^= 1));
         was = b;
         wio_frame();
         if (sd_error()) stop(sd_error());

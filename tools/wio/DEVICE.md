@@ -141,7 +141,7 @@ right. The player steps left with the left one and right with the right one.
    the display clock through 25, 50 and 16.7 MHz; torn or speckled bars mean too fast.
 4. The same way, `wio_player.uf2`, then `wio_fast.uf2` if 50 MHz looked clean.
 
-In the player, pressing the stick turns the smooth scrolling off and on.
+In the player, pressing the stick turns the smooth scrolling off and on; a tap of the middle top button, the slow walk.
 
 The bootloader stays, so a bad program is replaced the same way. If the screen stays
 dark, the fault is in start-up or the display code. A message on screen names the rest.

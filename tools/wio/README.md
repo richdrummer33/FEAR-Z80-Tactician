@@ -170,10 +170,12 @@ the pictures, so the player is unchanged.
 
 ### Turning and sprint
 
-Turns start at once at 150 degrees a second and stop dead (`SPIN_UP`, `SPIN_DOWN`), smoothed by the scrolling below.
+Turns start at once at 180 degrees a second and stop dead (`SPIN_UP`, `SPIN_DOWN`), smoothed by the scrolling below.
 T in the play window compares that with three without scrolling: a glide of 4 degrees on release; a slow first 0.12 s
 for small corrections (`TAP`), then 180; and 180 at once. Easing in felt laggy, gliding 8 to 11 degrees heavy. Walking glides with Doom's own friction. Holding B (Shift on the PC) doubles the walk, as in Doom: the route in 18 s in place of 27, at
-the same 18.6 pictures a second (PC simulation). The stick's press is the one input still free.
+the same 18.6 pictures a second (PC simulation). A tap of B (Caps Lock on the PC)
+switches a slow walk on and off: half the speed, and turning by a third less. The stick's press turns the scrolling
+below off and on.
 
 ### Hardware scrolling (`wio_slide()`)
 

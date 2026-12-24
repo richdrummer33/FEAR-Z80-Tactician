@@ -36,8 +36,8 @@ cp {player,fast,check}.{elf,bin} "$D/"
 ms=$(cat "$D/ms.txt")
 run() {     # name, program, ms, kind, card
     mkdir run_$1; [ -z "$5" ] || ln -s "$5" run_$1/disk.img; ln -s "$D/tour_${4:0:1}.bin" run_$1/tour.bin
-    (cd run_$1 && timeout 90 $W/qemu/build/qemu-system-arm -M mps2-an386 -display none -monitor none -serial none -no-reboot \
-        -semihosting-config "enable=on,target=native,arg=wio,arg=$3,arg=$4" -kernel ../m_$2.elf && r=0 || r=$?; echo "$1 exit $r"); cp run_$1/model.bin "$D/model_$1.bin"; }
+    (cd run_$1 && timeout ${LIMIT:-150} $W/qemu/build/qemu-system-arm -M mps2-an386 -display none -monitor none -serial none -no-reboot \
+        -semihosting-config "enable=on,target=native,arg=wio,arg=$3,arg=$4" -kernel ../m_$2.elf && r=0 || r=$?; echo "$1 exit $r after $SECONDS s"); cp run_$1/model.bin "$D/model_$1.bin"; }
 run player player $ms p "$DISK" & run fast fast $ms p "$DISK" & run check check 3000 c "$DISK" &
 run pieces check 400 c "$DISK.f" & run nocard check 400 c "" &
 run flips player $ms pf "$DISK" & run bad check 1500 cb "$DISK" & run engine check 3000 ce "$DISK" & run early early 400 c "$DISK" &

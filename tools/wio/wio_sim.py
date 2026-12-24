@@ -415,7 +415,7 @@ def play(room):
     import pygame as pg
     pg.init()
     scr = pg.display.set_mode((960, 760))
-    pg.display.set_caption("Pretend Wio Terminal: arrows walk and turn, A/D strafe, Shift sprints, Esc quits.  Light: [ ] darks, - = brightness, E eyes, R reset.  H scroll, T turning")
+    pg.display.set_caption("Pretend Wio Terminal: arrows walk and turn, A/D strafe, Shift sprints, Caps Lock slow walk, Esc quits.  Light: [ ] darks, - = brightness, E eyes, R reset.  H scroll, T turning")
     font = pg.font.SysFont("arial", 17)
     w, t0 = Wio(room, lcd=25e6, sd=2.1e6, lat=0.8e-3, walk=200), time.perf_counter()
     keys = {pg.K_UP: UP, pg.K_w: UP, pg.K_DOWN: DOWN, pg.K_s: DOWN, pg.K_LEFT: LEFT, pg.K_RIGHT: RIGHT,
@@ -441,7 +441,7 @@ def play(room):
                     soft = (soft + 1) % 4
                     slide = int(soft == 0)
                     calls.append((w.d.wio_slide, slide))
-                    w.d.wio_ease(*((150, 0, 0, 0), (150, 0, 35, 0), (180, 0, 0, 0.12), (180, 0, 0, 0))[soft])
+                    w.d.wio_ease(*((180, 0, 0, 0), (150, 0, 35, 0), (180, 0, 0, 0.12), (180, 0, 0, 0))[soft])
                 if e.key == pg.K_h:
                     slide ^= 1
                     calls.append((w.d.wio_slide, slide))
@@ -451,13 +451,15 @@ def play(room):
                 if was != (dark, bright, eyes):
                     calls.append((w.d.wio_tune, dark, bright, eyes))
         p = pg.key.get_pressed()
+        slow = int(bool(pg.key.get_mods() & pg.KMOD_CAPS))
+        w.d.wio_slow(slow)
         w.d.host_buttons(sum({v for q, v in keys.items() if p[q]}))
         if w.t - mark > 0.5:
             fps, mark, n0 = (w.st.frames - n0) / (w.t - mark), w.t, w.st.frames
         scr.blit(pg.transform.scale(pg.surfarray.make_surface(w.rgb().swapaxes(0, 1)), (960, 720)), (0, 0))
         scr.fill((18, 18, 20), (0, 720, 960, 40))
-        scr.blit(font.render("%2.0f pictures/s (estimated)     H scroll %s     T turn: %s     [ ] darks %+d     - = brightness %.2f     E eyes %s     R reset"
-                             % (fps, "on" if slide else "off", ("smooth scroll", "light glide", "tap + snap", "snap")[soft], -dark, bright, "x%.1f" % (w.st.expo / 256) if eyes else "off"), True, (230, 230, 230)), (12, 728))
+        scr.blit(font.render("%2.0f pictures/s   Caps slow walk %s   H scroll %s   T turn: %s   [ ] darks %+d   - = brightness %.2f   E eyes %s   R reset"
+                             % (fps, "on" if slow else "off", "on" if slide else "off", ("smooth scroll", "light glide", "tap + snap", "snap")[soft], -dark, bright, "x%.1f" % (w.st.expo / 256) if eyes else "off"), True, (230, 230, 230)), (12, 728))
         shown = w.t
         ahead = w.t - (time.perf_counter() - t0)
         if ahead > 0:
