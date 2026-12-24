@@ -36,7 +36,7 @@ static struct {
     float col_cos[LCD_W];               /* panorama rows per screen row */
     const uint8_t *col[VIEW_TILES * TILE_W];    /* the view's panorama columns, left to right */
     uint16_t owner[VIEW_TILES * TILE_W];
-    uint16_t pal[256];                  /* a copy: read for every pixel, and external flash is slow */
+    uint16_t pal[2][2][256];            /* for odd and even screen columns and rows, each rounded its own way: a dither */
     const wio_index_t *ix;
     const uint32_t *sector;
     const uint8_t *len;
@@ -50,6 +50,8 @@ static struct {
     uint32_t last_us;
     int32_t shown_x, shown_y, shown_z;  /* where the picture was drawn for */
     int which, dirty, turning, flat;
+    int dark, eyes;                     /* wio_tune() */
+    float bright;
     float seen, eye;                    /* the view's mean level, 0 to 255; how much the eye has opened up */
     wio_stats_t st;
 } g;
@@ -211,32 +213,35 @@ static void pump(void)
 
 /* ---------------------------------------------------------------- drawing */
 
-/* Down one panorama column. f: 16.16 row, and its step. Returns the next f. */
-static int32_t draw_wall(uint16_t *d, const uint8_t *src, const uint16_t *pal, int32_t f, int32_t step, int n)
+/* Down one panorama column, from screen row y; pal: this screen column's two. f: 16.16
+ * row, and its step. Returns the next f. */
+typedef const uint16_t (*pals_t)[256];
+static int32_t draw_wall(uint16_t *d, const uint8_t *src, pals_t pal, int y, int32_t f, int32_t step, int n)
 {
+    const uint16_t *p0 = pal[y & 1], *p1 = pal[~y & 1];
     for (; n >= 4; n -= 4, d += 4) {
-        d[0] = pal[src[f >> 16]]; f += step;
-        d[1] = pal[src[f >> 16]]; f += step;
-        d[2] = pal[src[f >> 16]]; f += step;
-        d[3] = pal[src[f >> 16]]; f += step;
+        d[0] = p0[src[f >> 16]]; f += step;
+        d[1] = p1[src[f >> 16]]; f += step;
+        d[2] = p0[src[f >> 16]]; f += step;
+        d[3] = p1[src[f >> 16]]; f += step;
     }
-    for (; n > 0; n--) {
-        *d++ = pal[src[f >> 16]];
-        f += step;
-    }
+    if (n > 0) { d[0] = p0[src[f >> 16]]; f += step; }
+    if (n > 1) { d[1] = p1[src[f >> 16]]; f += step; }
+    if (n > 2) { d[2] = p0[src[f >> 16]]; f += step; }
     return f;
 }
 
 /* Down and across: floors and ceilings slide sideways, more the nearer. They
  * change column only every few rows, so go from one change to the next. */
-static void draw_floor(uint16_t *d, const uint8_t *const *col, const uint16_t *pal,
+static void draw_floor(uint16_t *d, const uint8_t *const *col, pals_t pal, int y,
                        int32_t f, int32_t step, int32_t c, int32_t cstep, int n)
 {
     while (n > 0) {
         int m = n, left = cstep > 0 ? 0xFFFF - (c & 0xFFFF) : c & 0xFFFF, by = cstep > 0 ? cstep : -cstep;
         if (left < by * (n - 1)) m = left / by + 1;     /* rows before the column changes */
-        f = draw_wall(d, col[c >> 16], pal, f, step, m);
+        f = draw_wall(d, col[c >> 16], pal, y, f, step, m);
         d += m;
+        y += m;
         c += cstep * m;
         n -= m;
     }
@@ -307,7 +312,7 @@ static void find_owners(int count, float c, float s, float dx, float dy, float a
  * spot. For a point at distance r from the spot, on a row v from eye level:
  *   the player sees it on row    (v + up * PANO_R / r) / (1 - ahead / r)
  *   and in the panorama it is    asin(right / r) further round. */
-static void draw_column(uint16_t *d, float at, float cosa, float ahead, float right, float up, float last)
+static void draw_column(uint16_t *d, pals_t pal, float at, float cosa, float ahead, float right, float up, float last)
 {
     int q = g.owner[(int)(clampf(at, 0, last) + 0.5f)];
     if (q & GAP) {                              /* stretch what is behind it */
@@ -336,15 +341,15 @@ static void draw_column(uint16_t *d, float at, float cosa, float ahead, float ri
             float f = LCD_H / 2 - lift * n + (y - (LCD_H / 2 - 0.5f)) * step;
             const uint8_t *src = g.col[(int)(clampf(at + PANO_R * (s + s * s * s * (1.0f / 6)), 0, last) + 0.5f)];
             /* rows that were hidden, or above or below the panorama: repeat its last */
-            for (uint16_t p = g.pal[src[(int)lo]]; f < lo && y < y1; f += step) d[y++] = p;
+            for (int p = src[(int)lo]; f < lo && y < y1; f += step, y++) d[y] = pal[y & 1][p];
             int m = y1 - y;
             if (m > 0 && f + (m - 1) * step > hi) {
                 m = f > hi ? 0 : (int)((hi - f) / step) + 1;
                 if (m > y1 - y) m = y1 - y;
-                uint16_t p = g.pal[src[(int)hi]];
-                for (int j = y + m; j < y1; j++) d[j] = p;
+                int p = src[(int)hi];
+                for (int j = y + m; j < y1; j++) d[j] = pal[j & 1][p];
             }
-            draw_wall(d + y, src, g.pal, (int32_t)(f * 65536), (int32_t)(step * 65536), m);
+            draw_wall(d + y, src, pal, y, (int32_t)(f * 65536), (int32_t)(step * 65536), m);
             y = y1;
         } else if (y1 > y) {
             float n = (depth & 0x7FFF) * (1.0f / 16777216), f = 0, cf = 0;
@@ -360,12 +365,12 @@ static void draw_column(uint16_t *d, float at, float cosa, float ahead, float ri
                 float ce = clampf(at + PANO_R * (s - s * s * s * (1.0f / 3)), 0, last) + 0.5f;
                 if (m) {
                     float z = 65536.0f / m;
-                    draw_floor(d + p - m, g.col, g.pal, (int32_t)(f * 65536), (int32_t)((e - f) * z),
+                    draw_floor(d + p - m, g.col, pal, p - m, (int32_t)(f * 65536), (int32_t)((e - f) * z),
                                (int32_t)(cf * 65536), (int32_t)((ce - cf) * z), m);
                 }
                 f = e;
                 cf = ce;
-                if (p >= y1 - 1) { if (p < y1) d[p] = g.pal[g.col[(int)cf][(int)f]]; break; }
+                if (p >= y1 - 1) { if (p < y1) d[p] = pal[p & 1][g.col[(int)cf][(int)f]]; break; }
                 m = y1 - 1 - p < SPAN ? y1 - 1 - p : SPAN;
             }
             y = y1;
@@ -380,13 +385,25 @@ static void expose(uint32_t e)
 {
     uint8_t t[256];
     g.st.expo = e;
-    for (uint32_t v = 0; v < 256; v++) t[v] = (uint8_t)(v * e * 255 / (255 * 256 + v * e - v * 256));
-    for (int i = 0; i < 256; i++) {
-        const uint8_t *p = g.ix->pal[i];
-        uint32_t c = (t[p[0]] * 31u + 127) / 255 << 11 | (t[p[1]] * 63u + 127) / 255 << 5 | (t[p[2]] * 31u + 127) / 255;
-        g.pal[i] = (uint16_t)(c >> 8 | c << 8);
+    if (g.bright != 1) e = (uint32_t)((float)e * g.bright + 0.5f);
+    for (uint32_t i = 0; i < 256; i++) {
+        int s = (int)i - g.dark;        /* take off rather than bend: steps between colours hardly grow */
+        uint32_t v = s <= 0 ? 0 : (uint32_t)(s * 255 / (255 - g.dark));
+        t[i] = (uint8_t)(v * e * 255 / (255 * 256 + v * e - v * 256));
     }
-    hal_charge(12000);
+    /* the screen has 32 levels of red and blue: too few for a dark wall's shading, unless
+     * neighbouring pixels round at different points */
+    static const uint8_t at[4] = {31, 159, 223, 95};     /* of 255 */
+    for (int k = 0; k < 4; k++) {
+        uint32_t r = at[k];
+        uint16_t *o = g.pal[k & 1][k >> 1];
+        for (int i = 0; i < 256; i++) {
+            const uint8_t *p = g.ix->pal[i];
+            uint32_t c = (t[p[0]] * 31u + r) / 255 << 11 | (t[p[1]] * 63u + r) / 255 << 5 | (t[p[2]] * 31u + r) / 255;
+            o[i] = (uint16_t)(c >> 8 | c << 8);
+        }
+    }
+    hal_charge(35000);
 }
 
 /* How bright is the view, as baked? A few hundred of its pixels tell. */
@@ -409,7 +426,7 @@ static void adjust(float dt)
 {
     if (!g.ix->eye_strength || g.seen <= 0) return;
     float want = powf(g.ix->eye_key / g.seen, g.ix->eye_strength * (1.0f / 100)), most = g.ix->eye_most * (1.0f / 16);
-    want = clampf(want, 0.6f, most);
+    want = g.eyes ? clampf(want, 0.6f, most) : 1.0f;
     float k = dt * (want > g.eye ? EYE_OPEN : EYE_CLOSE);
     if (g.eye == 0) g.eye = want;       /* the first picture: used to it already */
     else g.eye += (want - g.eye) * (k < 1 ? k : 1);
@@ -441,7 +458,7 @@ static void draw(void)
         for (int i = x; i < x + STRIP_W; i++, d += LCD_H) {
             float ca = g.col_cos[i], sa = ca * ((i + 0.5f - LCD_W / 2) * (1.0f / PANO_R));
             float at = (uint16_t)(g.st.shown_yaw + g.col_yaw[i] - a * (65536 / TILE_N)) * (1.0f / 64) - 0.5f;
-            draw_column(d, at, ca, ahead * ca + right * sa, right * ca - ahead * sa, up, last);
+            draw_column(d, g.pal[i & 1], at, ca, ahead * ca + right * sa, right * ca - ahead * sa, up, last);
         }
         uint32_t cy = STRIP_W * (LCD_H * CYC_PIXEL + CYC_COLUMN);
         g.st.cyc_draw += cy;
@@ -535,6 +552,8 @@ int wio_init(const void *flash, float x, float y, uint16_t yaw, float walk, floa
     memset(&g, 0, sizeof g);
     g.ix = flash;
     if (g.ix->magic != WIO_MAGIC) return -1;
+    g.bright = 1;
+    g.eyes = 1;
     expose(256);
     g.sector = (const uint32_t *)(g.ix + 1);
     g.len = (const uint8_t *)(g.sector + g.ix->spots);
@@ -599,6 +618,15 @@ void wio_frame(void)
     g.drew = g.dirty;
     if (g.dirty) { draw(); g.shown_x = g.st.x; g.shown_y = g.st.y; g.shown_z = g.st.z; g.dirty = 0; }
     else { hal_charge(12000); pump(); } /* nothing new: 0.1 ms, keep loading */
+}
+
+void wio_tune(int dark, float bright, int eyes)
+{
+    g.dark = dark < -64 ? -64 : dark > 64 ? 64 : dark;
+    g.bright = clampf(bright, 0.25f, 4.0f);
+    g.eyes = eyes;
+    expose(g.st.expo);
+    g.dirty = 1;
 }
 
 const wio_stats_t *wio_stats(void) { return &g.st; }

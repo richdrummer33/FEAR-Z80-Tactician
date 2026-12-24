@@ -52,6 +52,10 @@ typedef struct {
 
 int wio_init(const void *flash, float x, float y, uint16_t yaw, float walk, float turn_deg);
 void wio_frame(void);
+/* The player's own taste, at any time: 0, 1, 1 is as baked. dark: this much, of 255, is
+ * taken off (or, below 0, added), white staying white; bright: scales it all; eyes: 0 stops
+ * them adjusting. */
+void wio_tune(int dark, float bright, int eyes);
 const wio_stats_t *wio_stats(void);
 #ifdef WIO_HOST
 int wio_look(int spot, float x, float y, float z, uint16_t yaw);     /* tests: draw this */

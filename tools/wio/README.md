@@ -136,7 +136,7 @@ pretend LCD and card (`qemu/m4_board.c`, not counted) run beside it.
   flash, interrupts. The drivers in `device/` are not part of this count; each start is
   charged 300 cycles and each poll 10, both guesses.
 
-### Bounced light (one-room test)
+### Bounced light
 
 `wio_bake.py ... --bounce 4` lights the bake with `wio_light.py` in place of the flat fill light:
 sun, sky and the map's lamp textures, traced with OptiX and passed on four times. All of it is in
@@ -147,11 +147,27 @@ the pictures, so the player is unchanged.
 - Average picture level over that walk 92 before, 68 after (0-255); darkest picture 55 and 29.
   18.8 and 18.6 pictures a second at 25 MHz (PC simulation).
 - Lamps are always on. The map's floor lamps (things, not surfaces) give no light yet. The whole
-  route needs a light map for each of its eight sun positions, so `--level` refuses `--bounce`.
+  route (`--level`) makes a light map for each of its eight sun positions in turn. `--draft` makes a
+  rough one, with `--limit N` or `--near="X,Y;X,Y"` for a look before a long bake.
 - A lamp's strength is set per panel (`LAMPS`), not worked out from its texels: TLITE6_5 is a few
   red dots, yet the map sets the floor below it to full brightness. Pot lights aim down (`FOCUS`).
+- The light falls off as it should (1/r^2 from a small lamp) and is shown a little steeper than
+  the usual 2.2 curve (`SHOW` 1.7). What the baker adds on top was flattening the dark: a haze and a
+  dark grey fog by distance, everywhere, and my own minimum light. Now the haze is only there where
+  it is lit, distance darkens towards black (`FADE`), and the minimum shrinks in tight corners.
+- The air outside is clear: haze, sun shafts and fade count only the part of a line of sight that
+  has a roof over it, so the far walls outside show as you walk up to a window.
 - `play.bat` opens the start room, the hallway and the second room lit this way, if they are baked
-  (6,157 spots, 927 MB, about 8 minutes); `play.bat route` the whole route with the flat light.
+  (6,157 spots, 927 MB, about 8 minutes); `play.bat route` the whole route with the flat light; `play_full.bat`
+  the whole route lit this way.
+- In the window: `[` `]` take a fixed amount off the darks or add it, `-` `=` brightness, E eyes, R reset.
+
+### Dark colours on a 5-6-5 screen
+
+The LCD has 32 levels of red and blue, and a bake has 256 colours: a dark wall's shading came out as
+a few flat patches. The packer now matches colours by level^0.7, which gives the darks more of them,
+and the player rounds neighbouring pixels at four different points, 2x2 (1.5 KB more RAM; 4x4 does
+not fit beside the tile cache). What the dither costs in speed on a real Wio has not been measured.
 
 ### Eyes that adjust
 

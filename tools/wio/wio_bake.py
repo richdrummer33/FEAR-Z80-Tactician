@@ -13,7 +13,8 @@ surfaces every column crosses (see Pano.surfaces), for the depth warp.
     --truth N       only OUT/truth.npz: N panoramas from random places between the
                     spots, what a perfect warp would show
     --bounce 4      light traced from sun, sky and lamps and passed on 4 times
-                    (wio_light.py) in place of the flat fill light; one room only
+                    (wio_light.py) in place of the flat fill light
+    --draft         with it: a rough, quick light map, for a look before a long bake
 All of it is derived from the Doom WAD: build output only, never committed.
 """
 import argparse
@@ -37,8 +38,9 @@ ap.add_argument("--level", action="store_true", help="the whole route: every spo
 ap.add_argument("--geometry", action="store_true")
 ap.add_argument("--truth", type=int, default=0)
 ap.add_argument("--bounce", type=int, default=0)
+ap.add_argument("--draft", action="store_true")
+ap.add_argument("--near", help="X,Y;X,Y...: only the spots nearest to these")
 o = ap.parse_args()
-assert not (o.bounce and o.level), "--bounce has one sun, the whole route has eight"
 here = os.path.dirname(os.path.abspath(__file__))
 os.chdir(o.baker)
 sys.path.insert(0, os.path.join(o.baker, "tools", "meshbake"))
@@ -126,16 +128,46 @@ for j in range(ny):
         grid[j, i] = len(spots)
         spots.append((x, y, sum(zs) / len(zs)))
 print("%d spots, %g units apart" % (len(spots), s), flush=True)
-T_sunsoft = float(args[args.index("-sunsoft") + 1].split(",")[0])
-T = Pano(soup, args, R, PW, PH, 1, "cuda", c_tracer=str(rtx_bake.native_c_tracer()))
+
+
+def tracer(a):
+    return Pano(soup, a, R, PW, PH, 1, "cuda", c_tracer=str(rtx_bake.native_c_tracer()))
+
+
+T = None if o.bounce else tracer(args)
 if o.bounce:
     sys.path.insert(0, here)
     import rtx_origins
     import wio_light
     rtx_origins.patch(os.path.join(here, "..", "..", "build", "wio", "light"))
-    wio_light.light(T, (x0, y0, x1, y1), T_sunsoft, o.bounce)
+
+
+def suns():
+    """The spots by where the sun stands for them (-sunpath, as torch_trace._sun_for),
+    each with a tracer lit for it. One at a time: eight light maps do not fit the GPU."""
+    global T
+    path = [float(v) for v in args[args.index("-sunpath") + 1].split(",")] if "-sunpath" in args else [0, 1, 0, 0]
+    sun = [float(v) for v in args[args.index("-sun") + 1].split(",")]
+    x = np.array(spots)[list(pick), 0]
+    step = np.round(np.clip((path[0] - x) / (path[0] - path[1]), 0, 1) * path[3]).astype(int)
+    soft = float(args[args.index("-sunsoft") + 1].split(",")[0])
+    for b in np.unique(step):
+        az = sun[0] + (path[2] - sun[0]) * b / max(path[3], 1)
+        a = strip(args, "-sunpath", "-sun", "-lcache") + ["-sun", ",".join("%g" % v for v in [az] + sun[1:]), "-lcache", "24"]
+        T = None                        # its memory first
+        torch.cuda.empty_cache()
+        T = tracer(a)
+        k = np.nonzero(step == b)[0]
+        s_ = np.array(spots)[np.array(list(pick))[k]]
+        print("sun %g degrees: %d spots" % (az, len(k)), flush=True)
+        wio_light.light(T, (*s_[:, :2].min(0), *s_[:, :2].max(0)), soft, o.bounce,
+                        **(dict(texel=12, rays=128) if o.draft else {}))
+        yield k
 n = min(o.limit or len(spots), len(spots))
 pick = range(n) if not o.limit else [int(k) for k in np.linspace(0, len(spots) - 1, n)]
+if o.near:
+    pick = sorted({int(np.hypot(*(np.array(spots)[:, :2] - [float(v) for v in q.split(",")]).T).argmin()) for q in o.near.split(";")})
+    n = len(pick)
 os.makedirs(o.out, exist_ok=True)
 
 
@@ -172,12 +204,14 @@ def say(m):
     print(m, file=log, flush=True)
 
 
-t = time.time()
-for k, i in enumerate(pick):
-    out[k] = T.node(*spots[i])[0].cpu().numpy()
-    if k % 50 == 49:
-        v = (k + 1) / (time.time() - t)
-        say("%d/%d panoramas, %.1f a second, %.0f s left" % (k + 1, n, v, (n - k - 1) / v))
+t, done, pick = time.time(), 0, list(pick)
+for part in suns() if o.bounce else [range(n)]:
+    for k in part:
+        out[k] = T.node(*spots[pick[k]])[0].cpu().numpy()
+        done += 1
+        if done % 50 == 0:
+            v = done / (time.time() - t)
+            say("%d/%d panoramas, %.1f a second, %.0f s left" % (done, n, v, (n - done) / v))
 out.flush()
 geometry()
 json.dump({"spacing": s, "x0": x0, "y0": y0, "nx": nx, "ny": ny, "grid": grid.tolist(),

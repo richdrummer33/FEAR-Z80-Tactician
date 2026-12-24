@@ -34,8 +34,15 @@ def init(d, lut, reach):
     S = {k: z[k] for k in z.files}
 
 
+# Colours are matched by a power of their level, nearer to how the eye tells them apart:
+# by the level itself, dark walls get a handful of colours and look flat
+POWER = 0.7
+BITS = np.round(63 * (np.arange(256) / 255) ** POWER).astype(np.int32)
+MOST = 14 * 512                                        # bytes a packed tile may take
+
+
 def index(img):
-    p = (img >> 2).astype(np.int32)                    # 6 bits a channel into the nearest-colour table
+    p = BITS[img]                                      # 6 bits a channel into the nearest-colour table
     return LUT[(p[..., 0] << 12) | (p[..., 1] << 6) | p[..., 2]]
 
 
@@ -88,10 +95,17 @@ def runs(k):
 
 
 def spot(k):
-    t = index(P[k]).T.reshape(W // T, T * H)
-    r = runs(k)
-    return [lz4.block.compress(a.tobytes() + b[0], mode="high_compression", compression=12, store_size=False)
-            for a, b in zip(t, r)], [b[1] for b in r]
+    r, out = runs(k), []
+    for i, b in enumerate(r):
+        a, step = P[k][:, i * T:i * T + T], 1
+        while True:
+            z = lz4.block.compress(index(a).T.tobytes() + b[0], mode="high_compression", compression=12, store_size=False)
+            if len(z) + 2 <= MOST or step == 32:
+                break
+            step *= 2                                  # too much detail to fit: round its colours first
+            a = np.minimum(P[k][:, i * T:i * T + T] // step * step + step // 2, 255).astype(np.uint8)
+        out.append(z)
+    return out, [b[1] for b in r]
 
 
 def main():
@@ -113,16 +127,18 @@ def main():
     rng = np.random.default_rng(0)
     s = np.concatenate([P[k].reshape(-1, 3)[rng.integers(0, W * H, 1500)] for k in range(0, n, max(1, n // 200))])
     cv2.setRNGSeed(1)
-    _, _, pal = cv2.kmeans(s.astype(np.float32), 256, None, (3, 20, 1), 1, cv2.KMEANS_PP_CENTERS)
+    s = (s / 255) ** POWER
+    _, _, pal = cv2.kmeans(s.astype(np.float32), 256, None, (3, 20, 1e-4), 1, cv2.KMEANS_PP_CENTERS)
+    pal = pal.clip(0) ** (1 / POWER) * 255
     # the LCD shows 5-6-5 bits: round first, so colours are matched to what is really shown.
     # With --eyes the player rounds, after it has set the brightness
     q = np.array([255, 255, 255]) if o.eyes else np.array([31, 63, 31])
     rgb = np.unique(np.round(pal / 255 * q).astype(int), axis=0) / q * 255
     rgb = rgb[np.argsort(rgb @ [0.3, 0.6, 0.1])]
-    g = (np.arange(64) * 4 + 1.5).astype(np.float32)
+    g = (np.arange(64) / 63).astype(np.float32)
     cube = np.stack(np.meshgrid(g, g, g, indexing="ij"), -1).reshape(-1, 3)
     from scipy.spatial import cKDTree
-    lut = cKDTree(rgb).query(cube, workers=8)[1].astype(np.uint8)
+    lut = cKDTree((rgb / 255) ** POWER).query(cube, workers=8)[1].astype(np.uint8)
     # the spots kept, and for every cell of the walking grid the nearest of them
     grid = np.array(J["grid"])
     cell = np.array([np.argwhere(grid == k)[0][::-1] for k in range(n)])
@@ -141,7 +157,7 @@ def main():
             count += m
             for i, b in enumerate(tiles):
                 b = len(b).to_bytes(2, "little") + b
-                assert len(b) <= 14 * 512, len(b)
+                assert len(b) <= MOST, len(b)
                 sizes[k, i] = len(b)
                 f.write(b + bytes(-len(b) % 512))
                 pos += (len(b) + 511) // 512

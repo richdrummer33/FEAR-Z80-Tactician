@@ -55,6 +55,7 @@ class Wio:
         for f in ("host_time", "host_lcd_busy", "host_sd_busy"):
             getattr(d, f).restype = C.c_double
         d.wio_expose.argtypes = [C.c_uint32]
+        d.wio_tune.argtypes = [C.c_int, C.c_float, C.c_int]
         d.wio_look.argtypes = [C.c_int] + [C.c_float] * 3 + [C.c_uint16]
         d.wio_stats.restype = C.POINTER(Stats)
         d.host_fb.restype = C.POINTER(C.c_uint16)
@@ -401,17 +402,28 @@ def play(room):
     import pygame as pg
     pg.init()
     scr = pg.display.set_mode((960, 760))
-    pg.display.set_caption("Pretend Wio Terminal: arrows walk and turn, A/D strafe, Esc quits")
+    pg.display.set_caption("Pretend Wio Terminal: arrows walk and turn, A/D strafe, Esc quits.  Light: [ ] darks, - = brightness, E eyes, R reset")
     font = pg.font.SysFont("arial", 20)
     w, t0 = Wio(room, lcd=25e6, sd=2.1e6, lat=0.8e-3, walk=200), time.perf_counter()
     keys = {pg.K_UP: UP, pg.K_w: UP, pg.K_DOWN: DOWN, pg.K_s: DOWN, pg.K_LEFT: LEFT, pg.K_RIGHT: RIGHT,
             pg.K_a: A, pg.K_d: B}
     limit = float(os.environ.get("WIO_PLAY_SECONDS", 0))
     fps, mark, n0 = 0, 0, 0
+    dark, bright, eyes = 0, 1.0, 1
     while not (limit and w.t > limit):
         for e in pg.event.get():
             if e.type == pg.QUIT or e.type == pg.KEYDOWN and e.key == pg.K_ESCAPE:
                 return
+            if e.type == pg.KEYDOWN:
+                was = dark, bright, eyes
+                dark += {pg.K_LEFTBRACKET: 2, pg.K_RIGHTBRACKET: -2}.get(e.key, 0)
+                bright *= {pg.K_EQUALS: 1.1, pg.K_MINUS: 1 / 1.1}.get(e.key, 1)
+                eyes ^= e.key == pg.K_e
+                if e.key == pg.K_r:
+                    dark, bright, eyes = 0, 1.0, 1
+                dark, bright = min(max(dark, -64), 64), min(max(bright, 0.25), 4)
+                if was != (dark, bright, eyes):
+                    w.d.wio_tune(dark, bright, eyes)
         p = pg.key.get_pressed()
         b = 0
         for q, v in keys.items():
@@ -426,8 +438,8 @@ def play(room):
             fps, mark, n0 = (w.st.frames - n0) / (w.t - mark), w.t, w.st.frames
         scr.blit(pg.transform.scale(pg.surfarray.make_surface(w.rgb().swapaxes(0, 1)), (960, 720)), (0, 0))
         scr.fill((18, 18, 20), (0, 720, 960, 40))
-        scr.blit(font.render("%2.0f pictures/s (estimated for a Wio)   %d spots so far   card read %.1f MB"
-                             % (fps, w.st.new_spots, w.st.sd_bytes / 1e6), True, (230, 230, 230)), (12, 728))
+        scr.blit(font.render("%2.0f pictures/s (estimated)     [ ] darks %+d     - = brightness %.2f     E eyes %s     R reset"
+                             % (fps, -dark, bright, "x%.1f" % (w.st.expo / 256) if eyes else "off"), True, (230, 230, 230)), (12, 728))
         pg.display.flip()
         time.sleep(0.002)
 
