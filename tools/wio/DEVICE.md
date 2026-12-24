@@ -76,6 +76,11 @@ says nothing about signal quality or real timing.
   Worked out from the datasheet, so the check program shows it first.
 - Speed: panel datasheet 10 MHz, Zephyr 24, Seeed 27, LovyanGFX 60. Chip limit 50.
   Start at 25 and step up. Reads are far slower and the player needs none.
+- The clock line, worked out from Seeed's Gerbers (`board/`): 30 mm on the third layer,
+  2.6 to 4.5 pF, 10 to 15 nH and 0.1 to 0.4 ohm over common stackups, then 33 ohm and
+  10 pF by the connector. The processor's pin matters far more: on strong drive the
+  display sees full levels at 25 MHz and, at the datasheet's worst, 9 to 91% at 50. On weak
+  drive neither speed is safe, so the drivers set strong.
 - No tearing signal reaches the processor on the schematic.
 
 ## microSD: SPI only

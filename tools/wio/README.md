@@ -15,6 +15,7 @@ hardware. **No real Wio was involved.**
 | `wio_sim.py` | `test`, `record` (mp4 beside the Game Gear bake), `play` (a window) |
 | `m4_sim.py`, `qemu/` | The same player as real ARM code on an emulated Cortex-M4, cycles counted |
 | `device/` | The real Wio's drivers, start-up and hardware check, and a pretend Wio to test them on: [DEVICE.md](DEVICE.md) |
+| `board/` | R, L and C of the real Wio's display lines, from Seeed's Gerbers |
 | `armcheck.sh` | Compiles the player for Cortex-M4F with clang in WSL: size and assembly |
 
 ## Run

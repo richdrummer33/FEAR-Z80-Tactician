@@ -18,14 +18,16 @@ static volatile dma_t wrb[DMA_COUNT] __attribute__((aligned(16)));
 
 static void high(int p) { wr32(PORT_REG(p, OUTSET), PORT_BIT(p)); }
 static void low(int p) { wr32(PORT_REG(p, OUTCLR), PORT_BIT(p)); }
-static void output(int p, int on) { if (on) high(p); else low(p); wr32(PORT_REG(p, DIRSET), PORT_BIT(p)); }
+/* Strong drive everywhere: at 30 pF the weak setting may take 40 ns to rise, the
+ * strong one 10 (datasheet table 54-14), and half an LCD bit is 10 to 20 ns. */
+static void output(int p, int on) { wr8(PORT_REG(p, PINCFG) + (p & 31), DRVSTR); if (on) high(p); else low(p); wr32(PORT_REG(p, DIRSET), PORT_BIT(p)); }
 static void pull_up(int p) { high(p); wr8(PORT_REG(p, PINCFG) + (p & 31), INEN | PULLEN); }
 static void peripheral(int p, int mux)
 {
     uint32_t a = PORT_REG(p, PMUX) + (p & 31) / 2;
     uint8_t v = rd8(a);
     wr8(a, p & 1 ? (v & 0x0F) | mux << 4 : (v & 0xF0) | mux);
-    wr8(PORT_REG(p, PINCFG) + (p & 31), PMUXEN | INEN);
+    wr8(PORT_REG(p, PINCFG) + (p & 31), PMUXEN | INEN | DRVSTR);
 }
 
 static uint32_t us_last, us_part, us_now;

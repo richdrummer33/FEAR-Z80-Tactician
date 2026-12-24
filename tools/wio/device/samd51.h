@@ -39,7 +39,7 @@ enum { CH_DPLL0 = 1, CH_DPLL1 = 2, CH_SERCOM6 = 36, CH_SERCOM7 = 37 };
 #define PORT_REG(p, off) (0x41008000u + ((uint32_t)(p) >> 5) * 0x80 + (off))
 #define PORT_BIT(p) (1u << ((p) & 31))
 enum { DIRCLR = 0x04, DIRSET = 0x08, OUTCLR = 0x14, OUTSET = 0x18, PIN_IN = 0x20, PMUX = 0x30, PINCFG = 0x40 };
-enum { PMUXEN = 1, INEN = 2, PULLEN = 4, MUX_C = 2, MUX_D = 3 };
+enum { PMUXEN = 1, INEN = 2, PULLEN = 4, DRVSTR = 0x40, MUX_C = 2, MUX_D = 3 };
 #define PB(n) (32 + (n))
 #define PC(n) (64 + (n))
 #define PD(n) (96 + (n))

@@ -193,6 +193,7 @@ static uint32_t byte_time(int i)
     if ((spi[i].ctrla & 0x7F33001Eu) != (i ? 0x0022000Eu : 0x0020000Eu)) bad("SPI set-up", spi[i].ctrla);
     for (int k = 0; k < 3; k++) {
         int p = pins[i][k];
+        if (k < 2 && !(port.cfg[p >> 5][p & 31] & DRVSTR)) bad("SPI pin on weak drive", (uint32_t)p);
         if (!(port.cfg[p >> 5][p & 31] & PMUXEN) || (port.pmux[p >> 5][(p & 31) / 2] >> (p & 1) * 4 & 15) != (i ? MUX_D : MUX_C)) bad("SPI pin", (uint32_t)p);
     }
     return (uint32_t)(8ull * 2 * (spi[i].baud + 1) * 120000000 / f);
