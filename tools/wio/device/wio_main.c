@@ -54,7 +54,7 @@ __attribute__((noreturn)) static void check(void)
     for (int i = 0; i < 8; i++) lcd_fill(i * 40, 0, 40, 60, bar[i]);
     lcd_text(4, 66, 2, "WHITE LEFT, BLACK RIGHT", 0xFFFF);
     const char *e = sd_begin();
-    if (!e) e = sd_find("WIO     BIN", &size);
+    if (!e) e = sd_find("WIO     BIN", &size, buf, 14);
     if (!e) {
         uint32_t t = hal_us(), n = size / 512 < 2800 ? size / 512 / 14 * 14 : 2800;
         for (uint32_t i = 0; i < n; i += 14) { hal_sd_start(i, 14, buf); while (!hal_sd_done()) (void)hal_us(); }
@@ -97,7 +97,7 @@ int main(void)
 #else
     uint32_t size;
     const char *e = sd_begin();
-    if (!e) e = sd_find("WIO     BIN", &size);
+    if (!e) e = sd_find("WIO     BIN", &size, wio_ram(), 128);
     if (e) stop(e);
     /* which card file this index belongs to: sizes must match */
     const float *start = (const float *)wio_index;      /* x, y, yaw; then the card file's size */

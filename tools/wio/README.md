@@ -143,15 +143,19 @@ real loader, drivers, interrupts and player on one clock. It needs `device.py RO
 | Whole route in one walk | display at 25 MHz | 50 MHz |
 |---|---|---|
 | Pictures a second | 18 | 32 |
-| Longest gap between two | 63 ms | 42 ms |
-| Switch-on to first picture | 3.4 s | 3.3 s |
+| Longest gap between two | 64 ms | 43 ms |
+| Switch-on to first picture | 1.1 s | 1.0 s |
+| Player to the spot shown, mean / 95% below / worst | 6.4 / 16.6 / 38.9 units | 4.7 / 8.7 / 19.9 |
 
-- 12 and 22 pictures compared with the PC build's: at least 99.997% of pixels equal. No card or
-  unpacking errors. In 20 separate pieces the route gives 18 and 33 pictures a second.
-- Most of the 3.4 s is the loader checking the 1.7 GB file's chain in the card's file table, one
-  sector a command.
-- Passing right by a corner, the warp breaks up into steps for a picture or two. The PC build
-  does the same.
+- 12 and 21 pictures compared with the PC build's: at least 99.996% of pixels equal. No card or
+  unpacking errors. In 20 separate pieces the route
+  gave 18 and 33 pictures a second (before the loading ahead below).
+- The loader checks the 1.7 GB file's chain in the card's file table 64 KB at a time, in the
+  player's memory before it starts. One sector a command, this took 3.4 s.
+- The player loads the spot and view it will be at one picture from now, by its speed and turn.
+  Loading for where it stood, the spot shown was 18 units behind on average at 25 MHz (67 at
+  worst), and passing right by a corner the warp broke up into steps: it had to invent what the
+  old spot could not see. At 25 MHz 5% of pictures are still more than 17 units off.
 - `device/lcd_look.py` shows that walk as a cheap TN panel would: its colours, contrast, slow
   crystal and scan, beside a normal monitor. The panel numbers are another maker's (see the
   file): Seeed's panel has no public datasheet.

@@ -22,7 +22,8 @@ void board_start(void);                 /* clocks, pins, DMA, LCD on and black *
 void lcd_speed(int baud);
 void delay_ms(uint32_t ms);
 const char *sd_begin(void);             /* 0, or what went wrong */
-const char *sd_find(const char name83[11], uint32_t *size);     /* the file hal_sd_start() then counts sectors in */
+/* the file hal_sd_start() then counts sectors in; buf, of `blocks` times 512 bytes, is only for the search */
+const char *sd_find(const char name83[11], uint32_t *size, void *buf, uint32_t blocks);
 const char *sd_error(void);             /* 0, or what stopped a transfer */
 uint32_t sd_rereads(void);              /* how often a block had to be fetched again */
 void lcd_fill(int x, int y, int w, int h, uint16_t rgb565);

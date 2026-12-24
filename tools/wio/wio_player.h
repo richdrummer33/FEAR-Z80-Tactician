@@ -56,4 +56,5 @@ int wio_look(int spot, float x, float y, float z, uint16_t yaw);     /* tests: d
 void wio_warp(int on);
 #endif
 uint32_t wio_ram_bytes(void);
+void *wio_ram(void);                    /* that memory: free for anyone until wio_init() */
 #endif

@@ -400,9 +400,9 @@ int hal_sd_done(void)
 const char *sd_error(void) { return sd.err; }
 uint32_t sd_rereads(void) { return sd.rereads; }
 
-static const char *read_now(uint32_t sector, void *buf)
+static const char *read_now(uint32_t sector, uint32_t n, void *buf)
 {
-    read_start(sector, 1, buf);
+    read_start(sector, n, buf);
     while (!hal_sd_done()) (void)hal_us();
     return sd.err;
 }
@@ -454,24 +454,24 @@ static uint32_t u16(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8; }
 static uint32_t u32(const uint8_t *p) { return u16(p) | u16(p + 2) << 16; }
 
 /* Find a file in the first folder of a FAT32 card, and check it lies in one piece. */
-const char *sd_find(const char name[11], uint32_t *size)
+const char *sd_find(const char name[11], uint32_t *size, void *buf, uint32_t blocks)
 {
-    static uint8_t b[512] __attribute__((aligned(4)));
-    const char *e = read_now(0, b);
+    uint8_t *b = buf;
+    const char *e = read_now(0, 1, b);
     if (e) return e;
     if (u16(b + 510) != 0xAA55) return "FORMAT CARD AS FAT32";
     uint32_t part = 0;
     if (memcmp(b + 82, "FAT32", 5)) {                   /* a partition table, not a volume */
         if (b[450] != 0x0B && b[450] != 0x0C) return "FORMAT CARD AS FAT32";
         part = u32(b + 454);
-        if ((e = read_now(part, b))) return e;
+        if ((e = read_now(part, 1, b))) return e;
         if (memcmp(b + 82, "FAT32", 5)) return "FORMAT CARD AS FAT32";
     }
     uint32_t per = b[13], fat = part + u16(b + 14), data = fat + b[16] * u32(b + 36), c = u32(b + 44), first = 0;
     if (u16(b + 11) != 512 || !per) return "FORMAT CARD AS FAT32";
     for (int guard = 0; !first && c >= 2 && c < 0x0FFFFFF8 && guard < 64; guard++) {
         for (uint32_t s = 0; s < per && !first; s++) {
-            if ((e = read_now(data + (c - 2) * per + s, b))) return e;
+            if ((e = read_now(data + (c - 2) * per + s, 1, b))) return e;
             for (int i = 0; i < 512 && !first; i += 32) {
                 if (!b[i]) return "FILE NOT ON CARD";
                 if (b[i] == 0xE5 || b[i + 11] & 0x18 || memcmp(b + i, name, 11)) continue;
@@ -480,14 +480,20 @@ const char *sd_find(const char name[11], uint32_t *size)
             }
         }
         if (first) break;
-        if ((e = read_now(fat + c / 128, b))) return e;
+        if ((e = read_now(fat + c / 128, 1, b))) return e;
         c = u32(b + c % 128 * 4) & 0x0FFFFFFF;
     }
     if (first < 2) return "FILE NOT ON CARD";
     uint32_t n = (uint32_t)((sd.size + (uint64_t)per * 512 - 1) / (per * 512)), at = ~0u;
-    for (c = first; c < first + n - 1; c++) {
-        if (at != c / 128 && (e = read_now(fat + (at = c / 128), b))) return e;
-        if ((u32(b + c % 128 * 4) & 0x0FFFFFFF) != c + 1) return "FILE IN PIECES";
+    uint32_t last = first + n - 1, got = 0;             /* the links: 4 bytes a cluster, many blocks at a time */
+    for (c = first; c < last; c++) {
+        if (at == ~0u || c / 128 >= at + got) {
+            at = c / 128;
+            got = (last - 1) / 128 - at + 1;
+            if (got > blocks) got = blocks;
+            if ((e = read_now(fat + at, got, b))) return e;
+        }
+        if ((u32(b + (c - at * 128) * 4) & 0x0FFFFFFF) != c + 1) return "FILE IN PIECES";
     }
     sd.base = data + (first - 2) * per;
     *size = sd.size;

@@ -42,7 +42,9 @@ static struct {
     const uint8_t *len;
     const uint16_t *cell;
     const uint16_t *grid;
-    int load_spot;
+    int load_spot, drew;
+    uint16_t load_yaw;                  /* the view the next picture will need */
+    float lead;                         /* how far ahead to load: seconds from one picture to the next */
     float walk, turn;                   /* world units / s, yaw units / s */
     float yawf, vx, vy, z;              /* z: eye height, eased over steps */
     uint32_t last_us;
@@ -128,7 +130,7 @@ static int victim(int urgent)
         if (k == NONE) return i;
         if (!g.loaded[i]) continue;
         if (in_view(k, g.st.shown_spot, g.st.shown_yaw) || in_view(k, g.st.shown_spot, g.st.yaw)) continue;
-        if (in_view(k, g.load_spot, g.st.yaw)) { if (urgent) spare = i; continue; }
+        if (in_view(k, g.load_spot, g.load_yaw) || in_view(k, g.load_spot, g.st.yaw)) { if (urgent) spare = i; continue; }
         return i;
     }
     return spare;
@@ -182,7 +184,8 @@ static void pump(void)
     for (int i = 0; i < 2 && !reading; i++)
         if (g.rb[i].state == RB_FREE) {
             reading = read_missing(i, g.st.shown_spot, g.st.yaw, 1)
-                   || read_missing(i, g.load_spot, g.st.yaw, 0)
+                   || read_missing(i, g.load_spot, g.load_yaw, 0)
+                   || read_missing(i, g.load_spot, g.st.yaw, 0)     /* should the turn stop */
                    || read_ahead(i);
             break;
         }
@@ -461,6 +464,26 @@ static void simulate(float dt)
     g.st.want_spot = spot_at(x, y);
 }
 
+/* What to load now is what the next picture will show: where the player is about
+ * to be by then, not where they are. */
+static int spot_ahead(void)
+{
+    float x = (float)g.st.x / 65536.0f, y = (float)g.st.y / 65536.0f;
+    float nx = x + g.vx * g.lead, ny = y + g.vy * g.lead;
+    int k = spot_at(nx, ny);
+    if (k < 0) k = spot_at(nx, y);
+    if (k < 0) k = spot_at(x, ny);
+    return k < 0 ? g.st.want_spot : k;
+}
+
+/* How far, squared, the player stands from a spot. */
+static float off_spot(int spot)
+{
+    float dx = g.st.x * (1.0f / 65536) - (float)(g.cell[spot * 3] * g.ix->spacing);
+    float dy = g.st.y * (1.0f / 65536) - (float)(g.cell[spot * 3 + 1] * g.ix->spacing);
+    return dx * dx + dy * dy;
+}
+
 int wio_init(const void *flash, float x, float y, uint16_t yaw, float walk, float turn_deg)
 {
     memset(&g, 0, sizeof g);
@@ -480,7 +503,7 @@ int wio_init(const void *flash, float x, float y, uint16_t yaw, float walk, floa
     g.walk = walk;
     g.turn = turn_deg * (65536.0f / 360.0f);
     g.yawf = yaw;
-    g.st.yaw = g.st.shown_yaw = yaw;
+    g.st.yaw = g.st.shown_yaw = g.load_yaw = yaw;
     g.st.x = (int32_t)(x * 65536.0f);
     g.st.y = (int32_t)(y * 65536.0f);
     g.st.want_spot = g.st.shown_spot = g.load_spot = spot_at(x, y);
@@ -503,12 +526,16 @@ void wio_frame(void)
     g.last_us = now;
     if (dt > 0.1f) dt = 0.1f;
     simulate(dt);
+    if (g.drew) g.lead += (dt - g.lead) * 0.5f;
 
+    /* of the spots at hand, the nearest */
     uint16_t yaw = g.st.yaw;
     int show = -1;
     if (complete(g.st.want_spot, yaw)) show = g.st.want_spot;
-    else if (complete(g.load_spot, yaw)) show = g.load_spot;
-    else if (complete(g.st.shown_spot, yaw)) show = g.st.shown_spot;
+    else {
+        if (complete(g.load_spot, yaw)) show = g.load_spot;
+        if (complete(g.st.shown_spot, yaw) && (show < 0 || off_spot(g.st.shown_spot) < off_spot(show))) show = g.st.shown_spot;
+    }
     if (show >= 0) {
         if (show != g.st.shown_spot) { g.st.new_spots++; g.dirty = 1; }
         if (yaw != g.st.shown_yaw) g.dirty = 1;
@@ -519,14 +546,17 @@ void wio_frame(void)
         g.st.held++;
     }
     /* finish a spot before chasing the next one, or a fast walk shows none */
-    if (g.load_spot == g.st.shown_spot || complete(g.load_spot, yaw)) g.load_spot = g.st.want_spot;
+    if (g.load_spot == g.st.shown_spot || complete(g.load_spot, g.load_yaw)) g.load_spot = spot_ahead();
+    g.load_yaw = (uint16_t)(int32_t)(g.yawf + g.turning * g.turn * g.lead);
 
+    g.drew = g.dirty;
     if (g.dirty) { draw(); g.shown_x = g.st.x; g.shown_y = g.st.y; g.shown_z = g.st.z; g.dirty = 0; }
     else { hal_charge(12000); pump(); } /* nothing new: 0.1 ms, keep loading */
 }
 
 const wio_stats_t *wio_stats(void) { return &g.st; }
 uint32_t wio_ram_bytes(void) { return sizeof g; }
+void *wio_ram(void) { return &g; }
 
 #ifdef WIO_HOST
 int wio_look(int spot, float x, float y, float z, uint16_t yaw)
@@ -536,6 +566,7 @@ int wio_look(int spot, float x, float y, float z, uint16_t yaw)
     g.st.z = (int32_t)(z * 65536.0f);
     g.yawf = g.st.yaw = g.st.shown_yaw = yaw;
     g.st.want_spot = g.st.shown_spot = g.load_spot = spot;
+    g.load_yaw = yaw;
     while (!complete(spot, yaw)) {
         pump();
         if (g.st.errors > 50) return -3;
