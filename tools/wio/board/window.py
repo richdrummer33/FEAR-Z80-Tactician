@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 import pygame as pg
 from shapely.geometry import LineString, Point
+from shapely.strtree import STRtree
 
 import display_lines as dl
 from clock_edge import run
@@ -30,7 +31,7 @@ NAME = {"SCK": "clock", "MOSI": "data", "DC": "data/command", "CS": "select", "M
 LAYER = [("GTL", (120, 62, 56), "1 top"), ("GL2", (58, 84, 62), "2 ground"), ("GL3", (92, 96, 112), "3 the lines"), ("GBL", (54, 74, 116), "4 bottom")]
 STACK = {"low C": "thick", "middle": "middle", "high C": "thin"}
 SHADE = {"low C": (110, 200, 190), "middle": (240, 240, 235), "high C": (240, 150, 90)}
-PARTS = {"SCK": ("PB20, ball F14", "R35 33 ohm", "C12 10 pF", "pin 3"), "MOSI": ("PB19, ball F15", "R75 33 ohm", "C43 10 pF", "pin 6")}
+PARTS = {"SCK": (388, 411), "MOSI": (384, 408)}          # traced nets: processor to resistor, resistor to display
 DRIVE = [("strong, datasheet worst", 150), ("strong, a typical guess", 40), ("weak, datasheet worst", 600)]
 BOARD, CUT, ALONG, EDGE, LIST = pg.Rect(12, 44, 730, 560), pg.Rect(754, 44, 834, 372), pg.Rect(754, 426, 410, 234), \
     pg.Rect(1174, 426, 414, 234), pg.Rect(12, 614, 730, 274)
@@ -40,6 +41,7 @@ TABLE = pg.Rect(754, 670, 834, 218)
 class App:
     def __init__(self, d):
         dl.init(d)
+        self.tree = {e: STRtree(dl.L[e][0]) for e in dl.L}
         pg.init()
         self.scr = pg.display.set_mode((W, H), pg.RESIZABLE | pg.SCALED)
         pg.display.set_caption("Wio Terminal display lines: static extraction")
@@ -102,7 +104,7 @@ class App:
         return BOARD.centerx + (x - self.mid[0]) * self.scale, BOARD.centery + 12 - (y - self.mid[1]) * self.scale
 
     def board(self):
-        self.panel(BOARD, "Board", "Seeed's own Gerbers. Wheel zooms, drag moves, click a line to slice it there")
+        self.panel(BOARD, "Board", "Seeed's own Gerbers. Wheel zooms, drag moves, point at copper to name it, click to slice")
         r = pg.Rect(BOARD.x + 2, BOARD.y + 32, BOARD.w - 4, BOARD.h - 60)
         if self.pic is None:
             im = np.full((r.h, r.w, 3), BG, np.uint8)
@@ -128,6 +130,7 @@ class App:
             self.pic = pg.surfarray.make_surface(im.swapaxes(0, 1))
         self.scr.blit(self.pic, r)
         self.scr.set_clip(r)
+        self.hover(r)
         # solved slices, coloured by impedance
         l = LineString(dl.PATH[self.net][1])
         for k, v in self.res.get((self.net, self.stack), {}).items():
@@ -152,6 +155,22 @@ class App:
             self.keys.append((pg.Rect(x, BOARD.bottom - 28, w + 24, 22), e))
             x += w + 38
         self.text("dots: 40 ohm green to 110 orange", BOARD.right - 10, BOARD.bottom - 25, DIM, 13, True)
+
+    def hover(self, r, at=None):
+        """Name the net under the pointer, on the topmost layer shown, and what it joins."""
+        at = at or pg.mouse.get_pos()
+        if not r.collidepoint(at):
+            return
+        p = Point(self.mid[0] + (at[0] - BOARD.centerx) / self.scale, self.mid[1] - (at[1] - BOARD.centery - 12) / self.scale)
+        for e in ("GTL", "GL3", "GBL", "GL2"):
+            i = self.tree[e].query(p, predicate="intersects") if self.on[e] else ()
+            if len(i):
+                n, q = dl.NAMES.get(dl.net[e][i[0]], ("copper with no part on it", []))
+                s = n + ("" if not q else ": " + ", ".join("%s.%s" % t[:2] for t in q[:7]) + (" and %d more" % (len(q) - 7) if len(q) > 7 else ""))
+                b = pg.Rect(r.x + 6, r.y + 6, self.f[15].size(s)[0] + 16, 24)
+                pg.draw.rect(self.scr, BG, b, border_radius=4)
+                self.text(s, b.x + 8, b.y + 3)
+                return
 
     def slice(self):
         h34, h23, t, er, _ = dl.STACK[self.stack]
@@ -279,8 +298,15 @@ class App:
             self.text("comes once a stackup is solved end to end", X(0) + 14, Y(.52), DIM, 13)
 
     def parts(self):
-        self.panel(LIST, "What is in the circuit", "resistor and cap names from Seeed's schematic")
-        pin, res, cap, conn = PARTS[self.net]
+        self.panel(LIST, "What is in the circuit", "parts and net names from Seeed's own board file")
+        # parts and pads as Seeed's board file joins them
+        (near, a), (far, z) = (dl.NAMES[k] for k in PARTS[self.net])
+        get = lambda v, c: next(q for q in v if q[0].startswith(c) and q[0] != "U4")
+        val = lambda q: "%s %s" % (q[0], q[2].replace("33R", "33 ohm").replace("10pF", "10 pF"))
+        pin, res, cap = "ball " + get(a, "U")[1], val(get(a, "R")), val(get(z, "C"))
+        conn = "U4 pin " + next(q[1] for q in z if q[0] == "U4")
+        self.text(near, LIST.x + 154, LIST.y + 38, NET[dl.PATH[self.net][0]], 13)
+        self.text(far, LIST.x + 548, LIST.y + 38, NET[dl.PATH[self.net][0]], 13)
         y, c = LIST.y + 92, NET[dl.PATH[self.net][0]]
         t = self.total(self.net, self.stack)
         x0 = LIST.x + 14
@@ -444,4 +470,6 @@ if __name__ == "__main__":
     a.event(pg.event.Event(pg.MOUSEBUTTONDOWN, button=1, pos=a.px(50.24, 32)))
     a.event(pg.event.Event(pg.MOUSEBUTTONUP, button=1, pos=a.px(50.24, 32)))
     a.draw()
+    r = pg.Rect(BOARD.x + 2, BOARD.y + 32, BOARD.w - 4, BOARD.h - 60)
+    a.hover(r, a.px(50.24, 32))
     pg.image.save(a.scr, out + "2.png")

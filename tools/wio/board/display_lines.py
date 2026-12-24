@@ -1,5 +1,6 @@
-"""R, L and C of the display's clock and data traces at three stackups. The board's own is not
-published, so these are common ones. python display_lines.py DIR. Capacitance reads 2 to 4% high."""
+"""R, L and C of the display's clock and data traces at three stackups. The board is 1.0 mm
+thick in Seeed's 3D model; how that divides is not published, so these are common ways.
+python display_lines.py DIR, after design_nets.py. Capacitance reads 2 to 4% high."""
 import os,pickle,sys,json,math,time,numpy as np
 from concurrent.futures import ProcessPoolExecutor
 from shapely.geometry import LineString,Point,box
@@ -9,7 +10,8 @@ PATH={'SCK':(388,[(38.53,20.87),(39.03,20.36),(40.16,20.36),(42.11,22.31),(44.58
  'MOSI':(384,[(39.61,18.2),(39.23,18.58),(39.23,19.6),(39.45,19.82),(40.38,19.82),(42.33,21.77),(44.8,21.77),(50.77,27.74),(50.77,36.56),(49.83,37.5),(47.81,37.5)])}
 SIG={388:'SCK',384:'MOSI',386:'DC',385:'CS',383:'MISO'}
 # h34 prepreg L3-L4, h23 core, copper, er, etch (width change)
-STACK={'low C':(.24,1.2,.0175,4.0,-.018),'middle':(.2,1.1,.0175,4.4,0),'high C':(.10,1.2,.035,4.7,.018)}
+STACK={'low C':(.24,.415,.0175,4.0,-.018),'middle':(.2,.495,.0175,4.4,0),'high C':(.10,.66,.035,4.7,.018)}
+POWER=('GND','VCC','LCDVCC','USB_5V','RPI_5V','RPI_3V3')
 def cut(e,cx,cy,ux,uy,half=3.0):
     """copper of layer e along the normal at (cx,cy): offsets and nets"""
     l=LineString([(cx-ux*half,cy-uy*half),(cx+ux*half,cy+uy*half)]);out=[]
@@ -20,12 +22,11 @@ def cut(e,cx,cy,ux,uy,half=3.0):
                 o=sorted((x-cx)*ux+(y-cy)*uy for x,y in s.coords);out.append((o[0],o[-1],net[e][i]))
     return out
 def init(d):
-    global L,net,T,WIDE
+    global L,net,T,WIDE,NAMES
     L,net,_=pickle.load(open(os.path.join(d,'nets.pkl'),'rb'));T={e:STRtree(L[e][0]) for e in('GL3','GBL')}
-    a={}
-    for e in L:
-        for g,n in zip(L[e][0],net[e]): a[n]=a.get(n,0)+g.area
-    WIDE={n for n in a if a[n]>60}     # mm2: ground and supplies, by size
+    NAMES=pickle.load(open(os.path.join(d,'names.pkl'),'rb'))
+    WIDE={n for n in NAMES if NAMES[n][0].startswith(POWER)}     # ground and supplies
+    for k,want in {388:'LCD_SCK',384:'LCD_MOSI',386:'LCD_D/C',385:'LCD_CS',383:'LCD_MISO'}.items(): assert NAMES[k][0]==want,(k,NAMES[k])
 def job(a,full=False):
     """One slice: line, distance along it, stackup. Conductors: 1 this line, 3 ground or supply on the bottom,
     4 the same on the line's own layer, 10 up the other display lines, 20 up any other signal."""
