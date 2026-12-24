@@ -8,20 +8,32 @@
 #define TILE_W 32                       /* a tile: 32 panorama columns, stored column by column */
 #define TILE_N (PANO_W / TILE_W)
 #define TILE_BYTES (TILE_W * LCD_H)
+/* After a tile's pixels: which surfaces each column crosses, top to bottom.
+ * first[33] says where a column's runs start; run i begins at row[i] and
+ * depth[i] tells its distance r from the spot, in level world units:
+ *   a wall (and sky, 0):  depth = 2^19 / r
+ *   a floor or ceiling:   depth = 0x8000 | 2^26 / (height from the eye * PANO_R);
+ *                         r then follows from the row
+ * Laid out so that no byte value can reach outside the slot. */
+#define RUNS 256
+typedef struct { uint8_t first[TILE_W + 2], row[RUNS]; uint16_t depth[RUNS]; } wio_runs_t;
+#define SLOT_BYTES (TILE_BYTES + sizeof(wio_runs_t))
+#define PANO_R 162.97466f               /* the panorama's radius = the focal length, pixels */
 #define VIEW_TILES 9                    /* most tiles one 89-degree view touches */
 #define SLOTS (2 * VIEW_TILES)          /* the spot on screen + the one being loaded */
 #define SECTOR 512
-#define RBUF_BYTES (16 * SECTOR)
-#define STRIP_W 16
+#define RBUF_BYTES (14 * SECTOR)
+#define STRIP_W 8
 
 /* The index, memory-mapped in the 4 MiB external flash. Little endian. */
 typedef struct {
-    uint32_t magic;                     /* "WIO1" */
-    uint16_t nx, ny, spots, spacing;    /* grid size, panorama count, world units per cell */
+    uint32_t magic;                     /* "WIO2" */
+    uint16_t nx, ny, spots, spacing;    /* walking grid, panorama count, world units per cell */
     uint16_t pal[256];                  /* RGB565, bytes swapped for the LCD */
-    /* then: uint32_t sector[spots]; uint16_t size[spots][TILE_N]; int16_t grid[ny][nx] */
+    /* then: uint32_t sector[spots]; uint16_t size[spots][TILE_N], cell[spots][2] (where
+     * each was baked), grid[ny][nx] (the spot nearest a cell, 0xFFFF: a wall) */
 } wio_index_t;
-#define WIO_MAGIC 0x314F4957u
+#define WIO_MAGIC 0x324F4957u
 
 typedef struct {
     uint32_t frames;                    /* pictures sent to the LCD */
@@ -37,5 +49,9 @@ typedef struct {
 int wio_init(const void *flash, float x, float y, uint16_t yaw, float walk, float turn_deg);
 void wio_frame(void);
 const wio_stats_t *wio_stats(void);
+#ifdef WIO_HOST
+int wio_look(int spot, float x, float y, uint16_t yaw);     /* tests: draw this */
+void wio_warp(int on);
+#endif
 uint32_t wio_ram_bytes(void);
 #endif

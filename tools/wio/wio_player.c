@@ -2,9 +2,11 @@
  *
  * Every standing spot has one 360-degree picture on the microSD card, cut into
  * 32 tiles. Turning slides a window over the tiles already in RAM; walking
- * streams the 8-9 tiles the next spot's view needs. There is no framebuffer:
- * a panorama column maps to a screen column by one stretch, so columns go from
- * the tile cache through the palette into a small strip and out to the LCD.
+ * streams the 8-9 tiles the next spot's view needs. Between spots the picture
+ * is warped by its depth to where the player really stands: walls, floors and
+ * ceilings all come down to straight walks through the panorama. There is no
+ * framebuffer: columns go from the tile cache through the palette into a small
+ * strip and out to the LCD.
  * Portable C99: no heap, no OS, hardware only through wio_hal.h. */
 #include "wio_player.h"
 #include "wio_hal.h"
@@ -13,8 +15,8 @@
 
 /* Cortex-M4 cycles, fitted to m4_sim.py's count of this file's ARM code (slow
  * case for every instruction). Only the PC simulation uses them. */
-#define CYC_PIXEL 13
-#define CYC_COLUMN 40
+#define CYC_PIXEL 15
+#define CYC_COLUMN 2800                 /* the warp's sums */
 #define CYC_LZ_OUT 8                    /* per byte written */
 #define CYC_LZ_SEQ 68                   /* per literal-run + match pair */
 
@@ -24,24 +26,28 @@
 enum { RB_FREE, RB_READING, RB_READY };
 
 static struct {
-    uint8_t slot[SLOTS][TILE_BYTES];
+    uint8_t slot[SLOTS][SLOT_BYTES] __attribute__((aligned(4)));
     uint8_t rbuf[2][RBUF_BYTES];
     uint16_t strip[2][STRIP_W * LCD_H];
     uint32_t key[SLOTS];                /* what a slot holds, or will once unpacked */
     uint8_t loaded[SLOTS];
     struct { uint8_t state, slot; uint16_t size; } rb[2];
     uint16_t col_yaw[LCD_W];            /* angle of each screen column from the middle */
-    uint32_t col_step[LCD_W];           /* 16.16 panorama rows per screen row */
+    float col_cos[LCD_W];               /* panorama rows per screen row */
+    const uint8_t *col[VIEW_TILES * TILE_W];    /* the view's panorama columns, left to right */
+    uint16_t owner[VIEW_TILES * TILE_W];
     uint16_t pal[256];                  /* a copy: read for every pixel, and external flash is slow */
     const wio_index_t *ix;
     const uint32_t *sector;
     const uint16_t *size;
-    const int16_t *grid;
+    const uint16_t *cell;
+    const uint16_t *grid;
     int load_spot;
     float walk, turn;                   /* world units / s, yaw units / s */
     float yawf;
     uint32_t last_us;
-    int which, dirty, turning;
+    int32_t shown_x, shown_y;           /* where the picture was drawn for */
+    int which, dirty, turning, flat;
     wio_stats_t st;
 } g;
 
@@ -184,11 +190,11 @@ static void pump(void)
         if (g.rb[i].state == RB_READY) {
             int s = g.rb[i].slot;
             uint32_t seqs = 0;
-            if (lz4_unpack(g.rbuf[i], g.rb[i].size, g.slot[s], TILE_BYTES, &seqs) != TILE_BYTES) {
+            if (lz4_unpack(g.rbuf[i], g.rb[i].size, g.slot[s], SLOT_BYTES, &seqs) != (int)SLOT_BYTES) {
                 g.st.errors++;
                 g.key[s] = NONE;
             }
-            uint32_t c = TILE_BYTES * CYC_LZ_OUT + seqs * CYC_LZ_SEQ;
+            uint32_t c = SLOT_BYTES * CYC_LZ_OUT + seqs * CYC_LZ_SEQ;
             g.st.cyc_unpack += c;
             hal_charge(c);
             g.loaded[s] = 1;
@@ -200,28 +206,185 @@ static void pump(void)
 
 /* ---------------------------------------------------------------- drawing */
 
-void wio_draw_column(uint16_t *d, const uint8_t *src, const uint16_t *pal, uint32_t step)
+/* Down one panorama column. f: 16.16 row, and its step. Returns the next f. */
+static int32_t draw_wall(uint16_t *d, const uint8_t *src, const uint16_t *pal, int32_t f, int32_t step, int n)
 {
-    uint32_t f = (120u << 16) - step * 119u - (step >> 1);
-    for (int y = LCD_H; y; y--) {
+    for (; n >= 4; n -= 4, d += 4) {
+        d[0] = pal[src[f >> 16]]; f += step;
+        d[1] = pal[src[f >> 16]]; f += step;
+        d[2] = pal[src[f >> 16]]; f += step;
+        d[3] = pal[src[f >> 16]]; f += step;
+    }
+    for (; n > 0; n--) {
         *d++ = pal[src[f >> 16]];
         f += step;
     }
+    return f;
+}
+
+/* Down and across: floors and ceilings slide sideways, more the nearer. They
+ * change column only every few rows, so go from one change to the next. */
+static void draw_floor(uint16_t *d, const uint8_t *const *col, const uint16_t *pal,
+                       int32_t f, int32_t step, int32_t c, int32_t cstep, int n)
+{
+    while (n > 0) {
+        int m = n, left = cstep > 0 ? 0xFFFF - (c & 0xFFFF) : c & 0xFFFF, by = cstep > 0 ? cstep : -cstep;
+        if (left < by * (n - 1)) m = left / by + 1;     /* rows before the column changes */
+        f = draw_wall(d, col[c >> 16], pal, f, step, m);
+        d += m;
+        c += cstep * m;
+        n -= m;
+    }
+}
+
+#ifndef SPAN
+#define SPAN 32
+#endif
+
+static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+/* 1 / distance of a run's surface, as seen at a row this far from eye level. */
+static float nearness(uint16_t depth, float v)
+{
+    if (!(depth & 0x8000)) return depth * (1.0f / 524288);
+    return (depth & 0x7FFF) * (1.0f / 67108864) * fabsf(v);
+}
+
+static const wio_runs_t *runs_of(int q) { return (const wio_runs_t *)(g.col[q - q % TILE_W] + TILE_BYTES); }
+
+/* How much further round the wall at eye level in column q appears. */
+static float eye_shift(int q, float right, uint16_t *near)
+{
+    const wio_runs_t *rn = runs_of(q);
+    int k = q % TILE_W, i = rn->first[k + 1] - 1;
+    while (i > rn->first[k] && rn->row[i] > LCD_H / 2) i--;
+    *near = i < 0 || rn->depth[i] & 0x8000 ? 0 : rn->depth[i];
+    float s = right * nearness(*near, 0);
+    return PANO_R * (s + s * s * s * (1.0f / 6));
+}
+
+/* For every direction, which panorama column's wall the player sees there:
+ * send each column where it now appears, the nearest wall wins. Directions no
+ * column reaches were hidden from the spot: they get the farther neighbour. */
+#define GAP 0x8000
+static void find_owners(int count, float c, float s, float dx, float dy, float at0)
+{
+    uint16_t near[VIEW_TILES * TILE_W], none = 0xFFFF;
+    int prev = 0, before = 0;
+    for (int i = 0; i < count; i++) g.owner[i] = none;
+    for (int q = 0; q < count; q++) {
+        /* its direction: turn the tile edge's by q columns, in place */
+        uint16_t w;
+        float t = (q - at0) * (1.0f / PANO_R), t2 = t * t;
+        float ct = 1 - t2 * (0.5f - t2 * (1.0f / 24)), st = t * (1 - t2 * ((1.0f / 6) - t2 * (1.0f / 120)));
+        float ca = c * ct - s * st, sa = s * ct + c * st;
+        int p = (int)floorf(q - eye_shift(q, dy * ca - dx * sa, &w) + 0.5f);
+        int a = p, b = p;
+        if (q && p > prev + 1 && w * 4 > before * 3 && before * 4 > w * 3) a = prev + 1;     /* same wall, grown: no holes */
+        for (a = a < 0 ? 0 : a; a <= b && a < count; a++)
+            if (g.owner[a] == none || w > near[a]) { g.owner[a] = (uint16_t)q; near[a] = w; }
+        prev = p;
+        before = w;
+    }
+    for (int i = 0; i < count; ) {
+        if (g.owner[i] != none) { i++; continue; }
+        int e = i;
+        while (e < count && g.owner[e] == none) e++;
+        int l = i ? i - 1 : e, r = e < count ? e : l;
+        if (l >= count) l = r = 0;
+        uint16_t o = near[r] < near[l] ? g.owner[r] : g.owner[l];
+        while (i < e) g.owner[i++] = o == none ? GAP : o | GAP;
+    }
+}
+
+/* One screen column, seen from `ahead` units along its ray and `right` units
+ * beside the spot. at: its panorama column in g.col if the player stood on the
+ * spot. For a point at distance r from the spot, on a row v from eye level:
+ *   the player sees it on row    v / (1 - ahead / r)
+ *   and in the panorama it is    asin(right / r) further round. */
+static void draw_column(uint16_t *d, float at, float cosa, float ahead, float right, float last)
+{
+    int q = g.owner[(int)(clampf(at, 0, last) + 0.5f)];
+    if (q & GAP) {                              /* stretch what is behind it */
+        uint16_t near;
+        q &= ~GAP;
+        at = q - eye_shift(q, right, &near);
+    }
+    int k = q % TILE_W;
+    const wio_runs_t *rn = runs_of(q);
+    float inv = 1.0f / cosa, r0 = 0;
+    int y = 0, i = rn->first[k], end = rn->first[k + 1];
+    do {
+        uint16_t depth = rn->depth[i];
+        float r1 = LCD_H;
+        int y1 = LCD_H;
+        if (i + 1 < end) {                      /* an edge moves with the nearer of its two surfaces */
+            r1 = rn->row[i + 1];
+            float v = r1 - LCD_H / 2, a = nearness(depth, v), b = nearness(rn->depth[i + 1], v);
+            float e = 1.0f - ahead * (a > b ? a : b);
+            y1 = (int)(clampf(v * inv / (e < 0.1f ? 0.1f : e), -120, 120) + LCD_H / 2 + 0.5f);
+        }
+        float lo = r0, hi = r1 - 0.01f;
+        if (y1 > y && !(depth & 0x8000)) {
+            float n = nearness(depth, 0), s = right * n, step = cosa * (1.0f - ahead * n);
+            float f = LCD_H / 2 + (y - (LCD_H / 2 - 0.5f)) * step;
+            const uint8_t *src = g.col[(int)(clampf(at + PANO_R * (s + s * s * s * (1.0f / 6)), 0, last) + 0.5f)];
+            /* rows that were hidden, or above or below the panorama: repeat its last */
+            for (uint16_t p = g.pal[src[(int)lo]]; f < lo && y < y1; f += step) d[y++] = p;
+            int m = y1 - y;
+            if (m > 0 && f + (m - 1) * step > hi) {
+                m = f > hi ? 0 : (int)((hi - f) / step) + 1;
+                if (m > y1 - y) m = y1 - y;
+                uint16_t p = g.pal[src[(int)hi]];
+                for (int j = y + m; j < y1; j++) d[j] = p;
+            }
+            draw_wall(d + y, src, g.pal, (int32_t)(f * 65536), (int32_t)(step * 65536), m);
+            y = y1;
+        } else if (y1 > y) {
+            float n = (depth & 0x7FFF) * (1.0f / 67108864), f = 0, cf = 0;
+            for (int p = y, m = 0;; p += m) {   /* exact every SPAN rows, straight between */
+                float v = (p - (LCD_H / 2 - 0.5f)) * cosa, a = fabsf(v) * n;
+                float w = 1.0f / (1.0f + ahead * a), s = right * a * w;
+                float e = clampf(LCD_H / 2 + v * w * (1.0f - 0.5f * s * s), lo, hi);
+                float ce = clampf(at + PANO_R * (s - s * s * s * (1.0f / 3)), 0, last) + 0.5f;
+                if (m) {
+                    float z = 65536.0f / m;
+                    draw_floor(d + p - m, g.col, g.pal, (int32_t)(f * 65536), (int32_t)((e - f) * z),
+                               (int32_t)(cf * 65536), (int32_t)((ce - cf) * z), m);
+                }
+                f = e;
+                cf = ce;
+                if (p >= y1 - 1) { if (p < y1) d[p] = g.pal[g.col[(int)cf][(int)f]]; break; }
+                m = y1 - 1 - p < SPAN ? y1 - 1 - p : SPAN;
+            }
+            y = y1;
+        }
+        r0 = r1;
+    } while (++i < end);
 }
 
 static void draw(void)
 {
-    const uint8_t *tile[TILE_N];
-    int n, a = view_range(g.st.shown_yaw, &n);
+    int spot = g.st.shown_spot, n, a = view_range(g.st.shown_yaw, &n);
     for (int i = 0; i < n; i++) {
-        int t = (a + i) & (TILE_N - 1);
-        tile[t] = g.slot[find(KEY(g.st.shown_spot, t))];
+        const uint8_t *t = g.slot[find(KEY(spot, (a + i) & (TILE_N - 1)))];
+        for (int k = 0; k < TILE_W; k++) g.col[i * TILE_W + k] = t + k * LCD_H;
     }
+    /* the player's place relative to the spot: ahead and to the right */
+    float th = g.st.shown_yaw * (6.2831853f / 65536.0f), c = cosf(th), s = sinf(th);
+    float dx = g.st.x * (1.0f / 65536) - (float)(g.cell[spot * 2] * g.ix->spacing);
+    float dy = (float)(g.cell[spot * 2 + 1] * g.ix->spacing) - g.st.y * (1.0f / 65536);
+    if (g.flat) dx = dy = 0;
+    float ahead = dx * c + dy * s, right = dy * c - dx * s;
+    float last = (float)(n * TILE_W - 1);
+    float at0 = (uint16_t)(g.st.shown_yaw - a * (65536 / TILE_N)) * (1.0f / 64) - 0.5f;
+    find_owners(n * TILE_W, c, s, dx, dy, at0);
     for (int x = 0; x < LCD_W; x += STRIP_W) {
         uint16_t *d = g.strip[g.which];
-        for (int i = 0; i < STRIP_W; i++, d += LCD_H) {
-            uint32_t c = (uint16_t)(g.st.shown_yaw + g.col_yaw[x + i]) >> 6;
-            wio_draw_column(d, tile[c / TILE_W] + (c % TILE_W) * LCD_H, g.pal, g.col_step[x + i]);
+        for (int i = x; i < x + STRIP_W; i++, d += LCD_H) {
+            float ca = g.col_cos[i], sa = ca * ((i + 0.5f - LCD_W / 2) * (1.0f / PANO_R));
+            float at = (uint16_t)(g.st.shown_yaw + g.col_yaw[i] - a * (65536 / TILE_N)) * (1.0f / 64) - 0.5f;
+            draw_column(d, at, ca, ahead * ca + right * sa, right * ca - ahead * sa, last);
         }
         uint32_t cy = STRIP_W * (LCD_H * CYC_PIXEL + CYC_COLUMN);
         g.st.cyc_draw += cy;
@@ -240,7 +403,8 @@ static int spot_at(float x, float y)
     float s = g.ix->spacing;
     int i = (int)floorf(x / s + 0.5f), j = (int)floorf(y / s + 0.5f);
     if (i < 0 || j < 0 || i >= g.ix->nx || j >= g.ix->ny) return -1;
-    return g.grid[j * g.ix->nx + i];
+    int k = g.grid[j * g.ix->nx + i];
+    return k == 0xFFFF ? -1 : k;
 }
 
 static void simulate(float dt)
@@ -274,13 +438,13 @@ int wio_init(const void *flash, float x, float y, uint16_t yaw, float walk, floa
     memcpy(g.pal, g.ix->pal, sizeof g.pal);
     g.sector = (const uint32_t *)(g.ix + 1);
     g.size = (const uint16_t *)(g.sector + g.ix->spots);
-    g.grid = (const int16_t *)(g.size + (uint32_t)g.ix->spots * TILE_N);
+    g.cell = g.size + (uint32_t)g.ix->spots * TILE_N;
+    g.grid = g.cell + (uint32_t)g.ix->spots * 2;
     for (int i = 0; i < SLOTS; i++) g.key[i] = NONE;
-    const float R = PANO_W / 6.2831853f;        /* focal length = the panorama's radius */
     for (int i = 0; i < LCD_W; i++) {
-        float a = atanf((i + 0.5f - LCD_W / 2) / R);
+        float a = atanf((i + 0.5f - LCD_W / 2) / PANO_R);
         g.col_yaw[i] = (uint16_t)(int32_t)floorf(a * (65536.0f / 6.2831853f) + 0.5f);
-        g.col_step[i] = (uint32_t)(cosf(a) * 65536.0f);
+        g.col_cos[i] = cosf(a);
     }
     g.walk = walk;
     g.turn = turn_deg * (65536.0f / 360.0f);
@@ -317,15 +481,33 @@ void wio_frame(void)
         if (yaw != g.st.shown_yaw) g.dirty = 1;
         g.st.shown_spot = show;
         g.st.shown_yaw = yaw;
+        if (g.st.x != g.shown_x || g.st.y != g.shown_y) g.dirty = 1;
     } else {
         g.st.held++;
     }
     /* finish a spot before chasing the next one, or a fast walk shows none */
     if (g.load_spot == g.st.shown_spot || complete(g.load_spot, yaw)) g.load_spot = g.st.want_spot;
 
-    if (g.dirty) { draw(); g.dirty = 0; }
+    if (g.dirty) { draw(); g.shown_x = g.st.x; g.shown_y = g.st.y; g.dirty = 0; }
     else { hal_charge(12000); pump(); } /* nothing new: 0.1 ms, keep loading */
 }
 
 const wio_stats_t *wio_stats(void) { return &g.st; }
 uint32_t wio_ram_bytes(void) { return sizeof g; }
+
+#ifdef WIO_HOST
+int wio_look(int spot, float x, float y, uint16_t yaw)
+{
+    g.st.x = (int32_t)(x * 65536.0f);
+    g.st.y = (int32_t)(y * 65536.0f);
+    g.yawf = g.st.yaw = g.st.shown_yaw = yaw;
+    g.st.want_spot = g.st.shown_spot = g.load_spot = spot;
+    while (!complete(spot, yaw)) {
+        pump();
+        if (g.st.errors > 50) return -3;
+    }
+    draw();
+    return 0;
+}
+void wio_warp(int on) { g.flat = !on; }
+#endif

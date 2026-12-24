@@ -6,8 +6,12 @@ that checkout's rtx_env.bat, which sets up CUDA/MSVC and changes to its root:
 
     rtx_env.bat <this file> --out <abs dir> [--box X0,Y0,X1,Y1] [--spacing 6]
 
-Writes OUT/pano.npy (N,240,1024,3 uint8), OUT/spots.json. All of it is derived
-from the Doom WAD: build output only, never committed.
+Writes OUT/pano.npy (N,240,1024,3 uint8), OUT/spots.json and OUT/surf.npz, the
+surfaces every column crosses (see Pano.surfaces), for the depth warp.
+    --geometry      only surf.npz, for a room already baked
+    --truth N       only OUT/truth.npz: N panoramas from random places between the
+                    spots, what a perfect warp would show
+All of it is derived from the Doom WAD: build output only, never committed.
 """
 import argparse
 import json
@@ -26,6 +30,8 @@ ap.add_argument("--box", default="-1248,3408,-864,3660")
 ap.add_argument("--spacing", type=float, default=6)
 ap.add_argument("--ss", type=int, default=2)
 ap.add_argument("--limit", type=int, default=0)
+ap.add_argument("--geometry", action="store_true")
+ap.add_argument("--truth", type=int, default=0)
 o = ap.parse_args()
 os.chdir(o.baker)
 sys.path.insert(0, os.path.join(o.baker, "tools", "meshbake"))
@@ -47,6 +53,29 @@ class Pano(rtx_trace.TorchTracer):
         il = 1.0 / torch.sqrt(1 + up * up)
         # turning right = growing column; column 0 looks along +x (yaw 0)
         return torch.stack([torch.cos(th) * il, torch.sin(th) * -il, up * il], 1)
+
+    @torch.no_grad()
+    def surfaces(self, x, y, z):
+        """Runs of rows on one surface, column by column: their column, first row,
+        kind (0 wall, 1 floor or ceiling, 2 sky) and its measure: a wall's level
+        distance from the eye, a floor's height above it (below: negative)."""
+        r = (torch.arange(PH, device=self.dev).float() + 0.5 - PH / 2) / R
+        c = (torch.arange(PW, device=self.dev).float() + 0.5) * (2 * np.pi / PW)
+        c, r = c.repeat_interleave(PH), r.repeat(PW)
+        d = torch.stack([torch.cos(c), -torch.sin(c), -r], 1)       # level length 1: t is the level distance
+        o = torch.tensor([x, y, z], dtype=torch.float32, device=self.dev)
+        tri, tuv = self.optix_hits(o, d)
+        n, t = self.N[tri.clamp_min(0)][:, 2].abs(), tuv[:, 0]
+        kind = torch.where(n > 0.7, 1, 0)
+        kind[(tri < 0) | self.msky[self.M[tri.clamp_min(0)]]] = 2
+        odd = int(((n > 0.02) & (n < 0.98) & (kind < 2)).sum())
+        val = torch.where(kind == 1, -r * t, torch.where(kind == 0, t, torch.zeros_like(t)))
+        new = torch.ones_like(kind, dtype=torch.bool)
+        tol = torch.where(kind[1:] == 0, 0.01 * val[1:], torch.full_like(val[1:], 0.5))
+        new[1:] = (kind[1:] != kind[:-1]) | ((val[1:] - val[:-1]).abs() > tol)
+        new[::PH] = True
+        k = torch.nonzero(new).squeeze(1)
+        return [a.cpu().numpy() for a in ((k // PH).to(torch.int16), (k % PH).to(torch.uint8), kind[k].to(torch.uint8), val[k])], odd
 
 
 def strip(a, *flags):
@@ -89,6 +118,32 @@ T = Pano(soup, args, R, PW, PH, 1, "cuda", c_tracer=str(rtx_bake.native_c_tracer
 n = min(o.limit or len(spots), len(spots))
 pick = range(n) if not o.limit else [int(k) for k in np.linspace(0, len(spots) - 1, n)]
 os.makedirs(o.out, exist_ok=True)
+
+
+def geometry():
+    t, S, first, odd = time.time(), [], [0], 0
+    for i in pick:
+        a, k = T.surfaces(*spots[i])
+        S.append(a)
+        first.append(first[-1] + len(a[0]))
+        odd += k
+    np.savez(os.path.join(o.out, "surf.npz"), first=np.array(first), **{
+        n: np.concatenate([a[j] for a in S]) for j, n in enumerate(("col", "row", "kind", "val"))})
+    print("surfaces: %.2f runs a column, %d slanted samples, %.0f s" % (first[-1] / n / PW, odd, time.time() - t))
+
+
+if o.truth:
+    rng, at = np.random.default_rng(1), []
+    while len(at) < o.truth:
+        u, v = rng.uniform(0, nx - 1), rng.uniform(0, ny - 1)
+        i, j = int(u), int(v)
+        if (grid[j:j + 2, i:i + 2] >= 0).all():
+            at.append((x0 + u * s, y0 + v * s, spots[grid[j, i]][2]))
+    np.savez(os.path.join(o.out, "truth.npz"), at=np.array(at), pano=np.stack([T.node(*a)[0].cpu().numpy() for a in at]))
+if o.truth or o.geometry:
+    if o.geometry:
+        geometry()
+    sys.exit()
 out = np.lib.format.open_memmap(os.path.join(o.out, "pano.npy"), "w+", np.uint8, (n, PH, PW, 3))
 log = open(os.path.join(o.out, "bake.log"), "w")
 
@@ -105,6 +160,7 @@ for k, i in enumerate(pick):
         v = (k + 1) / (time.time() - t)
         say("%d/%d panoramas, %.1f a second, %.0f s left" % (k + 1, n, v, (n - k - 1) / v))
 out.flush()
+geometry()
 json.dump({"spacing": s, "x0": x0, "y0": y0, "nx": nx, "ny": ny, "grid": grid.tolist(),
            "spots": spots, "picked": list(pick), "start": cfg["start"], "seconds": time.time() - t},
           open(os.path.join(o.out, "spots.json"), "w"))

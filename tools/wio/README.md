@@ -20,8 +20,9 @@ hardware. **No real Wio was involved.**
 
 ```
 <baker checkout>\tools\meshbake\rtx_env.bat <abs path>\wio_bake.py --out <abs path>\build\wio\room
-python tools\wio\wio_pack.py build\wio\room
-python tools\wio\wio_sim.py test build\wio\room
+<the same> --geometry --truth 120        (only for a room baked before the warp, and for its test)
+python tools\wio\wio_pack.py build\wio\room --every 2 --out build\wio\room12
+python tools\wio\wio_sim.py test build\wio\room12
 tools\wio\play.bat
 ```
 
@@ -29,20 +30,50 @@ On the emulated Cortex-M4 (WSL; the first line once, no admin rights):
 
 ```
 wsl bash tools/wio/qemu/setup.sh
-python tools\wio\m4_sim.py build\wio\room
+python tools\wio\m4_sim.py build\wio\room12
 ```
 
 The bake output comes from the Doom WAD: keep it in `build/`, never commit it.
 
 ## How it works
 
-- One panorama per standing spot, 1024 columns by 240 rows, spots 6 units apart.
+- One panorama per standing spot, 1024 columns by 240 rows, spots 12 units apart
+  (baked every 6; `--every 1` keeps them all, for four times the card space).
   It is cut into 32 tiles of 32 columns. A view touches 8 or 9.
 - Turning slides the window. A flat view is the cylinder with each column
   stretched by the cosine of its angle, so drawing is one table walk per column.
 - Walking streams the next spot's tiles; the old spot stays up until they are in.
 - No framebuffer. RAM holds 18 tiles (two views), two card buffers, two LCD strips.
+- Between spots the picture is warped by its depth, below.
 - The LCD is fed column by column, its native portrait order.
+
+## The depth warp
+
+Every column of a panorama crosses a few surfaces, and in this level each is a wall
+or level: 0 slanted samples in the room, 4.4 surfaces a column (3.7 after joining
+those that move within half a pixel of each other). The bake keeps their distances,
+802 bytes a tile before LZ4, about 4% more card. For a player `ahead` and `right` of
+the spot along a column's ray, a point at distance r from the spot moves:
+
+- across by asin(right / r), and down the column by 1 / (1 - ahead / r).
+- A wall has one r a column, so that is one straight, linear walk down one column.
+- A floor or ceiling's r is height / slope, so its rows stretch by
+  1 / (1 + ahead x slope / height), not linearly, and nearer rows slide sideways
+  more. The exact value is worked out every 32 rows, straight in between.
+- `find_owners` first sends every wall to where it now appears, the nearest winning.
+  Places no picture shows (behind a pillar's edge) repeat what is behind them.
+
+Against panoramas baked at 120 places between the spots, three views each:
+
+| Spots every | Card, this room | Unwarped | Warped | Jump at a change of spot (rms, 0-255) |
+|---|---|---|---|---|
+| 6 units | 361 MB | 28.8 dB | 34.0 dB | 14.9 to 5.7 |
+| 12 units | 95 MB | 25.4 dB | 32.9 dB | 19.1 to 6.6 |
+
+Known flaws: a revealed strip beside near pillars is a guess; far edges of ledges and
+overhangs seen past a near wall can sit a few pixels off; the top and bottom rows
+repeat when the player stands behind the spot. Eye height is fixed: stairs would need
+one more term. This room is flat.
 
 ## What is modelled, and how
 
@@ -59,8 +90,7 @@ The bake output comes from the Doom WAD: keep it in `build/`, never commit it.
   library defaults to 4 MHz, 0.5 MB/s at best: raise it.
 - CPU: counted, see below. The PC simulation uses constants fitted to that count.
 - Look-ahead: only turning has it (`read_ahead`). It cut the tour's waits from
-  244 to 72 ms. A trial that also loaded the next spot along the walking
-  direction moved the picture's mean position error from 3.1 to 2.7 units; not kept.
+  244 to 72 ms, measured before the warp.
 - Not modelled: interrupts, DMA and CPU competing for RAM, flash wait states,
   sound, monsters.
 
@@ -73,20 +103,21 @@ are [cyclebench-m4](https://github.com/oreparaz/cyclebench-m4)'s. Our plugin add
 clock the program can read, so the player lives on its own counted time while the
 pretend LCD and card (`qemu/m4_board.c`, not counted) run beside it.
 
-| Counted on the 10 s tour | Slowest-case cycles | My earlier estimate |
+| Counted on the 10 s tour, slowest case | 12 units, warped | 6 units, no warp (before) |
 |---|---|---|
-| One pixel | 13.0 (7.0 instructions) | 10 |
-| Drawing a picture | 8.8 ms | 6.5 ms |
-| Unpacking a slice | 0.95 ms | 0.55 ms |
-| Pictures a second, LCD at 50 MHz | 40.2 | 40.7 |
+| Pixel loops | 9.7 ms a picture | 8.8 ms |
+| The warp's sums | 7.4 ms a picture | none |
+| Unpacking a slice | 1.03 ms | 0.95 ms |
+| Pictures a second, LCD at 50 MHz | 37 | 40 |
 
-- 29 pictures compared with the card image: every pixel equal.
+- 37 ARM pictures compared with the PC build's: at least 99.997% of pixels equal
+  (the ARM fuses multiply and add, so a rounding can differ).
 - On cyclebench-m4's own SHA-256 benchmark, our plugin and theirs agree: 9,504,370
   and 9,504,365 cycles.
 - Every load and store costs two cycles and every taken branch three extra, so the
   real core should need fewer.
-- The player's code fits the SAMD51's 4 KiB cache: about 280 misses in the whole run,
-  at an assumed 10 cycles each.
+- The warped player's code is bigger than the SAMD51's 4 KiB cache: about 87,000
+  misses in 10 s, under 0.1% of the time at an assumed 10 cycles each.
 - Not counted: DMA slowing the CPU's RAM accesses, reads of the index in external
   flash, interrupts. The real drivers are not written; each start is charged 300
   cycles and each poll 10, both guesses.

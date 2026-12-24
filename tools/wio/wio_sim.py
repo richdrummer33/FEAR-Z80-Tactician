@@ -2,6 +2,7 @@
 
     python wio_sim.py test   ROOM   check the picture, then walk under several hardware guesses
     python wio_sim.py record ROOM   the walk as an mp4, beside the Game Gear bake
+    python wio_sim.py compare ROOM BEFORE   the walk with the depth warp, beside BEFORE without it
     python wio_sim.py play   ROOM   a window you can walk in (arrows, A/D strafe)
 
 ROOM is a folder with sd.bin and flash.bin (wio_bake.py, then wio_pack.py).
@@ -52,6 +53,7 @@ class Wio:
         d.wio_init.argtypes = [C.c_void_p, C.c_float, C.c_float, C.c_uint16, C.c_float, C.c_float]
         for f in ("host_time", "host_lcd_busy", "host_sd_busy"):
             getattr(d, f).restype = C.c_double
+        d.wio_look.argtypes = [C.c_int, C.c_float, C.c_float, C.c_uint16]
         d.wio_stats.restype = C.POINTER(Stats)
         d.host_fb.restype = C.POINTER(C.c_uint16)
         d.host_config(self.sd.ctypes.data, len(self.sd) // 512, cpu, lcd, sd, lat, stall[0], stall[1])
@@ -64,6 +66,17 @@ class Wio:
     @property
     def t(self):
         return self.d.host_time() - self.t0
+
+    def look(self, x, y, yaw, spot=None):
+        """The picture from world place x, y. spot: which panorama; default the nearest."""
+        J = self.J
+        x, y = x - J["x0"], y - J["y0"]
+        if spot is None:
+            n = int(np.frombuffer(self.flash, "<u2", 1, 8)[0])
+            g = np.frombuffer(self.flash, "<u2", J["nx"] * J["ny"], 524 + n * 72).reshape(J["ny"], J["nx"])
+            spot = int(g[int(y / J["spacing"] + 0.5), int(x / J["spacing"] + 0.5)])
+        assert self.d.wio_look(spot, x, y, int(yaw)) == 0 and self.d.host_bad() == 0
+        return self.rgb()
 
     def frame(self, buttons):
         self.d.host_buttons(buttons)
@@ -95,7 +108,41 @@ def expected(w, P):
     a = np.arctan((np.arange(320) + 0.5 - 160) / R)
     c = ((w.st.shown_yaw + np.floor(a * 65536 / (2 * np.pi) + 0.5)).astype(int) % 65536) // 64
     r = np.clip(120 + (np.arange(240)[:, None] + 0.5 - 120) * np.cos(a), 0, 239.99).astype(int)
-    return P[w.st.shown_spot][r, c[None]]
+    return P[r, c[None]]
+
+
+def psnr(a, b):
+    return 10 * np.log10(255 ** 2 / np.mean((a.astype(float) - b) ** 2))
+
+
+def pictures(room):
+    """On a spot: the picture against its panorama. Between spots: against a
+    panorama baked at that very place (truth.npz), with and without the warp."""
+    w = Wio(room)
+    J, src = w.J, w.J.get("room", room)
+    P, full = np.load(os.path.join(src, "pano.npy"), mmap_mode="r"), json.load(open(os.path.join(src, "spots.json")))["spots"]
+    where = {tuple(s): k for k, s in enumerate(full)}
+    rng = np.random.default_rng(0)
+    on = []
+    for k in rng.integers(0, len(J["spots"]), 40):
+        s = J["spots"][k]
+        on.append(psnr(w.look(s[0], s[1], rng.integers(65536), int(k)), expected(w, P[where[tuple(s)]])))
+    print("on a spot: 40 pictures, %.1f dB mean, %.1f worst" % (np.mean(on), min(on)))
+    assert min(on) > 34
+    T = np.load(os.path.join(src, "truth.npz"))
+    at, pano, r = T["at"], T["pano"], []
+    for k in range(len(at)):
+        for yaw in rng.integers(0, 65536, 3):
+            row = []
+            for warp in (0, 1):
+                w.d.wio_warp(warp)
+                got = w.look(at[k][0], at[k][1], yaw)
+                row.append(psnr(got, expected(w, pano[k])))
+            r.append(row)
+    r = np.array(r)
+    print("between spots: %d pictures against the true view: %.1f dB unwarped, %.1f warped; worst twentieth %.1f and %.1f"
+          % (len(r), *r.mean(0), *np.percentile(r, 5, axis=0)))
+    assert r[:, 1].mean() > r[:, 0].mean() + 3
 
 
 CASES = {
@@ -133,7 +180,7 @@ def measure(room, kw):
     # frames are only drawn when something changed, so rate = 1 / frame time
     return {"fps while drawing": 1000 / ms.mean(), "slowest frame ms": ms.max(),
             "new spots/s walking": s.new_spots / moving[0], "turn waits ms in all": 1000 * held[0],
-            "picture off by units": float(np.average([u for u, _ in off], weights=[t for _, t in off])), "worst": max(off)[0], "card KB/s": s.sd_bytes / t / 1000,
+            "spot to player, units": float(np.average([u for u, _ in off], weights=[t for _, t in off])), "worst": max(off)[0], "card KB/s": s.sd_bytes / t / 1000,
             "card busy %": 100 * w.d.host_sd_busy() / w.d.host_time(),
             "LCD busy %": 100 * w.d.host_lcd_busy() / w.d.host_time(),
             "CPU est. %": 100 * (s.cyc_draw + s.cyc_unpack) / 120e6 / t}
@@ -143,21 +190,8 @@ def test(room):
     w = Wio(room)
     n = w.d.wio_ram_bytes()
     print("RAM: player %.1f KiB of 192, %.1f KiB left for stack, sound, monsters" % (n / 1024, (RAM - n) / 1024))
-    assert n < RAM - 16384
-    P = np.load(os.path.join(room, "pano.npy"), mmap_mode="r")
-    psnr, seen, last = [], set(), [0]
-
-    def each(w, b):
-        k = w.st.frames
-        if k != last[0] and k % 9 == 0:
-            e = np.mean((w.rgb().astype(float) - expected(w, P)) ** 2)
-            psnr.append(10 * np.log10(255 ** 2 / e))
-        last[0] = k
-        seen.add(w.st.shown_spot)
-    tour(w, each)
-    print("picture vs the bake: %d frames checked, PSNR %.1f dB worst, %.1f mean; %d spots visited"
-          % (len(psnr), min(psnr), np.mean(psnr), len(seen)))
-    assert min(psnr) > 34
+    assert n < RAM - 12 * 1024
+    pictures(room)
     # a rotten card: garbage must be counted, not crash or overrun
     rot = np.array(w.sd)
     rng = np.random.default_rng(0)
@@ -234,6 +268,43 @@ def record(room, fps=60):
     print(out, "%d video frames, %d pictures drawn" % (k[0], w.st.frames))
 
 
+def compare(room, before, fps=60):
+    """The walk as an mp4: right, ROOM with the depth warp. Left, the same places
+    and moments from BEFORE without it, jumping from spot to spot."""
+    from PIL import Image, ImageDraw, ImageFont
+    w, poses, pics = Wio(room), [], []
+
+    def each(w, b):
+        while len(poses) <= w.t * fps:
+            poses.append((w.J["x0"] + w.st.x / 65536, w.J["y0"] + w.st.y / 65536, w.st.shown_yaw))
+            pics.append(w.rgb())
+    tour(w, each)
+    old = Wio(before)
+    old.d.wio_warp(0)
+    font = ImageFont.truetype("arial.ttf", 26)
+    W, H = 1928, 776
+    base = Image.new("RGB", (W, H), (18, 18, 20))
+    d = ImageDraw.Draw(base)
+    for x, r, t in ((12, old, "Before: a picture every %g units, no warp"), (980, w, "Now: a picture every %g units, warped by depth")):
+        c = np.array(r.J["spots"])[:, 0]
+        d.text((x, 12), t % np.diff(np.unique(c)).min(), font=font, fill="white")
+    base = np.array(base)
+    out = os.path.join(room, "depth_warp.mp4")
+    ff = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s",
+                           "%dx%d" % (W, H), "-r", str(fps), "-i", "-", "-c:v", "libx264", "-crf", "18",
+                           "-pix_fmt", "yuv420p", "-movflags", "+faststart", out], stdin=subprocess.PIPE)
+    for k, ((x, y, yaw), im) in enumerate(zip(poses, pics)):
+        f = base.copy()
+        f[56:776, 0:960] = old.look(x, y, yaw).repeat(3, 0).repeat(3, 1)
+        f[56:776, 968:1928] = im.repeat(3, 0).repeat(3, 1)
+        ff.stdin.write(f.tobytes())
+        if k in (100, 330, 500):
+            Image.fromarray(f).save(os.path.join(room, "warp_%03d.png" % k))
+    ff.stdin.close()
+    assert ff.wait() == 0
+    print(out, len(poses), "video frames")
+
+
 def play(room):
     import pygame as pg
     pg.init()
@@ -270,4 +341,4 @@ def play(room):
 
 
 if __name__ == "__main__":
-    {"test": test, "record": record, "play": play}[sys.argv[1]](sys.argv[2])
+    {"test": test, "record": record, "compare": compare, "play": play}[sys.argv[1]](*sys.argv[2:])

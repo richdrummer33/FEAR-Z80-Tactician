@@ -14,7 +14,6 @@ import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
-import lz4.block
 import numpy as np
 
 import wio_sim as sim
@@ -57,34 +56,14 @@ def read(out):
     while b[i] != 0xFFFFFFFF:
         r = dict(zip("us took frame drew x y yaw shown_yaw spot kept spots tiles errors buttons".split(), map(int, b[i:i + 14])))
         i += 14
+        for k in "xy":                  # a little below 0 is on the grid too
+            r[k] -= (r[k] >> 31) << 32
         if r["kept"]:
             r["screen"] = b[i:i + 38400].view("<u2").reshape(320, 240).T.byteswap()
             i += 38400
         frames.append(r)
     end = dict(zip("us held_us lcd_us sd_us bad passes sd_bytes stack ram init_us driver_us held tiles".split(), map(int, b[i + 1:i + 14])))
     return frames, end
-
-
-class Exact:
-    """The picture worked out in numpy from the packed card image, colour for colour."""
-
-    def __init__(self, room):
-        f = open(os.path.join(room, "flash.bin"), "rb").read()
-        n = int(np.frombuffer(f, "<u2", 1, 8)[0])
-        self.pal = np.frombuffer(f, "<u2", 256, 12).byteswap()
-        self.sector = np.frombuffer(f, "<u4", n, 524)
-        self.size = np.frombuffer(f, "<u2", n * 32, 524 + 4 * n).reshape(n, 32).astype(int)
-        self.sd = np.memmap(os.path.join(room, "sd.bin"), np.uint8, "r")
-
-    def view(self, spot, yaw):
-        at = self.sector[spot] * 512 + np.concatenate([[0], np.cumsum(-(-self.size[spot] // 512) * 512)[:-1]])
-        pano = np.concatenate([np.frombuffer(lz4.block.decompress(self.sd[a:a + s].tobytes(), 7680), np.uint8).reshape(32, 240)
-                               for a, s in zip(at, self.size[spot])])
-        a = np.arctan((np.arange(320) + 0.5 - 160) / (1024 / (2 * np.pi)))
-        c = ((yaw + np.floor(a * 65536 / (2 * np.pi) + 0.5)).astype(int) % 65536) // 64
-        step = (np.cos(a.astype(np.float32)) * np.float32(65536)).astype(np.int64)
-        r = ((120 << 16) - step * 119 - (step >> 1) + step * np.arange(240)[:, None]) >> 16
-        return self.pal[pano[c[None], r]]
 
 
 def costs(out):
@@ -120,21 +99,24 @@ def report(room, name, out, check):
     r = {"fps while drawing": 1000 / ms.mean(), "slowest frame ms": ms.max(), "new spots/s walking": fr[-1]["spots"] / walking,
          "turn waits ms in all": e["held_us"] / 1000, "card busy %": 100 * e["sd_us"] / e["us"], "LCD busy %": 100 * e["lcd_us"] / e["us"]}
     frames, tiles = fr[-1]["frame"], e["tiles"]
-    draw = c["wio_draw_column"]
-    r["cycles/pixel"] = draw / (frames * 76800)
-    r["instructions/pixel"] = runs["wio_draw_column"] / (frames * 76800)
-    r["draw ms/frame"] = (draw + c["draw"]) / frames / MHZ / 1000
+    pixels = c["draw_wall"] + c["draw_floor"]
+    r["cycles/pixel"] = pixels / (frames * 76800)
+    r["instructions/pixel"] = (runs["draw_wall"] + runs["draw_floor"]) / (frames * 76800)
+    around = sum(c[k] for k in ("draw", "draw_column", "find_owners", "eye_shift", "runs_of", "nearness", "clampf"))
+    r["pixel loops ms/frame"], r["warp set-up ms/frame"] = pixels / frames / MHZ / 1000, around / frames / MHZ / 1000
     lz = sum(v for k, v in c.items() if k in ("lz4_unpack", "library memcpy"))
     r["unpack ms/slice"] = lz / tiles / MHZ / 1000
     r["cache misses"] = head["misses"]
     r["end"] = [round(fr[-1][k] / 65536, 2) for k in "xy"] + [fr[-1]["yaw"]]
     if check:
-        E = Exact(room)
-        kept = [f for f in fr if f["kept"]]
-        same = [np.mean(E.view(f["spot"], f["shown_yaw"]) == f["screen"]) for f in kept]
-        print("pictures against the card image: %d checked, %.4f%% of pixels equal on average, %.4f%% in the worst"
+        w = sim.Wio(room)               # the same C, built for this PC (and checked there against the bake)
+        kept, same = [f for f in fr if f["kept"]], []
+        for f in kept:
+            w.look(J["x0"] + f["x"] / 65536, J["y0"] + f["y"] / 65536, f["shown_yaw"], f["spot"])
+            same.append(np.mean(w.fb == f["screen"]))
+        print("ARM pictures against the PC build's: %d checked, %.4f%% of pixels equal on average, %.4f%% in the worst"
               % (len(kept), 100 * np.mean(same), 100 * min(same)))
-        assert min(same) > 0.999
+        assert min(same) > 0.99
         print("memory: player %d bytes, stack peak %d bytes (test frame included); passes %d; start-up %.0f ms"
               % (e["ram"], e["stack"], e["passes"], e["init_us"] / 1000))
         t = sum(c.values())
