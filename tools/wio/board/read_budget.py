@@ -31,4 +31,4 @@ for k in ("strong, typical curves", "strong, datasheet limit"):
         print("  %.1f MHz: needs %.0f ns; sampled half a clock later has %.0f, a whole clock later %.0f" % (f, need, half, 2 * half))
     print("  fastest on paper: %.1f MHz sampled at half a clock, %.1f at a whole one" % (500 / need, 1000 / need))
 for f in (25, 50):
-    print("display at %d MHz: data out is settled %.0f ns before the clock edge that reads it" % (f, 500 / f - 9))
+    print("display at %d MHz: data out is settled %.0f ns before the clock edge that reads it; its datasheet wants 30" % (f, 500 / f - 9))

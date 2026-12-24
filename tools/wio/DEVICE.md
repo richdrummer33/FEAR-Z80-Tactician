@@ -85,7 +85,9 @@ says nothing about signal quality or real timing.
   curves from a sister chip scaled to this one's datasheet (`board/ibis.py`), strong drive
   gives full levels at 25 MHz and at worst 2 to 98% at 50; weak drive can fall short of
   valid levels for most of each half clock at 50, so the drivers set strong. The display's input, 10 pF, is a guess.
-- Timing at 50 MHz has 1 ns to spare on paper: the chip's data may settle 9 ns after the falling clock (datasheet 54-56).
+- Timing: the chip's data may settle 9 ns after the falling clock (datasheet 54-56), so it is ready 11 ns before
+  the edge at 25 MHz and 1 ns at 50. The panel's datasheet wants 30 ns, and a 100 ns clock: both speeds are past it.
+  25 rests on what others run (above), not on paper.
 - No tearing signal reaches the processor on the schematic.
 
 ## microSD: SPI only
