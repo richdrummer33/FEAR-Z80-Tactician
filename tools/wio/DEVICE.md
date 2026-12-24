@@ -78,9 +78,10 @@ says nothing about signal quality or real timing.
   Start at 25 and step up. Reads are far slower and the player needs none.
 - The clock line, worked out from Seeed's Gerbers and Eagle board (`board/`): 30 mm on the third layer,
   2.6 to 4.5 pF, 13 to 17 nH and 0.1 to 0.4 ohm over common ways to build a 1.0 mm board, then 33 ohm and
-  10 pF by the connector. The processor's pin matters far more: on strong drive the
-  display sees full levels at 25 MHz and, at the datasheet's worst, 9 to 91% at 50. On weak
-  drive neither speed is safe, so the drivers set strong.
+  10 pF by the connector. The processor's pin matters far more. With IBIS
+  curves from a sister chip scaled to this one's datasheet (`board/ibis.py`), strong drive
+  gives full levels at 25 MHz and at worst 2 to 98% at 50; weak drive can fall short of
+  valid levels for most of each half clock at 50, so the drivers set strong. The display's input, 10 pF, is a guess.
 - No tearing signal reaches the processor on the schematic.
 
 ## microSD: SPI only

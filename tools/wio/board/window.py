@@ -22,6 +22,7 @@ from shapely.strtree import STRtree
 import display_lines as dl
 from clock_edge import run
 from section import E0
+import ibis
 
 W, H = 1600, 900
 BG, PANEL, INK, DIM, RULE = (18, 19, 22), (27, 29, 33), (232, 232, 228), (150, 152, 156), (62, 65, 71)
@@ -32,7 +33,8 @@ LAYER = [("GTL", (120, 62, 56), "1 top"), ("GL2", (58, 84, 62), "2 ground"), ("G
 STACK = {"low C": "thick", "middle": "middle", "high C": "thin"}
 SHADE = {"low C": (110, 200, 190), "middle": (240, 240, 235), "high C": (240, 150, 90)}
 PARTS = {"SCK": (388, 411), "MOSI": (384, 408)}          # traced nets: processor to resistor, resistor to display
-DRIVE = [("strong, datasheet worst", 150), ("strong, a typical guess", 40), ("weak, datasheet worst", 600)]
+# pin models by IBIS curve (ibis.py), if DIR/ibis has the files; else, and last, plain resistors from the rise times
+DRIVE = [("strong, 10 ns limit", 150), ("weak, 40 ns limit", 600)]
 BOARD, CUT, ALONG, EDGE, LIST = pg.Rect(12, 44, 730, 560), pg.Rect(754, 44, 834, 372), pg.Rect(754, 426, 410, 234), \
     pg.Rect(1174, 426, 414, 234), pg.Rect(12, 614, 730, 274)
 TABLE = pg.Rect(754, 670, 834, 218)
@@ -41,6 +43,8 @@ TABLE = pg.Rect(754, 670, 834, 218)
 class App:
     def __init__(self, d):
         dl.init(d)
+        if os.path.exists(d + "/ibis"):
+            DRIVE[:0] = list(ibis.pins(d).items())
         self.tree = {e: STRtree(dl.L[e][0]) for e in dl.L}
         pg.init()
         self.scr = pg.display.set_mode((W, H), pg.RESIZABLE | pg.SCALED)
@@ -76,6 +80,11 @@ class App:
         self.waves.clear()
         self.ms = (time.perf_counter() - t) * 1000
         self.cutpic = None
+
+    def wave(self, pin, line):
+        if not isinstance(pin, ibis.Pin):
+            return run(pin, *line, self.mhz, 10, wave=True)
+        return *ibis.drive(pin, self.mhz, *line), ibis.rise(pin, *line)
 
     def total(self, n, s):
         """pF, nH, ohm of the whole line, once every slice is in."""
@@ -276,7 +285,7 @@ class App:
 
     def edge(self):
         lab, rd = DRIVE[self.drive]
-        self.panel(EDGE, "At the display", "%d MHz, pin %s (%d ohm)" % (self.mhz, lab, rd))
+        self.panel(EDGE, "At the display", "%d MHz, pin %s" % (self.mhz, lab + ("" if isinstance(rd, ibis.Pin) else ", %d ohm" % rd)))
         T = 1000 / self.mhz
         X, Y = self.axes(EDGE, T, 0, 1, .2, "ns, one clock", "share of 3.3 V")
         for v, c in ((.7, (120, 200, 120)), (.3, (120, 200, 120))):
@@ -290,7 +299,7 @@ class App:
             any_ = True
             key = (self.net, s, self.drive, self.mhz)
             if key not in self.waves:
-                self.waves[key] = run(rd, *t, self.mhz, 10, wave=True)
+                self.waves[key] = self.wave(rd, t)
             v, dt, _ = self.waves[key]
             n = max(1, len(v) // 300)
             pg.draw.aalines(self.scr, SHADE[s], False, [(X(i * dt), Y(v[i])) for i in range(0, len(v), n)])
@@ -310,7 +319,7 @@ class App:
         y, c = LIST.y + 92, NET[dl.PATH[self.net][0]]
         t = self.total(self.net, self.stack)
         x0 = LIST.x + 14
-        box = [(x0, 118, "Processor pin", pin, "%d ohm" % DRIVE[self.drive][1]), (x0 + 152, 176, "Trace, 8 sections",
+        box = [(x0, 118, "Processor pin", pin, "IBIS curves" if isinstance(DRIVE[self.drive][1], ibis.Pin) else "%d ohm" % DRIVE[self.drive][1]), (x0 + 152, 176, "Trace, 8 sections",
                "%.1f mm" % LineString(dl.PATH[self.net][1]).length, "%.1f pF  %.1f nH  %.2f ohm" % t if t else "solving"),
                (x0 + 362, 104, "Resistor", res, ""), (x0 + 580, 118, "Display", conn, "10 pF, a guess")]
         pg.draw.line(self.scr, c, (x0 + 50, y), (x0 + 640, y), 3)
@@ -332,6 +341,7 @@ class App:
         self.text("Vias and pads: 1.7 pF in all, a guess. Not in it: supply decoupling, the ribbon cable, noise from other lines.",
                   x0, g + 26, DIM, 13)
         self.text("Ground and supply copper both count as ground, which takes the supply decoupling for perfect.", x0, g + 44, DIM, 13)
+        self.text("IBIS: Microchip has none for this chip, so a SAM E70 pin's curves, scaled to this chip's datasheet current.", x0, g + 62, DIM, 13)
 
     def table(self):
         self.panel(TABLE, "Totals", "whole line")
@@ -352,7 +362,7 @@ class App:
                     continue
                 key = (n, s, self.drive, self.mhz)
                 if key not in self.waves:
-                    self.waves[key] = run(DRIVE[self.drive][1], *t, self.mhz, 10, wave=True)
+                    self.waves[key] = self.wave(DRIVE[self.drive][1], t)
                 v, _, rise = self.waves[key]
                 near = np.mean([sum(q[3].values()) for q in self.res[n, s].values()]) * LineString(dl.PATH[n][1]).length * 1e9
                 for x, q in zip(cols, ("%.2f" % t[0], "%.1f" % t[1], "%.2f" % t[2], "%.2f" % near, "%.1f" % rise,
@@ -401,7 +411,7 @@ class App:
             elif e.key == pg.K_f:
                 self.mhz = 75 - self.mhz
             elif e.key == pg.K_d:
-                self.drive = (self.drive + 1) % 3
+                self.drive = (self.drive + 1) % len(DRIVE)
             elif e.key == pg.K_r:
                 self.res.clear()
                 self.waves.clear()
