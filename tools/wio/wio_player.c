@@ -46,6 +46,7 @@ static struct {
     uint16_t load_yaw;                  /* the view the next picture will need */
     float lead;                         /* how far ahead to load: seconds from one picture to the next */
     float walk, turn;                   /* world units / s, yaw units / s */
+    float spin;                         /* yaw units / s now: it eases towards turn */
     float yawf, vx, vy, z;              /* z: eye height, eased over steps */
     uint32_t last_us;
     int32_t shown_x, shown_y, shown_z;  /* where the picture was drawn for */
@@ -474,6 +475,9 @@ static void draw(void)
 
 #define FRICTION 3.445f                  /* a second: Doom keeps 0.90625 of the speed each 1/35 s */
 #define STOP_SPEED 3.0f
+#define RUN 2.0f                        /* times the walk, as in Doom */
+#define SPIN_UP 10.0f                   /* a second: how fast a turn gathers speed, and stops */
+#define SPIN_DOWN 20.0f
 #define STEP_EASE 10.0f
 
 static int spot_at(float x, float y)
@@ -491,8 +495,12 @@ static void simulate(float dt)
     float turn = (float)(!!(b & BTN_RIGHT) - !!(b & BTN_LEFT));
     float fwd = (float)(!!(b & BTN_UP) - !!(b & BTN_DOWN));
     float side = (float)(!!(b & BTN_C) - !!(b & BTN_A));
-    g.turning = (int)turn;
-    g.yawf += turn * g.turn * dt;
+    /* Doom turns at full speed or not at all. At 19 pictures a second that jerks, so ease */
+    float aim = turn * g.turn, k0 = (turn != 0 ? SPIN_UP : SPIN_DOWN) * dt, was = g.spin;
+    g.spin += (aim - g.spin) * (k0 / (1 + k0));
+    if (turn == 0 && fabsf(g.spin) < 500) g.spin = 0;       /* under 3 degrees a second */
+    g.turning = turn != 0 ? (int)turn : (g.spin > 0) - (g.spin < 0);
+    g.yawf += (was + g.spin) * 0.5f * dt;
     if (g.yawf < 0) g.yawf += 65536.0f;
     if (g.yawf >= 65536.0f) g.yawf -= 65536.0f;
     g.st.yaw = (uint16_t)g.yawf;
@@ -507,7 +515,7 @@ static void simulate(float dt)
     float wx = 0, wy = 0;
     if (fwd != 0 || side != 0) {
         float th = g.yawf * (6.2831853f / 65536.0f), c = cosf(th), s = sinf(th);
-        float k = g.walk * (fwd != 0 && side != 0 ? 0.7071f : 1.0f);
+        float k = g.walk * (b & BTN_B ? RUN : 1.0f) * (fwd != 0 && side != 0 ? 0.7071f : 1.0f);
         wx = (fwd * c - side * s) * k;
         wy = (-fwd * s - side * c) * k;
     } else if (g.vx * g.vx + g.vy * g.vy < STOP_SPEED * STOP_SPEED) {
@@ -612,7 +620,7 @@ void wio_frame(void)
     }
     /* finish a spot before chasing the next one, or a fast walk shows none */
     if (g.load_spot == g.st.shown_spot || complete(g.load_spot, g.load_yaw)) g.load_spot = spot_ahead();
-    g.load_yaw = (uint16_t)(int32_t)(g.yawf + g.turning * g.turn * g.lead);
+    g.load_yaw = (uint16_t)(int32_t)(g.yawf + g.spin * g.lead);
 
     adjust(dt);
     g.drew = g.dirty;

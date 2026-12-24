@@ -402,11 +402,11 @@ def play(room):
     import pygame as pg
     pg.init()
     scr = pg.display.set_mode((960, 760))
-    pg.display.set_caption("Pretend Wio Terminal: arrows walk and turn, A/D strafe, Esc quits.  Light: [ ] darks, - = brightness, E eyes, R reset")
+    pg.display.set_caption("Pretend Wio Terminal: arrows walk and turn, A/D strafe, Shift sprints, Esc quits.  Light: [ ] darks, - = brightness, E eyes, R reset")
     font = pg.font.SysFont("arial", 20)
     w, t0 = Wio(room, lcd=25e6, sd=2.1e6, lat=0.8e-3, walk=200), time.perf_counter()
     keys = {pg.K_UP: UP, pg.K_w: UP, pg.K_DOWN: DOWN, pg.K_s: DOWN, pg.K_LEFT: LEFT, pg.K_RIGHT: RIGHT,
-            pg.K_a: A, pg.K_d: B}
+            pg.K_a: A, pg.K_d: B, pg.K_LSHIFT: 64, pg.K_RSHIFT: 64}
     limit = float(os.environ.get("WIO_PLAY_SECONDS", 0))
     fps, mark, n0 = 0, 0, 0
     dark, bright, eyes = 0, 1.0, 1

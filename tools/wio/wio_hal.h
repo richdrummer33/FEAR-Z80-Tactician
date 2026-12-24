@@ -4,7 +4,7 @@
 #define WIO_HAL_H
 #include <stdint.h>
 
-enum { BTN_UP = 1, BTN_DOWN = 2, BTN_LEFT = 4, BTN_RIGHT = 8, BTN_A = 16, BTN_C = 32 };
+enum { BTN_UP = 1, BTN_DOWN = 2, BTN_LEFT = 4, BTN_RIGHT = 8, BTN_A = 16, BTN_C = 32, BTN_B = 64 };
 
 uint32_t hal_us(void);
 uint32_t hal_buttons(void);

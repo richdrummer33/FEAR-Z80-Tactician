@@ -168,6 +168,12 @@ the pictures, so the player is unchanged.
   the whole route lit this way.
 - In the window: `[` `]` take a fixed amount off the darks or add it, `-` `=` brightness, E eyes, R reset.
 
+### Turning and sprint
+
+Turns ease in and out (`SPIN_UP`, `SPIN_DOWN`); Doom's are all or nothing, 123 degrees a second at 35
+pictures a second. Holding B (Shift on the PC) doubles the walk, as in Doom: the route in 18 s in place of 27, at
+the same 18.6 pictures a second (PC simulation). The stick's press is the one input still free.
+
 ### Dark colours on a 5-6-5 screen
 
 The LCD has 32 levels of red and blue, and a bake has 256 colours: a dark wall's shading came out as

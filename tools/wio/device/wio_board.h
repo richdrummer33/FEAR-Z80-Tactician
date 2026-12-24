@@ -16,7 +16,7 @@
 #define SD_LATE 1
 #endif
 
-enum { BTN_B = 64, BTN_PRESS = 128 };
+enum { BTN_PRESS = 128 };
 
 void board_start(void);                 /* clocks, pins, DMA, LCD on and black */
 void lcd_speed(int baud);
