@@ -584,10 +584,10 @@ static void draw(void)
 #define FRICTION 3.445f                  /* a second: Doom keeps 0.90625 of the speed each 1/35 s */
 #define STOP_SPEED 3.0f
 #define RUN 2.0f                        /* times the walk, as in Doom */
-#define TAP 0.12f                       /* seconds a turn begins slowly for, at once but at this share of its speed */
+#define TAP 0.0f                        /* seconds a turn begins slowly for, at once but at this share of its speed */
 #define TAP_SPEED 0.42f                 /* Doom: 0.17 s at half speed */
 #define SPIN_UP 0.0f                    /* a second: how fast a turn gathers speed. 0: at once; easing in felt laggy */
-#define SPIN_DOWN 0.0f                  /* and stops: 0: dead. 35 glides on 4 to 5 degrees, 20 felt heavy */
+#define SPIN_DOWN 0.0f                  /* and stops. 0: dead; 35 glides on 4 degrees, 20 felt heavy */
 #define STEP_EASE 10.0f
 
 static int spot_at(float x, float y)
@@ -606,7 +606,7 @@ static void steer(void)
     float turn = (float)(!!(b & BTN_RIGHT) - !!(b & BTN_LEFT)), dt = (float)(now - g.turn_us) * 1e-6f;
     g.turn_us = now;
     if (dt > 0.1f) dt = 0.1f;
-    /* a button has no half way, so time stands in for it: a tap nudges, a hold turns fast */
+    /* with g.tap, time stands in for a stick's travel: a tap nudges, a hold turns fast */
     if (turn != g.held_way) { g.held_way = turn; g.held = 0; }
     float slow = g.tap - g.held, full = turn * g.turn, aim = slow > dt ? full * TAP_SPEED : full;
     slow = slow < 0 ? 0 : slow > dt ? dt : slow;
@@ -716,7 +716,7 @@ int wio_init(const void *flash, float x, float y, uint16_t yaw, float walk, floa
     }
     g.last_us = g.turn_us = hal_us();
     g.screen_yaw = yaw;
-    g.dirty = 1;
+    wio_slide(1);
     return 0;
 }
 
@@ -766,7 +766,13 @@ void wio_tune(int dark, float bright, int eyes)
     g.dirty = 1;
 }
 
-void wio_ease(float up, float down, float tap) { g.spin_up = up; g.spin_down = down; g.tap = tap; }
+void wio_ease(float turn_deg, float up, float down, float tap)
+{
+    g.turn = turn_deg * (65536.0f / 360.0f);
+    g.spin_up = up;
+    g.spin_down = down;
+    g.tap = tap;
+}
 void wio_slide(int on)
 {
     g.slide = on;

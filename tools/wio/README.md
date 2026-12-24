@@ -170,13 +170,12 @@ the pictures, so the player is unchanged.
 
 ### Turning and sprint
 
-A turn button is only on or off, so time stands in for a stick's travel: the first 0.12 s turn at 75 degrees a second,
-for small corrections, then 180, and a turn stops dead (`TAP`, `TAP_SPEED`, `SPIN_UP`, `SPIN_DOWN`). Doom does the same,
-more slowly. T in the play window compares it with no slow start and with a glide at the end. Easing in felt laggy, and
-gliding 8 to 11 degrees felt heavy. Walking glides with Doom's own friction. Holding B (Shift on the PC) doubles the walk, as in Doom: the route in 18 s in place of 27, at
+Turns start at once at 150 degrees a second and stop dead (`SPIN_UP`, `SPIN_DOWN`), smoothed by the scrolling below.
+T in the play window compares that with three without scrolling: a glide of 4 degrees on release; a slow first 0.12 s
+for small corrections (`TAP`), then 180; and 180 at once. Easing in felt laggy, gliding 8 to 11 degrees heavy. Walking glides with Doom's own friction. Holding B (Shift on the PC) doubles the walk, as in Doom: the route in 18 s in place of 27, at
 the same 18.6 pictures a second (PC simulation). The stick's press is the one input still free.
 
-### Hardware scrolling (off: `wio_slide(1)`)
+### Hardware scrolling (`wio_slide()`)
 
 Sending a picture takes about 50 ms. Turning, the panel slides what it already shows every 10 ms meanwhile (ILI9341
 commands 33h and 37h: they scroll its long side, which is sideways on the Wio), and the columns that come in are
@@ -185,8 +184,8 @@ there. The chip takes a new position at its next scan (datasheet, page 129). Tur
 the true view at every scan (PC simulation, the lit route), the middle was 0.7 pixels off on average in place of 19,
 the sides 4 to 6 in place of 14 to 23. The panel's memory is exactly one screen, so what slides off one side comes
 back on the other: 6 black columns at each side (`EDGE`) keep that out of sight. Not yet seen on a real panel: if it
-slides the wrong way there, `hal_lcd_scroll()` has the sign. Off because it looked bad in play.
-H in the play window turns it on, WIO_SLIDE=1 elsewhere. The pretend chip tests run with it on.
+slides the wrong way there, `hal_lcd_scroll()` has the sign. H in the play
+window turns it off, WIO_SLIDE=0 elsewhere.
 
 ### Dark colours on a 5-6-5 screen
 

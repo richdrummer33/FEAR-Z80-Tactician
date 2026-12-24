@@ -58,8 +58,8 @@ void wio_frame(void);
  * taken off (or, below 0, added), white staying white; bright: scales it all; eyes: 0 stops
  * them adjusting. */
 void wio_tune(int dark, float bright, int eyes);
-void wio_ease(float up, float down, float tap);     /* how fast a turn gathers speed and stops, a second; 0: at once. tap: seconds it begins slowly */
-void wio_slide(int on);                 /* turn by the panel's own scrolling during redraws; between wio_frame()s only. Off at first */
+void wio_ease(float turn_deg, float up, float down, float tap);     /* degrees a second; how fast a turn gathers speed and stops, a second; 0: at once. tap: seconds it begins slowly */
+void wio_slide(int on);                 /* turn by the panel's own scrolling during redraws; between wio_frame()s only. On at first */
 const wio_stats_t *wio_stats(void);
 #ifdef WIO_HOST
 int wio_look(int spot, float x, float y, float z, uint16_t yaw);     /* tests: draw this */

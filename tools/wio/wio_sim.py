@@ -64,7 +64,7 @@ class Wio:
         self.rc = d.wio_init(self.flash.ctypes.data, x - J["x0"], y - J["y0"], int(yaw / 360 * 65536), walk, turn)
         self.st = d.wio_stats().contents
         d.wio_slide.argtypes = [C.c_int]
-        d.wio_ease.argtypes = [C.c_float] * 3
+        d.wio_ease.argtypes = [C.c_float] * 4
         if os.environ.get("WIO_SLIDE"):
             d.wio_slide(int(os.environ["WIO_SLIDE"]))
         self.t0 = d.host_time()
@@ -422,7 +422,7 @@ def play(room):
             pg.K_a: A, pg.K_d: B, pg.K_LSHIFT: 64, pg.K_RSHIFT: 64}
     limit = float(os.environ.get("WIO_PLAY_SECONDS", 0))
     fps, mark, n0, shown, over = 0, 0, 0, 0, False
-    dark, bright, eyes, slide, soft = 0, 1.0, 1, 0, 0
+    dark, bright, eyes, slide, soft = 0, 1.0, 1, 1, 0
 
     def look():
         """60 times a second, also halfway through a picture as on the real panel: keys in, screen out."""
@@ -438,8 +438,10 @@ def play(room):
                 bright *= {pg.K_EQUALS: 1.1, pg.K_MINUS: 1 / 1.1}.get(e.key, 1)
                 eyes ^= e.key == pg.K_e
                 if e.key == pg.K_t:
-                    soft = (soft + 1) % 3
-                    w.d.wio_ease(0, 35 * (soft == 2), 0.12 * (soft != 1))
+                    soft = (soft + 1) % 4
+                    slide = int(soft == 0)
+                    calls.append((w.d.wio_slide, slide))
+                    w.d.wio_ease(*((150, 0, 0, 0), (150, 0, 35, 0), (180, 0, 0, 0.12), (180, 0, 0, 0))[soft])
                 if e.key == pg.K_h:
                     slide ^= 1
                     calls.append((w.d.wio_slide, slide))
@@ -455,7 +457,7 @@ def play(room):
         scr.blit(pg.transform.scale(pg.surfarray.make_surface(w.rgb().swapaxes(0, 1)), (960, 720)), (0, 0))
         scr.fill((18, 18, 20), (0, 720, 960, 40))
         scr.blit(font.render("%2.0f pictures/s (estimated)     H scroll %s     T turn: %s     [ ] darks %+d     - = brightness %.2f     E eyes %s     R reset"
-                             % (fps, "on" if slide else "off", ("tap + snap", "snap", "tap + glide")[soft], -dark, bright, "x%.1f" % (w.st.expo / 256) if eyes else "off"), True, (230, 230, 230)), (12, 728))
+                             % (fps, "on" if slide else "off", ("smooth scroll", "light glide", "tap + snap", "snap")[soft], -dark, bright, "x%.1f" % (w.st.expo / 256) if eyes else "off"), True, (230, 230, 230)), (12, 728))
         shown = w.t
         ahead = w.t - (time.perf_counter() - t0)
         if ahead > 0:
