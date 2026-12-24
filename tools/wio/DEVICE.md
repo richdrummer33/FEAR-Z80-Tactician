@@ -34,7 +34,10 @@ not expect.
 
 Tested on it: the player's pictures equal the PC's (over 99.99% of pixels) at both
 display speeds; the card is read through a real FAT32 image, with and without a
-partition table; a file in pieces and a missing card give a message. 73 register numbers
+partition table; a file in pieces and a missing card give a message. The pretend card
+sends its bits 14 ns late: read half a clock later the walk is right, read the old way it
+stops. With a wrong bit in every ninth block, each one is caught and read again and the
+pictures stay right; a block that is always wrong stops with a message. 73 register numbers
 were also compared with Microchip's own C headers: all equal. The model comes from the
 same reading of the datasheets as the drivers, so it cannot show a misread one, and it
 says nothing about signal quality or real timing.
@@ -44,7 +47,7 @@ says nothing about signal quality or real timing.
 | Where | Address | Size | What |
 |---|---|---|---|
 | Internal flash | 0x00000000 | 16 KB | the bootloader: never touch |
-| Internal flash | 0x00004000 | 496 KB | the program, 17 KB, then the index: 425 KB for the whole route |
+| Internal flash | 0x00004000 | 496 KB | the program, 18 KB, then the index: 425 KB for the whole route |
 | RAM | 0x20000000 | 192 KB | player 175 KB, drivers 7 KB, stack 6 KB kept (1 KB used) |
 | External flash (W25Q32) | | 4 MB | not used |
 | microSD | | 1.7 GB | `WIO.BIN`, a plain file on a FAT32 card |
@@ -90,9 +93,20 @@ says nothing about signal quality or real timing.
 Clock PC17, data to the card PC16, data back PC18, select PC19, card present PD21,
 unit SERCOM6. Only one data line is used, so about 2 MB/s at 25 MHz on the pretend card. It is a
 separate bus from the display, so both can run at once by DMA.
-On paper 25 MHz is too fast for reads: the chip wants data 18 ns before the edge and a card may take 14, about 35 ns with
-the wires (`board/read_budget.py`), while half a clock is 20. 14.4 MHz is safe, and 25 would be if reads were sampled half a
-clock later. In practice Adafruit reads at 24 MHz on this chip. If a card gives garbage, lower SD_BAUD first.
+
+- Sampling: the chip wants data 18 ns before the edge and a card may take 14 to send it, about
+  35 ns with the wires (`board/read_budget.py`). Plain SPI mode 0 gives half a clock, 20 ns at
+  25 MHz. So the drivers talk to the card in mode 0 and listen in mode 1, which gives a whole
+  clock, 40 ns. While listening, the wire to the card is an ordinary pin held high, because in
+  mode 1 it would change just as the card samples it. `SD_LATE=0` brings plain mode 0 back.
+- Checksums: the DMA sums each block as it comes in (CRC-16) and the driver compares that with
+  the card's own. A wrong block is fetched again, up to three times, then the program stops with
+  `CARD CHECKSUM`. If the DMA's sum disagrees, the CPU works it out before the block counts as
+  wrong, so a misread datasheet there costs speed, not pictures.
+- The check program shows how many blocks it had to read again, after `AGAIN:`. Anything but 0 or
+  a few means the card or its contacts are marginal: raise the number `SD_BAUD` to 2 for 16.7 MHz.
+- The DMA channels share one priority level: with several, revision A of the chip can stall
+  (errata DS80000748T, 2.10.2). The lowest channel, the card's, still goes first.
 
 ## Buttons
 

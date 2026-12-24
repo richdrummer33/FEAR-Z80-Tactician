@@ -4,7 +4,9 @@
  * or order it does not expect stops the run. Written from the datasheets by the
  * same hand as the drivers, so it cannot catch a misread datasheet.
  *
- * Semihosting command line: ms, then a letter: p player, c hardware check.
+ * Semihosting command line: ms, then a letter: p player, c hardware check; then,
+ * if wanted, f: the card's data has a wrong bit now and then, b: one block is always
+ * wrong, e: the DMA's checksum unit works some other way than the datasheet reads.
  * Files: disk.img (FAT32 card), tour.bin (in), model.bin (out, m4.bin's layout). */
 #include "../wio_player.h"
 #include "wio_board.h"
@@ -96,13 +98,19 @@ static const void *seen(void)
 }
 
 /* ---- the card: SDHC in SPI mode */
-static struct { int cs, spi, acmd, app, tries, in, multi, ready, warm; uint8_t f[6], q[600]; int qn, qi, busy; uint32_t sector, reads; uint64_t t_block; int h; } card;
+static int trouble;                     /* the letter after p or c */
+static struct { int cs, spi, acmd, app, tries, in, multi, ready, warm; uint8_t f[6], q[600]; int qn, qi, busy; uint32_t sector, reads, bent; int bend; uint64_t t_block; int h; uint8_t was; } card;
 
 static uint8_t crc7(const uint8_t *p, int n)
 {
     uint8_t c = 0;
     while (n--) { uint8_t d = *p++; for (int i = 0; i < 8; i++, d <<= 1) { c <<= 1; if ((d ^ c) & 0x80) c ^= 9; } }
     return (uint8_t)(c << 1 | 1);
+}
+static uint16_t crc16(uint16_t c, uint8_t v)            /* a bit at a time, as in the SD specification */
+{
+    for (int i = 7; i >= 0; i--) c = (uint16_t)(c << 1 ^ ((c >> 15 ^ v >> i) & 1 ? 0x1021 : 0));
+    return c;
 }
 static void queue(uint8_t v) { card.q[card.qn++] = v; }
 static void command(void)
@@ -113,7 +121,7 @@ static void command(void)
     if (!card.spi && c) return;                         /* deaf before CMD0 */
     if (card.multi && c != 12) bad("card: command during a read", (uint32_t)c);
     card.app = 0;
-    card.qn = card.qi = 0;
+    card.qn = card.qi = card.bend = 0;
     queue(0xFF);                                        /* it thinks for a byte or two */
     if (c == 12) queue(0xFF);
     int r1 = card.ready ? 0 : 1;
@@ -143,7 +151,7 @@ static uint8_t card_take(uint8_t v)
     uint8_t o = 0xFF;
     if (card.h < 0) return o;
     if (card.cs) { card.in = 0; if (!card.spi) card.warm += 8; return o; }
-    if (card.qi < card.qn) o = card.q[card.qi++];
+    if (card.qi < card.qn) { o = card.q[card.qi++]; if (card.bend && card.qi == card.qn) { card.bend = 0; card.bent++; } }     /* bent and taken */
     else if (card.busy) { card.busy--; o = 0; }
     else if (card.multi && now >= card.t_block) {
         static uint8_t b[512];
@@ -151,10 +159,14 @@ static uint8_t card_take(uint8_t v)
         if (host(10, a) || host(6, g)) bad("card: past its end", card.sector);
         card.sector++;
         card.reads++;
-        card.qn = card.qi = 0;
+        card.qn = card.qi = card.bend = 0;
         o = 0xFE;
-        for (int i = 0; i < 512; i++) queue(b[i]);
-        queue(0x12); queue(0x34);
+        uint16_t c = 0;
+        for (int i = 0; i < 512; i++) { queue(b[i]); c = crc16(c, b[i]); }
+        queue((uint8_t)(c >> 8)); queue((uint8_t)c);
+        if (trouble == 'f' && card.reads % 9 == 5) { card.q[card.reads * 37 % 514] ^= (uint8_t)(1 << card.reads % 8); card.bend = 1; }
+        if (trouble == 'f' && card.reads % 50 == 49) { o = 0xFC; card.bend = 0; card.bent += v == 0xFF && !card.in; }      /* nobody looks during a command */
+        if (trouble == 'b' && card.reads > 100) card.q[7] ^= 1;
         card.t_block = now + 120 * 8 * 515 / 25 + 120 * (card.reads % 7 ? 3 : 90);      /* a gap, sometimes long */
     }
     if (!card.in && (v & 0xC0) == 0x40) { if (!card.spi && card.warm < 74) bad("card: too few clocks before CMD0", (uint32_t)card.warm); card.f[card.in++] = v; }
@@ -164,9 +176,9 @@ static uint8_t card_take(uint8_t v)
 }
 
 /* ---- the chip */
-static struct { uint32_t gen[12], chan[48], ratio[2], ctrlb[2], apbd, csr, rvr, dmac, base, iser; uint64_t t_tick, t_pll[2]; uint8_t pll[2]; } chip;
+static struct { uint32_t gen[12], chan[48], ratio[2], ctrlb[2], apbd, csr, rvr, dmac, base, iser, crcsrc, crc; uint64_t t_tick, t_pll[2]; uint8_t pll[2]; } chip;
 static struct { uint32_t out[4], dir[4]; uint8_t pmux[4][16], cfg[4][32]; } port;
-typedef struct { uint32_t ctrla, ctrlb, baud; int full, rxc, txc, lost; uint8_t tx, rx; uint64_t t_done; int busy; } spi_t;
+typedef struct { uint32_t ctrla, ctrlb, baud; int full, rxc, txc, lost; uint8_t tx, rx; uint64_t t_done, t_quiet; int busy; } spi_t;
 static spi_t spi[2];                    /* SERCOM6, SERCOM7 */
 static struct { uint32_t ctrla; uint8_t flag, en; uint32_t left, src, dst, ctrl; } ch[4];
 static uint32_t buttons;
@@ -184,15 +196,34 @@ static uint32_t hz(int gen)
     } else bad("clock source", s);
     return f / (d ? d : 1);
 }
+static int held(int p, int level)       /* a pin driven by hand, strongly */
+{
+    return !(port.cfg[p >> 5][p & 31] & PMUXEN) && port.cfg[p >> 5][p & 31] & DRVSTR
+        && port.dir[p >> 5] & PORT_BIT(p) && !!(port.out[p >> 5] & PORT_BIT(p)) == level;
+}
+/* A byte over the card's wires. The card samples on the rising edge: in mode 1
+ * our data changes there, so that wire has to be held. It answers on the falling
+ * edge, 14 ns late at worst; the chip wants 18 ns, and the wires take 3. The chip
+ * samples half a clock later in mode 0, a whole one in mode 1. Too soon gives
+ * every bit's predecessor. */
+static uint8_t card_wire(uint8_t v)
+{
+    int late = !!(spi[0].ctrla & CPHA), hand = held(PC(16), 1);
+    if (late && !hand && !card.cs) bad("card: our data changes as it samples", v);
+    uint8_t r = card_take(hand ? 0xFF : v), was = card.was;
+    card.was = r & 1;
+    return (uint32_t)(late ? 20 : 10) * (spi[0].baud + 1) < 14 + 18 + 3 ? (uint8_t)(was << 7 | r >> 1) : r;
+}
 static uint32_t byte_time(int i)
 {
     static const uint8_t pins[2][3] = { { PC(16), PC(17), PC(18) }, { PB(19), PB(20), PB(20) } };
     uint32_t c = chip.chan[36 + i], f = hz(c & 15);
     if (!(c & CHEN) || !(chip.apbd >> (2 + i) & 1)) bad("SPI unit has no clock", (uint32_t)i);
     if (f > 100000000) bad("SPI unit clocked too fast", f);
-    if ((spi[i].ctrla & 0x7F33001Eu) != (i ? 0x0022000Eu : 0x0020000Eu)) bad("SPI set-up", spi[i].ctrla);
+    if ((spi[i].ctrla & 0x7F33001Eu & (i ? ~0u : ~(uint32_t)CPHA)) != (i ? 0x0022000Eu : 0x0020000Eu)) bad("SPI set-up", spi[i].ctrla);
     for (int k = 0; k < 3; k++) {
         int p = pins[i][k];
+        if (!i && !k && held(p, 1)) continue;           /* card_wire() looks at what that means */
         if (k < 2 && !(port.cfg[p >> 5][p & 31] & DRVSTR)) bad("SPI pin on weak drive", (uint32_t)p);
         if (!(port.cfg[p >> 5][p & 31] & PMUXEN) || (port.pmux[p >> 5][(p & 31) / 2] >> (p & 1) * 4 & 15) != (i ? MUX_D : MUX_C)) bad("SPI pin", (uint32_t)p);
     }
@@ -203,7 +234,8 @@ static void spi_step(int i)
     spi_t *s = &spi[i];
     if (s->busy && now >= s->t_done) {
         s->busy = 0;
-        uint8_t r = i ? (lcd_take(s->tx), 0xFF) : card_take(s->tx);
+        uint8_t r = i ? (lcd_take(s->tx), 0xFF) : card_wire(s->tx);
+        s->t_quiet = s->t_done + (s->ctrla & CPHA ? 0 : byte_time(i) / 16);     /* sampled; mode 0 has half a clock to go */
         if (s->ctrlb & RXEN) { if (s->rxc) s->lost = 1; s->rx = r; s->rxc = 1; }
         if (!s->full) s->txc = 1;
     }
@@ -230,6 +262,7 @@ static void dma_step(int c)
     if (tx ? spi[i].full : !spi[i].rxc) return;
     uint8_t v = tx ? *(uint8_t *)ch[c].src : 0;
     if (tx) spi_write(i, v); else *(uint8_t *)ch[c].dst = spi_read(i);
+    if (!tx && chip.crcsrc == CRC_CHANNEL + (uint32_t)c) chip.crc = crc16((uint16_t)chip.crc, trouble == 'e' ? (uint8_t)~spi[i].rx : spi[i].rx);
     if (ch[c].ctrl & DESC_SRCINC) ch[c].src++;
     if (ch[c].ctrl & DESC_DSTINC) ch[c].dst++;
     if (!--ch[c].left) { ch[c].ctrla &= ~2u; ch[c].flag |= TCMPL; }
@@ -276,7 +309,7 @@ uint32_t model_read(uint32_t a, int bytes)
         spi_t *s = &spi[i];
         if (o == S_CTRLA) return s->ctrla;
         if (o == S_SYNC) return 0;
-        if (o == S_INTFLAG) return (s->full ? 0 : DRE) | (s->txc ? TXC : 0) | (s->rxc ? RXC : 0);
+        if (o == S_INTFLAG) return (s->full ? 0 : DRE) | (s->txc && now >= s->t_quiet ? TXC : 0) | (s->rxc ? RXC : 0);
         if (o == S_DATA) return spi_read(i);
     }
     if (a >= 0x4100A040 && a < 0x4100A080) {
@@ -293,6 +326,7 @@ uint32_t model_read(uint32_t a, int bytes)
     case DWT_CYCCNT: return (uint32_t)now;
     case MCLK_APBDMASK: return chip.apbd;
     case DMAC_CTRL: return chip.dmac;
+    case DMAC_CRCSUM: if (chip.crcsrc < CRC_CHANNEL || ch[chip.crcsrc - CRC_CHANNEL].ctrla & 2) bad("checksum read too soon", chip.crcsrc); return chip.crc;
     case GCLK_SYNC: case SCB_DEMCR: case DWT_CTRL: return 0;
     }
     bad("read of", a + (uint32_t)(bytes << 28 & 0));
@@ -319,7 +353,7 @@ void model_write(uint32_t a, uint32_t v, int bytes)
         lcd.light = port.dir[2] >> 5 & 1 && LEVEL(PC(5));
         if (rst && !lcd.rst) { lcd.t_rst = now; lcd.awake = lcd.on = 0; }
         lcd.rst = rst;
-        if (card.cs != LEVEL(PC(19)) && spi[0].busy) bad("card select changed mid-byte", v);
+        if (card.cs != LEVEL(PC(19)) && (spi[0].busy || now < spi[0].t_quiet)) bad("card select changed mid-byte", v);
         card.cs = LEVEL(PC(19));
         return;
     }
@@ -328,10 +362,11 @@ void model_write(uint32_t a, uint32_t v, int bytes)
         spi_t *s = &spi[i];
         if (!(chip.apbd >> (2 + i) & 1)) bad("SPI unit without a bus clock", a);
         if (o == S_DATA) { spi_write(i, (uint8_t)v); return; }
-        if (s->busy) bad("SPI set-up mid-byte", a);
+        if (s->busy || now < s->t_quiet) bad("SPI set-up mid-byte", a);
         if (o == S_CTRLA) {
             if (v & 1) { memset(s, 0, sizeof *s); return; }
             if (s->ctrla & 2 && (v ^ s->ctrla) & ~2u) bad("SPI CTRLA while on", v);
+            if (!i && !card.cs && (v ^ s->ctrla) & 2 && !held(PC(17), 0)) bad("card: clock wire let go", v);
             s->ctrla = v;
             return;
         }
@@ -373,7 +408,9 @@ void model_write(uint32_t a, uint32_t v, int bytes)
     switch (a) {
     case SCB_DEMCR: case DWT_CTRL: case CMCC_CTRL: return;
     case MCLK_APBDMASK: chip.apbd = v; return;
-    case DMAC_CTRL: chip.dmac = v & 1 ? 0 : v; return;
+    case DMAC_CTRL: if (v & 1 && chip.crcsrc) bad("DMA reset with the checksum on", v); chip.dmac = v & 1 ? 0 : v; return;
+    case DMAC_CRCSRC: if (bytes != 1 || (v && chip.crcsrc) || (v && v != CRC_CHANNEL)) bad("checksum set-up", v); chip.crcsrc = v; return;
+    case DMAC_CRCSUM: if (chip.crcsrc) bad("checksum set while on", v); chip.crc = v; return;
     case DMAC_BASE: chip.base = v; return;
     case DMAC_WRB: if (v & 15) bad("DMA write-back", v); return;
     case NVIC_ISER(0): chip.iser |= v; return;
@@ -422,7 +459,7 @@ static void watch(void)
         if (r[10]) put(out, seen(), sizeof up);
     }
     if (now - t_start > t_end) {
-        uint32_t e[14] = { 0xFFFFFFFF, ms * 1000, card.reads, 0, 0, 0, 0, s->sd_bytes, 0, wio_ram_bytes(), (uint32_t)(t_start / 120), 0, s->held, s->tiles };
+        uint32_t e[14] = { 0xFFFFFFFF, ms * 1000, card.reads, card.bent, sd_rereads(), 0, 0, s->sd_bytes, 0, wio_ram_bytes(), (uint32_t)(t_start / 120), 0, s->held, s->tiles };
         for (uint32_t *q = &stack_low; q < &stack_top; q++) if (*q != 0xC5C5C5C5u) { e[8] = (uint32_t)((&stack_top - q) * 4); break; }
         if (!player) put(out, seen(), sizeof up);
         put(out, e, sizeof e);
@@ -446,6 +483,7 @@ void reset(void)
     while (*p == ' ') p++;
     while (*p >= '0' && *p <= '9') ms = ms * 10 + (uint32_t)(*p++ - '0');
     player = p[1] == 'p';
+    trouble = p[2];
     t_end = ms * 120000ull;
     float start[3];
     int f = file("tour.bin", 1);

@@ -35,6 +35,7 @@ def bash(cmd):
     print((r.stdout + r.stderr).strip())
     if r.returncode:
         raise SystemExit("failed")
+    return r.stdout
 
 
 def main():
@@ -72,7 +73,7 @@ def main():
         head -c 9000 /dev/urandom > $DISK.t; $P/mtools -c mcopy -i $DISK.f $DISK.t ::WIO.BIN; rm $DISK.t
         printf '\\x09' | dd of=$DISK.f bs=1 seek=$((32*512+16)) conv=notrunc 2>/dev/null
         """ % (size, d) if test else ""
-    bash("set -e; " + disk + "\nbash '%s' '%s' %s" % (m4_sim.wsl(os.path.join(HERE, "build.sh")), d, "run" if test else ""))
+    said = bash("set -e; " + disk + "\nbash '%s' '%s' %s" % (m4_sim.wsl(os.path.join(HERE, "build.sh")), d, "run" if test else ""))
     for n in ("player", "fast", "check"):
         b = open(os.path.join(D, n + ".bin"), "rb").read()
         assert BASE + len(b) <= 512 * 1024 and struct.unpack("<2I", b[:8])[0] == 0x20030000
@@ -80,9 +81,12 @@ def main():
         print("wio_%s.uf2: %.1f KB of the chip's 496 used" % (n, len(b) / 1024))
     if not test:
         return
+    # a block that is always wrong and a card read too soon must stop with a message, the rest must not
+    for n, code in dict(player=0, fast=0, flips=0, check=0, engine=0, pieces=0, nocard=0, bad=95, early=95).items():
+        assert "%s exit %d" % (n, code) in said, n
     from PIL import Image
     w = sim.Wio(room)
-    for name in ("player", "fast"):
+    for name in ("player", "fast", "flips"):
         os.replace(os.path.join(D, "model_%s.bin" % name), os.path.join(D, "m4.bin"))
         fr, e = m4_sim.read(D)
         same = []
@@ -91,14 +95,15 @@ def main():
                 w.look(J["x0"] + f["x"] / 65536, J["y0"] + f["y"] / 65536, f["shown_yaw"], f["spot"], f["z"] / 65536)
                 same.append(np.mean(w.fb == f["screen"]))
         print("%s on the pretend Wio: %d pictures in %.1f s, %d compared with the PC's, %.4f%% of pixels equal in the worst; "
-              "%d tiles from the card, %d errors, stack %d bytes, picture after %.0f ms"
-              % (name, len(fr), e["us"] / 1e6, len(same), 100 * min(same), e["tiles"], fr[-1]["errors"], e["stack"], e["init_us"] / 1000))
+              "%d tiles from the card, %d errors, %d blocks bent and %d read again, stack %d bytes, picture after %.0f ms"
+              % (name, len(fr), e["us"] / 1e6, len(same), 100 * min(same), e["tiles"], fr[-1]["errors"], e["lcd_us"], e["sd_us"], e["stack"], e["init_us"] / 1000))
         assert min(same) > 0.99 and fr[-1]["errors"] == 0 and len(same) > 10
+        assert e["lcd_us"] == e["sd_us"] and (e["sd_us"] > 0) == (name == "flips")
     out = []
-    for name in ("check", "pieces", "nocard"):
+    for name in ("check", "engine", "pieces", "nocard", "bad", "early"):
         v = np.fromfile(os.path.join(D, "model_%s.bin" % name), "<u2", 76800).reshape(320, 240).T.byteswap()
         out.append(np.stack([(v >> 11) * 255 // 31, (v >> 5 & 63) * 255 // 63, (v & 31) * 255 // 31], -1).astype(np.uint8))
-    Image.fromarray(np.hstack(out)).save(os.path.join(D, "check.png"))
+    Image.fromarray(np.vstack([np.hstack(out[:3]), np.hstack(out[3:])])).save(os.path.join(D, "check.png"))
 
 
 if __name__ == "__main__":

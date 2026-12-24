@@ -45,10 +45,12 @@ enum { PMUXEN = 1, INEN = 2, PULLEN = 4, DRVSTR = 0x40, MUX_C = 2, MUX_D = 3 };
 #define PD(n) (96 + (n))
 /* 22 DMAC */
 #define DMAC_CTRL 0x4100A000u           /* 16 bits, and CRCCTRL above it */
+#define DMAC_CRCSRC 0x4100A003u         /* CRCCTRL's high byte; 0 in the low one is CRC-16 over bytes */
+#define DMAC_CRCSUM 0x4100A008u
 #define DMAC_BASE 0x4100A034u
+enum { CRC_OFF = 0, CRC_CHANNEL = 0x20 };
 #define DMAC_WRB 0x4100A038u
 #define DMA_CTRLA(c) (0x4100A040u + (c) * 0x10)
-#define DMA_PRILVL(c) (0x4100A045u + (c) * 0x10)
 #define DMA_INTENSET(c) (0x4100A04Du + (c) * 0x10)
 #define DMA_INTFLAG(c) (0x4100A04Eu + (c) * 0x10)
 enum { DMA_ENABLE = 2, DMA_BURST = 2 << 20, TERR = 1, TCMPL = 2 };
@@ -58,7 +60,7 @@ enum { DESC_VALID = 1, DESC_SRCINC = 1 << 10, DESC_DSTINC = 1 << 11 };
 #define SERCOM6 0x43000800u
 #define SERCOM7 0x43000C00u
 enum { S_CTRLA = 0, S_CTRLB = 4, S_BAUD = 0x0C, S_INTFLAG = 0x18, S_SYNC = 0x1C, S_DATA = 0x28 };
-enum { DRE = 1, TXC = 2, RXC = 4, RXEN = 1 << 17 };
+enum { DRE = 1, TXC = 2, RXC = 4, RXEN = 1 << 17, CPHA = 1 << 28 };
 /* ARMv7-M */
 #define SYST_CSR 0xE000E010u
 #define SYST_RVR 0xE000E014u

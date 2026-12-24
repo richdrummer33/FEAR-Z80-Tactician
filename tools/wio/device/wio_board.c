@@ -8,6 +8,8 @@
 enum { LCD_MISO = PB(18), LCD_MOSI = PB(19), LCD_SCK = PB(20), LCD_CS = PB(21),
        LCD_LIGHT = PC(5), LCD_DC = PC(6), LCD_RESET = PC(7),
        SD_MOSI = PC(16), SD_SCK = PC(17), SD_MISO = PC(18), SD_CS = PC(19) };
+/* The lowest channel goes first: a late read loses a byte, a late write only waits.
+ * All on one priority level: with several, the first chips can stall (errata 2.10.2). */
 enum { DMA_SD_RX, DMA_SD_TX, DMA_LCD, DMA_COUNT };
 
 typedef struct { uint16_t ctrl, count; uint32_t src, dst, next; } dma_t;
@@ -84,7 +86,7 @@ static void spi_begin(uint32_t s, int chan, uint32_t dopo, int baud, int rx)
     while (rd32(s + S_SYNC) & 4) ;
     wr8(s + S_BAUD, baud);
     wr32(s + S_CTRLA, rd32(s + S_CTRLA) | 2);
-    while (rd32(s + S_SYNC) & 2) ;
+    while (rd32(s + S_SYNC) & 6) ;      /* on, and the receiver too */
 }
 
 static void spi_speed(uint32_t s, int baud)
@@ -218,13 +220,16 @@ static void lcd_begin(void)
 /* ---------------------------------------------------------------- microSD, in SPI mode */
 
 /* A transfer runs by itself: SysTick looks for a block's start token, then the
- * DMA fetches the block and its interrupt goes on to the next one. */
+ * DMA fetches the block, summing it on the way, and its interrupt goes on to
+ * the next one, or fetches the same one again if the sum is not the card's. */
 enum { SD_IDLE, SD_TOKEN, SD_DATA };
 static struct {
     volatile uint8_t state;
     uint8_t blocks;                     /* the card counts in blocks, not bytes */
+    uint8_t baud, tries;
     uint8_t *buf;
-    uint32_t left, waited, base, size;  /* base: the file's first sector on the card */
+    uint32_t at, left, waited, base, size;      /* base: the file's first sector on the card */
+    uint32_t rereads;
     const char *volatile err;
 } sd;
 static const uint8_t ones = 0xFF;
@@ -235,16 +240,42 @@ static uint8_t sd_byte(uint8_t v)
     while (!(rd8(SERCOM6 + S_INTFLAG) & DRE)) ;
     wr32(SERCOM6 + S_DATA, v);
     while (!(rd8(SERCOM6 + S_INTFLAG) & RXC)) ;
-    return (uint8_t)rd32(SERCOM6 + S_DATA);
+    v = (uint8_t)rd32(SERCOM6 + S_DATA);
+    while (!(rd8(SERCOM6 + S_INTFLAG) & TXC)) ;         /* the last bit is in half a clock before the clock is done */
+    return v;
+}
+
+/* The card changes its data on the falling edge, up to 14 ns late, and the chip
+ * wants it 18 ns early: too much for half a clock at 25 MHz, fine for a whole one.
+ * So listen in SPI mode 1, which samples on the next falling edge. But the card
+ * samples on the rising edge, where mode 1 changes our data: talk in mode 0, and
+ * while listening keep that wire high by hand. The clock wire is held low by hand
+ * during the change, since the SPI unit lets go of it. */
+static void sd_mode(int listen)
+{
+    wr8(PORT_REG(SD_SCK, PINCFG) + (SD_SCK & 31), DRVSTR);
+    wr8(PORT_REG(SD_MOSI, PINCFG) + (SD_MOSI & 31), DRVSTR);
+    wr32(SERCOM6 + S_CTRLA, rd32(SERCOM6 + S_CTRLA) & ~2u);
+    while (rd32(SERCOM6 + S_SYNC) & 2) ;
+    uint32_t a = rd32(SERCOM6 + S_CTRLA) & ~(uint32_t)CPHA;
+    if (listen && SD_LATE) a |= CPHA;
+    wr32(SERCOM6 + S_CTRLA, a);
+    wr8(SERCOM6 + S_BAUD, sd.baud);
+    wr32(SERCOM6 + S_CTRLA, a | 2);
+    while (rd32(SERCOM6 + S_SYNC) & 6) ;                /* on, and the receiver too */
+    wr8(PORT_REG(SD_SCK, PINCFG) + (SD_SCK & 31), PMUXEN | INEN | DRVSTR);
+    if (!listen) wr8(PORT_REG(SD_MOSI, PINCFG) + (SD_MOSI & 31), PMUXEN | INEN | DRVSTR);
 }
 
 static uint8_t sd_cmd(int c, uint32_t arg)
 {
     uint8_t r = 0xFF;
     if (c != 12) sd_byte(0xFF);
+    sd_mode(0);
     sd_byte((uint8_t)(0x40 | c));
     for (int i = 24; i >= 0; i -= 8) sd_byte((uint8_t)(arg >> i));
     sd_byte(c == 0 ? 0x95 : c == 8 ? 0x87 : 0x01);      /* checksums matter only before SPI mode is set */
+    sd_mode(1);
     if (c == 12) sd_byte(0xFF);                         /* a stuffing byte */
     for (int i = 0; i < 10 && (r = sd_byte(0xFF)) & 0x80; i++) ;
     return r;
@@ -252,15 +283,53 @@ static uint8_t sd_cmd(int c, uint32_t arg)
 
 static void tick(int on) { wr32(SYST_CVR, 0); wr32(SYST_CSR, on ? 7 : 0); }
 
-static void sd_finish(const char *err)
+static void sd_stop(void)
 {
     tick(0);
     sd_cmd(12, 0);
     for (uint32_t t = 0; sd_byte(0xFF) != 0xFF && t < 100000; t++) ;    /* busy: microseconds as a rule */
     high(SD_CS);
     sd_byte(0xFF);                      /* the card lets go of the wire on a clock */
+}
+static void sd_finish(const char *err)
+{
+    sd_stop();
     if (err) sd.err = err;
     sd.state = SD_IDLE;
+}
+
+/* ask for what is left, up to four times for the same block */
+static void sd_go(void)
+{
+    for (;;) {
+        sd.waited = 0;
+        low(SD_CS);
+        if (sd_cmd(18, sd.blocks ? sd.at : sd.at * 512) == 0) break;
+        if (++sd.tries > 3) { sd_finish("CARD REFUSED"); return; }
+        sd.rereads++;
+        sd_stop();
+    }
+    sd.state = SD_TOKEN;
+    tick(1);
+}
+static void sd_again(const char *err)
+{
+    if (++sd.tries > 3) { sd_finish(err); return; }
+    sd.rereads++;
+    sd_stop();
+    sd_go();
+}
+
+/* the card's checksum of a block, CRC-16 with 0x1021 from 0, the slow way */
+static uint16_t crc16(const uint8_t *p, int n)
+{
+    uint16_t c = 0;
+    while (n--) {
+        uint8_t x = (uint8_t)(c >> 8 ^ *p++);
+        x ^= x >> 4;
+        c = (uint16_t)(c << 8 ^ x << 12 ^ x << 5 ^ x);
+    }
+    return c;
 }
 
 void SysTick_Handler(void)
@@ -272,8 +341,11 @@ void SysTick_Handler(void)
         if (++sd.waited > 500000 / TOKEN_US) sd_finish("CARD TOO SLOW");
         return;
     }
-    if (v != 0xFE) { sd_finish("CARD READ ERROR"); return; }
+    if (v != 0xFE) { sd_again("CARD READ ERROR"); return; }
     tick(0);
+    wr8(DMAC_CRCSRC, CRC_OFF);          /* the sum can only be set while it is off */
+    wr32(DMAC_CRCSUM, 0);
+    wr8(DMAC_CRCSRC, CRC_CHANNEL + DMA_SD_RX);
     sd.state = SD_DATA;
     dma_start(DMA_SD_RX, TRIG_SERCOM6_RX, DESC_DSTINC, (void *)(SERCOM6 + S_DATA), sd.buf, 512);
     dma_start(DMA_SD_TX, TRIG_SERCOM6_TX, 0, &ones, (void *)(SERCOM6 + S_DATA), 512);
@@ -284,10 +356,18 @@ void DMAC_0_Handler(void)               /* a block is in */
     uint8_t f = rd8(DMA_INTFLAG(DMA_SD_RX));
     wr8(DMA_INTFLAG(DMA_SD_RX), TERR | TCMPL);
     if (sd.state != SD_DATA) return;
-    sd_byte(0xFF);                      /* its checksum, not looked at */
-    sd_byte(0xFF);
+    uint16_t sum = (uint16_t)(sd_byte(0xFF) << 8);
+    sum |= sd_byte(0xFF);
     if (f & TERR) { sd_finish("DMA ERROR"); return; }
+    /* on a mismatch the CPU has the last word: should the DMA's sum not work as
+     * the datasheet reads, cards only get slower */
+    if ((uint16_t)rd32(DMAC_CRCSUM) != sum) {
+        __asm__ volatile("" ::: "memory");
+        if (crc16(sd.buf, 512) != sum) { sd_again("CARD CHECKSUM"); return; }
+    }
     sd.buf += 512;
+    sd.at++;
+    sd.tries = 0;
     if (!--sd.left) { sd_finish(0); return; }
     sd.waited = 0;
     sd.state = SD_TOKEN;
@@ -298,12 +378,10 @@ void DMAC_0_Handler(void)               /* a block is in */
 static void read_start(uint32_t sector, uint32_t n, void *buf)
 {
     sd.buf = buf;
+    sd.at = sector;
     sd.left = n;
-    sd.waited = 0;
-    low(SD_CS);
-    if (sd_cmd(18, sd.blocks ? sector : sector * 512) != 0) { sd_finish("CARD REFUSED"); return; }
-    sd.state = SD_TOKEN;
-    tick(1);
+    sd.tries = 0;
+    sd_go();
 }
 void hal_sd_start(uint32_t sector, uint32_t n, void *buf)
 {
@@ -320,6 +398,7 @@ int hal_sd_done(void)
     return 1;
 }
 const char *sd_error(void) { return sd.err; }
+uint32_t sd_rereads(void) { return sd.rereads; }
 
 static const char *read_now(uint32_t sector, void *buf)
 {
@@ -331,13 +410,17 @@ static const char *read_now(uint32_t sector, void *buf)
 const char *sd_begin(void)
 {
     memset(&sd, 0, sizeof sd);
+    sd.baud = 124;                      /* 400 kHz until it is awake */
     output(SD_CS, 1);
+    output(SD_SCK, 0);                  /* what these two are while the SPI unit is off them */
+    output(SD_MOSI, 1);
     peripheral(SD_MOSI, MUX_C);
     peripheral(SD_SCK, MUX_C);
     peripheral(SD_MISO, MUX_C);
     wr8(PORT_REG(SD_MISO, PINCFG) + (SD_MISO & 31), PMUXEN | INEN | PULLEN);    /* an empty slot reads all ones */
     high(SD_MISO);
-    spi_begin(SERCOM6, CH_SERCOM6, 0, 124, 1);          /* 400 kHz until it is awake */
+    spi_begin(SERCOM6, CH_SERCOM6, 0, sd.baud, 1);
+    sd_mode(1);
     delay_ms(2);
     for (int i = 0; i < 10; i++) sd_byte(0xFF);
     low(SD_CS);
@@ -362,7 +445,8 @@ const char *sd_begin(void)
     if (!sd.blocks) sd_cmd(16, 512);
     high(SD_CS);
     sd_byte(0xFF);
-    spi_speed(SERCOM6, SD_BAUD);
+    sd.baud = SD_BAUD;
+    sd_mode(1);
     return 0;
 }
 
@@ -437,7 +521,6 @@ void board_start(void)
     wr32(DMAC_BASE, (uint32_t)(uintptr_t)desc);
     wr32(DMAC_WRB, (uint32_t)(uintptr_t)wrb);
     wr32(DMAC_CTRL, 0xF02);             /* on, all four priorities */
-    wr8(DMA_PRILVL(DMA_SD_RX), 3);      /* a late read loses a byte; a late write only waits */
     wr8(DMA_INTENSET(DMA_SD_RX), TERR | TCMPL);
     wr32(NVIC_ISER(0), 1u << 31);       /* DMAC channel 0 */
     wr32(SYST_RVR, TOKEN_US * MHZ - 1);

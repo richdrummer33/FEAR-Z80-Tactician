@@ -61,7 +61,10 @@ __attribute__((noreturn)) static void check(void)
         t = hal_us() - t;
         lcd_text(4, 90, 2, "CARD KB/S:", 0x07E0);
         lcd_text(136, 90, 2, number(s + 12, (uint32_t)(n * 512000ull / (t ? t : 1))), 0x07E0);
+        lcd_text(196, 90, 2, "AGAIN:", 0x07E0);        /* blocks that came in wrong and were read again */
+        lcd_text(272, 90, 2, number(s + 12, sd_rereads()), 0x07E0);
         e = sd_error();
+        if (e) lcd_fill(0, 90, 320, 16, 0);
     }
     if (e) lcd_text(4, 90, 2, e, 0xF800);
     for (;;) {
