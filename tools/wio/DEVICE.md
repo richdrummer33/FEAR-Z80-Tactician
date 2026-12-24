@@ -23,7 +23,7 @@ one file with that header's six functions, start-up, and a loader:
 | Internal flash | 0x00004000 | 496 KB | the program, about 15 KB |
 | RAM | 0x20000000 | 192 KB | player 175 KB, the rest for stack and drivers |
 | External flash (W25Q32), mapped by the QSPI unit | 0x04000000 | 4 MB | the index, `flash.bin`; about 1 MB for the whole route |
-| microSD | | about 2 GB | `sd.bin`, a plain file on a FAT32 card |
+| microSD | | 1.7 GB | `sd.bin`, a plain file on a FAT32 card |
 
 - The program must link at 0x4000. The emulator build links at 0.
 - `flash.bin` also goes on the card. On first start the program copies it to the

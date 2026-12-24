@@ -3,6 +3,7 @@
     python wio_sim.py test   ROOM   check the picture, then walk under several hardware guesses
     python wio_sim.py record ROOM   the walk as an mp4, beside the Game Gear bake
     python wio_sim.py compare ROOM BEFORE   the walk with the depth warp, beside BEFORE without it
+    python wio_sim.py route  ROOM [SPEED]   walk the whole route, as an mp4
     python wio_sim.py play   ROOM   a window you can walk in (arrows, A/D strafe)
 
 ROOM is a folder with sd.bin and flash.bin (wio_bake.py, then wio_pack.py).
@@ -144,6 +145,27 @@ def pictures(room):
     print("between spots: %d pictures against the true view: %.1f dB unwarped, %.1f warped; worst twentieth %.1f and %.1f"
           % (len(r), *r.mean(0), *np.percentile(r, 5, axis=0)))
     assert r[:, 1].mean() > r[:, 0].mean() + 3
+    # steps: a spot's own panorama is the true view for its neighbour one step up or down
+    if len(J["spots"]) != len(full):
+        return
+    g, z = np.array(J["grid"]), np.array(J["spots"])[:, 2]
+    a = np.concatenate([np.stack([g[:, :-1], g[:, 1:]], -1).reshape(-1, 2), np.stack([g[:-1], g[1:]], -1).reshape(-1, 2)])
+    a = a[(a >= 0).all(1)]
+    a = a[z[a[:, 0]] != z[a[:, 1]]]
+    if not len(a):
+        return
+    r = []
+    for k in rng.integers(0, len(a), 150):
+        i, j = a[k] if k % 2 else a[k][::-1]
+        x, y, h = J["spots"][j]
+        yaw, row = rng.integers(65536), []
+        for warp, eye in ((0, h), (1, z[i]), (1, h)):
+            w.d.wio_warp(warp)
+            row.append(psnr(w.look(x, y, yaw, int(i), eye), expected(w, P[j])))
+        r.append(row)
+    r = np.array(r).mean(0)
+    print("one step up or down, 12 units on, %d pictures: %.1f dB unwarped, %.1f warped but for height, %.1f warped" % (150, *r))
+    assert r[2] > r[1] + 1
 
 
 CASES = {
@@ -306,6 +328,73 @@ def compare(room, before, fps=60):
     print(out, len(poses), "video frames")
 
 
+def path(J, goal):
+    """The shortest walk over the grid from the start to world place goal, keeping off walls."""
+    import heapq
+    from scipy.ndimage import distance_transform_edt
+    g = np.array(J["grid"]) >= 0
+    clear = distance_transform_edt(np.pad(g, 1))[1:-1, 1:-1]
+    cell = lambda x, y: (int((y - J["y0"]) / J["spacing"] + 0.5), int((x - J["x0"]) / J["spacing"] + 0.5))
+    a, b = cell(*J["start"][:2]), cell(*goal)
+    cost, back, q = {a: 0}, {}, [(0, a)]
+    while q:
+        c, n = heapq.heappop(q)
+        if n == b:
+            break
+        if c > cost[n]:
+            continue
+        for dj, di in ((0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+            m = n[0] + dj, n[1] + di
+            if not (0 <= m[0] < g.shape[0] and 0 <= m[1] < g.shape[1] and g[m] and g[n[0], m[1]] and g[m[0], n[1]]):
+                continue
+            k = c + np.hypot(dj, di) * (1 + 3 / clear[m] ** 2)
+            if k < cost.get(m, 1e9):
+                cost[m], back[m] = k, n
+                heapq.heappush(q, (k, m))
+    out = [b]
+    while out[-1] != a:
+        out.append(back[out[-1]])
+    return np.array(out[::-1])[:, ::-1] * J["spacing"]
+
+
+def route(room, walk=200, fps=60):
+    """Walk the whole route by pressing buttons, as an mp4."""
+    from PIL import Image
+    w = Wio(room, walk=float(walk))
+    J = w.J
+    c = np.array(J["spots"])[:, :2]
+    P = path(J, c[np.argmin(c[:, 0])])          # the far end: the route runs west
+    out = os.path.join(room, "route.mp4")
+    ff = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "320x240",
+                           "-r", str(fps), "-i", "-", "-vf", "scale=1280:960:flags=neighbor", "-c:v", "libx264", "-crf", "19",
+                           "-pix_fmt", "yuv420p", "-movflags", "+faststart", out], stdin=subprocess.PIPE)
+    at, n, held, last, shots, zs = 0, 0, 0.0, (0.0, 0), [], []
+    while at < len(P) - 2:
+        x, y = w.st.x / 65536, w.st.y / 65536
+        d = np.hypot(*(P[at:at + 30] - [x, y]).T)
+        at += int(np.argmin(d))
+        t = P[min(at + 6, len(P) - 1)]
+        turn = (np.degrees(np.arctan2(-(t[1] - y), t[0] - x)) - w.st.yaw / 65536 * 360 + 180) % 360 - 180
+        w.frame((UP if abs(turn) < 40 else 0) | (RIGHT if turn > 5 else LEFT if turn < -5 else 0))
+        if w.st.held != last[1]:
+            held += w.t - last[0]
+        last = w.t, w.st.held
+        zs.append(w.st.z / 65536)
+        while n <= w.t * fps:
+            im = w.rgb()
+            ff.stdin.write(im.tobytes())
+            if n % 400 == 399:
+                shots.append(im)
+            n += 1
+        assert w.t < 200, "stuck at %g %g" % (x + J["x0"], y + J["y0"])
+    ff.stdin.close()
+    assert ff.wait() == 0 and w.st.errors == 0 and w.d.host_bad() == 0
+    shots = shots[:len(shots) // 4 * 4]
+    Image.fromarray(np.vstack([np.hstack(shots[i:i + 4]) for i in range(0, len(shots), 4)])).save(os.path.join(room, "route.png"))
+    print("%s: %.0f s, %.0f units, eye height %.0f to %.0f, %.1f fps, %d spots, %.0f ms waiting in turns"
+          % (out, w.t, np.hypot(*np.diff(P, axis=0).T).sum(), min(zs), max(zs), w.st.frames / w.t, w.st.new_spots, held * 1000))
+
+
 def play(room):
     import pygame as pg
     pg.init()
@@ -342,4 +431,4 @@ def play(room):
 
 
 if __name__ == "__main__":
-    {"test": test, "record": record, "compare": compare, "play": play}[sys.argv[1]](*sys.argv[2:])
+    {"test": test, "record": record, "compare": compare, "route": route, "play": play}[sys.argv[1]](*sys.argv[2:])

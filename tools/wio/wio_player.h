@@ -12,7 +12,7 @@
  * first[33] says where a column's runs start; run i begins at row[i] and
  * depth[i] tells its distance r from the spot, in level world units:
  *   a wall (and sky, 0):  depth = 2^19 / r
- *   a floor or ceiling:   depth = 0x8000 | 2^26 / (height from the eye * PANO_R);
+ *   a floor or ceiling:   depth = 0x8000 | 2^24 / (height from the eye * PANO_R);
  *                         r then follows from the row
  * Laid out so that no byte value can reach outside the slot. */
 #define RUNS 256

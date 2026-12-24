@@ -247,7 +247,7 @@ static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ?
 static float nearness(uint16_t depth, float v)
 {
     if (!(depth & 0x8000)) return depth * (1.0f / 524288);
-    return (depth & 0x7FFF) * (1.0f / 67108864) * fabsf(v);
+    return (depth & 0x7FFF) * (1.0f / 16777216) * fabsf(v);
 }
 
 static const wio_runs_t *runs_of(int q) { return (const wio_runs_t *)(g.col[q - q % TILE_W] + TILE_BYTES); }
@@ -342,7 +342,7 @@ static void draw_column(uint16_t *d, float at, float cosa, float ahead, float ri
             draw_wall(d + y, src, g.pal, (int32_t)(f * 65536), (int32_t)(step * 65536), m);
             y = y1;
         } else if (y1 > y) {
-            float n = (depth & 0x7FFF) * (1.0f / 67108864), f = 0, cf = 0;
+            float n = (depth & 0x7FFF) * (1.0f / 16777216), f = 0, cf = 0;
             /* the surface's height from the player's eye, over that from the spot's */
             float tall = r0 + r1 > LCD_H ? 1.0f + lift * n : 1.0f - lift * n;
             if (tall < 0.1f) tall = 0.1f;

@@ -61,8 +61,10 @@ def runs(k):
     v0, v1 = np.abs(row - H / 2), np.abs(end - H / 2)
     wall = np.where(kind == 0, 1 / np.where(kind == 0, val, 1), 0)
     lo, hi = np.where(kind == 1, g * np.minimum(v0, v1), wall), np.where(kind == 1, g * np.maximum(v0, v1), wall)
-    code = np.where(kind == 1, 0x8000 | np.round(g * 2 ** 26).astype(int), np.round(wall * 2 ** 19).astype(int))
-    assert (code < 0x10000).all() and (wall * 2 ** 19 < 0x8000).all() and (g * 2 ** 26 < 0x8000).all()
+    assert (wall * 2 ** 19 < 0x8000).all()              # no wall within 16 units: the player is that wide
+    # a ledge less than 3 units from eye level moves a bit too little
+    g15 = np.minimum(np.round(g * 2 ** 24).astype(int), 0x7FFF)
+    code = np.where(kind == 1, 0x8000 | g15, np.round(wall * 2 ** 19).astype(int))
     cols = [[] for _ in range(W)]
     for c, *r in zip(col.tolist(), row.tolist(), end.tolist(), lo.tolist(), hi.tolist(), code.tolist()):
         cols[c].append(r)

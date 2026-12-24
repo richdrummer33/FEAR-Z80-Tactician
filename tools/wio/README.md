@@ -73,6 +73,11 @@ Against panoramas baked at 120 places between the spots, three views each:
 | 6 units | 361 MB | 28.8 dB | 34.0 dB | 14.9 to 5.7 |
 | 12 units | 95 MB | 25.4 dB | 32.9 dB | 19.1 to 6.6 |
 
+The whole route (`wio_bake.py --level`, then `wio_pack.py`): 11,469 spots, 13 minutes
+to bake, 1.68 GB of card and 962 KB of index. Between spots 26.0 dB unwarped, 32.9
+warped. One step up or down from a spot, 12 units on: 20.6 unwarped, 21.7 warped but
+for height, 28.1 warped. `wio_sim.py route` walks all of it.
+
 Known flaws: a revealed strip beside near pillars is a guess; far edges of ledges and
 overhangs seen past a near wall can sit a few pixels off; the top and bottom rows
 repeat when the player stands behind the spot.
