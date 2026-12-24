@@ -583,8 +583,8 @@ static void draw(void)
 #define FRICTION 3.445f                  /* a second: Doom keeps 0.90625 of the speed each 1/35 s */
 #define STOP_SPEED 3.0f
 #define RUN 2.0f                        /* times the walk, as in Doom */
-#define SPIN_UP 0.0f                    /* a second: how fast a turn gathers speed, and stops. 0: at once. Easing felt sloshy */
-#define SPIN_DOWN 0.0f
+#define SPIN_UP 0.0f                    /* a second: how fast a turn gathers speed. 0: at once; easing in felt laggy */
+#define SPIN_DOWN 35.0f                 /* and stops: a light glide of 4 degrees. 20 felt heavy */
 #define STEP_EASE 10.0f
 
 static int spot_at(float x, float y)
@@ -603,13 +603,12 @@ static void steer(void)
     float turn = (float)(!!(b & BTN_RIGHT) - !!(b & BTN_LEFT)), dt = (float)(now - g.turn_us) * 1e-6f;
     g.turn_us = now;
     if (dt > 0.1f) dt = 0.1f;
-    /* like Doom, at full speed or not at all, unless wio_ease() says otherwise */
-    float aim = turn * g.turn, k0 = (turn != 0 ? g.spin_up : g.spin_down) * dt, was = g.spin;
-    g.spin += (aim - g.spin) * (k0 / (1 + k0));
-    if ((turn != 0 ? g.spin_up : g.spin_down) == 0) g.spin = was = aim;
+    /* the speed closes on what the buttons ask for by the same share every moment, as walking does */
+    float aim = turn * g.turn, k = turn != 0 ? g.spin_up : g.spin_down, was = g.spin, keep = k == 0 ? 0 : expf(-k * dt);
+    g.spin = aim + (was - aim) * keep;
     if (turn == 0 && fabsf(g.spin) < 500) g.spin = 0;       /* under 3 degrees a second */
     g.turning = turn != 0 ? (int)turn : (g.spin > 0) - (g.spin < 0);
-    g.yawf += (was + g.spin) * 0.5f * dt;
+    g.yawf += aim * dt + (k == 0 ? 0 : (was - aim) * (1 - keep) / k);
     if (g.yawf < 0) g.yawf += 65536.0f;
     if (g.yawf >= 65536.0f) g.yawf -= 65536.0f;
     g.st.yaw = (uint16_t)g.yawf;

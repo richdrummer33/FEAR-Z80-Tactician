@@ -422,7 +422,7 @@ def play(room):
             pg.K_a: A, pg.K_d: B, pg.K_LSHIFT: 64, pg.K_RSHIFT: 64}
     limit = float(os.environ.get("WIO_PLAY_SECONDS", 0))
     fps, mark, n0, shown, over = 0, 0, 0, 0, False
-    dark, bright, eyes, slide, soft = 0, 1.0, 1, 0, 0
+    dark, bright, eyes, slide, soft = 0, 1.0, 1, 0, 1
 
     def look():
         """60 times a second, also halfway through a picture as on the real panel: keys in, screen out."""
@@ -439,7 +439,7 @@ def play(room):
                 eyes ^= e.key == pg.K_e
                 if e.key == pg.K_t:
                     soft ^= 1
-                    w.d.wio_ease(*((0, 20) if soft else (0, 0)))
+                    w.d.wio_ease(0, 35 if soft else 0)
                 if e.key == pg.K_h:
                     slide ^= 1
                     calls.append((w.d.wio_slide, slide))

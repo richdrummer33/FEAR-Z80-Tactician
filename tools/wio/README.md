@@ -170,8 +170,8 @@ the pictures, so the player is unchanged.
 
 ### Turning and sprint
 
-Turns start at full speed and stop dead (`SPIN_UP`, `SPIN_DOWN`), like Doom's. Easing both
-felt sloshy, to the point of motion sickness. T in the play window coasts on release only: filmic. Holding B (Shift on the PC) doubles the walk, as in Doom: the route in 18 s in place of 27, at
+Turns start at full speed and glide 4 degrees on release (`SPIN_UP`, `SPIN_DOWN`; T in the play window: stop
+dead). Easing in felt laggy, and gliding 8 to 11 degrees felt heavy. Walking glides with Doom's own friction. Holding B (Shift on the PC) doubles the walk, as in Doom: the route in 18 s in place of 27, at
 the same 18.6 pictures a second (PC simulation). The stick's press is the one input still free.
 
 ### Hardware scrolling (off: `wio_slide(1)`)
