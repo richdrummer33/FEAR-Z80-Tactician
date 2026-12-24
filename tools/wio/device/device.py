@@ -95,12 +95,14 @@ def main():
         same = []
         for f in fr:
             if f["kept"]:
-                w.look(J["x0"] + f["x"] / 65536, J["y0"] + f["y"] / 65536, f["shown_yaw"], f["spot"], f["z"] / 65536, f["expo"])
-                same.append(np.mean(w.fb == f["screen"]))
+                same.append(m4_sim.compare(w, J, f))
+        slid = sum(b < 0.98 for _, b in same)            # pictures that slid on the way
+        same = [a for a, _ in same]
         print("%s on the pretend Wio: %d pictures in %.1f s, %d compared with the PC's, %.4f%% of pixels equal in the worst; "
               "%d tiles from the card, %d errors, %d blocks bent and %d read again, stack %d bytes, picture after %.0f ms"
               % (name, len(fr), e["us"] / 1e6, len(same), 100 * min(same), e["tiles"], fr[-1]["errors"], e["lcd_us"], e["sd_us"], e["stack"], e["init_us"] / 1000))
-        assert min(same) > 0.99 and fr[-1]["errors"] == 0 and len(same) > 10
+        print("  %d of them slid while they were drawn" % slid)
+        assert slid > 3 and min(same) > 0.99 and fr[-1]["errors"] == 0 and len(same) > 10
         assert e["lcd_us"] == e["sd_us"] and (e["sd_us"] > 0) == (name == "flips")
     out = []
     for name in ("check", "engine", "pieces", "nocard", "bad", "early"):

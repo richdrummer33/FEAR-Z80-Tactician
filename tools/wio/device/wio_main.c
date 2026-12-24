@@ -28,6 +28,8 @@ __attribute__((section(".vectors"), used)) void *const vectors[16 + 32] = {
 #ifndef WIO_CHECK
 static void stop(const char *s)
 {
+    while (!hal_lcd_done()) ;
+    hal_lcd_scroll(0);
     lcd_fill(0, 0, 320, 240, 0);
     lcd_text(10, 100, 2, s, 0xFFFF);
     for (;;) (void)hal_buttons();

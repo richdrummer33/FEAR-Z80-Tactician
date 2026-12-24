@@ -29,7 +29,7 @@ class Stats(C.Structure):
     _fields_ = [(n, C.c_uint32) for n in ("frames", "new_spots", "held", "tiles", "sd_bytes", "errors",
                                           "cyc_draw", "cyc_unpack")] + \
                [("x", C.c_int32), ("y", C.c_int32), ("z", C.c_int32), ("expo", C.c_uint32), ("yaw", C.c_uint16), ("shown_yaw", C.c_uint16),
-                ("want_spot", C.c_int32), ("shown_spot", C.c_int32)]
+                ("want_spot", C.c_int32), ("shown_spot", C.c_int32), ("slides", C.c_uint32), ("mixed", C.c_uint32)]
 
 
 def build():
@@ -63,8 +63,21 @@ class Wio:
         x, y, yaw = J["start"]
         self.rc = d.wio_init(self.flash.ctypes.data, x - J["x0"], y - J["y0"], int(yaw / 360 * 65536), walk, turn)
         self.st = d.wio_stats().contents
-        self.fb = np.ctypeslib.as_array(d.host_fb(), (240, 320))
+        d.wio_slide.argtypes = [C.c_int]
+        d.wio_ease.argtypes = [C.c_float, C.c_float]
+        if os.environ.get("WIO_SLIDE"):
+            d.wio_slide(int(os.environ["WIO_SLIDE"]))
         self.t0 = d.host_time()
+
+    @property
+    def fb(self):
+        """What the panel shows now, slid as it is."""
+        return np.ctypeslib.as_array(self.d.host_fb(), (240, 320))
+
+    def every_scan(self, f):
+        """Call f at each of the panel's scans, 100 a second, also halfway through a picture."""
+        self.eye = C.CFUNCTYPE(None)(f)         # kept, or it is freed
+        self.d.host_eye(self.eye)
 
     @property
     def t(self):
@@ -402,46 +415,62 @@ def play(room):
     import pygame as pg
     pg.init()
     scr = pg.display.set_mode((960, 760))
-    pg.display.set_caption("Pretend Wio Terminal: arrows walk and turn, A/D strafe, Shift sprints, Esc quits.  Light: [ ] darks, - = brightness, E eyes, R reset")
-    font = pg.font.SysFont("arial", 20)
+    pg.display.set_caption("Pretend Wio Terminal: arrows walk and turn, A/D strafe, Shift sprints, Esc quits.  Light: [ ] darks, - = brightness, E eyes, R reset.  H scroll, T coast")
+    font = pg.font.SysFont("arial", 17)
     w, t0 = Wio(room, lcd=25e6, sd=2.1e6, lat=0.8e-3, walk=200), time.perf_counter()
     keys = {pg.K_UP: UP, pg.K_w: UP, pg.K_DOWN: DOWN, pg.K_s: DOWN, pg.K_LEFT: LEFT, pg.K_RIGHT: RIGHT,
             pg.K_a: A, pg.K_d: B, pg.K_LSHIFT: 64, pg.K_RSHIFT: 64}
     limit = float(os.environ.get("WIO_PLAY_SECONDS", 0))
-    fps, mark, n0 = 0, 0, 0
-    dark, bright, eyes = 0, 1.0, 1
-    while not (limit and w.t > limit):
+    fps, mark, n0, shown, over = 0, 0, 0, 0, False
+    dark, bright, eyes, slide, soft = 0, 1.0, 1, 1, 0
+
+    def look():
+        """60 times a second, also halfway through a picture as on the real panel: keys in, screen out."""
+        nonlocal t0, fps, mark, n0, shown, over, dark, bright, eyes, slide, soft
+        if w.t - shown < 1 / 61:
+            return
         for e in pg.event.get():
             if e.type == pg.QUIT or e.type == pg.KEYDOWN and e.key == pg.K_ESCAPE:
-                return
+                over = True
             if e.type == pg.KEYDOWN:
                 was = dark, bright, eyes
                 dark += {pg.K_LEFTBRACKET: 2, pg.K_RIGHTBRACKET: -2}.get(e.key, 0)
                 bright *= {pg.K_EQUALS: 1.1, pg.K_MINUS: 1 / 1.1}.get(e.key, 1)
                 eyes ^= e.key == pg.K_e
+                if e.key == pg.K_t:
+                    soft ^= 1
+                    w.d.wio_ease(*((10, 20) if soft else (40, 0)))
+                if e.key == pg.K_h:
+                    slide ^= 1
+                    w.d.wio_slide(slide)
                 if e.key == pg.K_r:
                     dark, bright, eyes = 0, 1.0, 1
                 dark, bright = min(max(dark, -64), 64), min(max(bright, 0.25), 4)
                 if was != (dark, bright, eyes):
-                    w.d.wio_tune(dark, bright, eyes)
+                    tune.append((dark, bright, eyes))
         p = pg.key.get_pressed()
-        b = 0
-        for q, v in keys.items():
-            b |= v if p[q] else 0
-        now = time.perf_counter() - t0
-        if now - w.t > 0.25:                     # the window was dragged: don't race to catch up
-            t0 += now - w.t
-            now = w.t
-        while w.t < now:                         # run the pretend Wio up to the present
-            w.frame(b)
+        w.d.host_buttons(sum({v for q, v in keys.items() if p[q]}))
         if w.t - mark > 0.5:
             fps, mark, n0 = (w.st.frames - n0) / (w.t - mark), w.t, w.st.frames
         scr.blit(pg.transform.scale(pg.surfarray.make_surface(w.rgb().swapaxes(0, 1)), (960, 720)), (0, 0))
         scr.fill((18, 18, 20), (0, 720, 960, 40))
-        scr.blit(font.render("%2.0f pictures/s (estimated)     [ ] darks %+d     - = brightness %.2f     E eyes %s     R reset"
-                             % (fps, -dark, bright, "x%.1f" % (w.st.expo / 256) if eyes else "off"), True, (230, 230, 230)), (12, 728))
+        scr.blit(font.render("%2.0f pictures/s (estimated)     H scroll %s     T coast %s     [ ] darks %+d     - = brightness %.2f     E eyes %s     R reset"
+                             % (fps, "on" if slide else "off", "on" if soft else "off", -dark, bright, "x%.1f" % (w.st.expo / 256) if eyes else "off"), True, (230, 230, 230)), (12, 728))
+        shown = w.t
+        ahead = w.t - (time.perf_counter() - t0)
+        if ahead > 0:
+            time.sleep(ahead)
+        elif ahead < -0.25:                      # the window was dragged: don't race to catch up
+            t0 -= ahead
         pg.display.flip()
-        time.sleep(0.002)
+
+    tune = []                                    # not halfway through a picture
+    w.every_scan(look)
+    while not over and not (limit and w.t > limit):
+        w.d.wio_frame()
+        look()
+        while tune:
+            w.d.wio_tune(*tune.pop(0))
 
 
 if __name__ == "__main__":

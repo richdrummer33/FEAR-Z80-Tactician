@@ -73,7 +73,7 @@ static uint32_t since(uint32_t guess)   /* the program's time since its last reg
 
 /* ---- the screen */
 static uint16_t gram[320][240] __attribute__((section(".lcd"))), up[320][240] __attribute__((section(".lcd")));
-static struct { int cs, dc, rst, light, awake, on, cmd, n; uint8_t a[16], madctl, pixfmt, hi; int c0, c1, p0, p1, c, p; uint64_t t_rst, t_wake; uint32_t pixels; } lcd;
+static struct { int cs, dc, rst, light, awake, on, cmd, n; uint8_t a[16], madctl, pixfmt, hi; int c0, c1, p0, p1, c, p, top; uint64_t t_rst, t_wake; uint32_t pixels; } lcd;
 
 static void lcd_take(uint8_t v)
 {
@@ -102,6 +102,8 @@ static void lcd_take(uint8_t v)
     if (n < 16) lcd.a[n] = v;
     if (lcd.cmd == 0x36) lcd.madctl = v;
     if (lcd.cmd == 0x3A) lcd.pixfmt = v;
+    if (n == 5 && lcd.cmd == 0x33 && (lcd.a[0] | lcd.a[1] | lcd.a[4] | lcd.a[5] || (lcd.a[2] << 8 | lcd.a[3]) != 320)) bad("LCD scroll area", lcd.a[3]);
+    if (n == 1 && lcd.cmd == 0x37) { lcd.top = lcd.a[0] << 8 | lcd.a[1]; if (lcd.top > 319 || lcd.madctl & 0x10) bad("LCD scroll", (uint32_t)lcd.top); }
     if (n == 3 && lcd.cmd == 0x2A) { lcd.c0 = lcd.a[0] << 8 | lcd.a[1]; lcd.c1 = lcd.a[2] << 8 | lcd.a[3]; if (lcd.c0 > lcd.c1 || lcd.c1 > 239) bad("LCD columns", lcd.c1); }
     if (n == 3 && lcd.cmd == 0x2B) { lcd.p0 = lcd.a[0] << 8 | lcd.a[1]; lcd.p1 = lcd.a[2] << 8 | lcd.a[3]; if (lcd.p0 > lcd.p1 || lcd.p1 > 319) bad("LCD lines", lcd.p1); }
 }
@@ -111,7 +113,7 @@ static const void *seen(void)
     if (!lcd.on || !lcd.light) bad("LCD dark", 0);
     if (!(lcd.madctl & 8)) bad("LCD red and blue swapped", lcd.madctl);
     for (int x = 0; x < 320; x++)
-        for (int y = 0; y < 240; y++) up[x][y] = __builtin_bswap16(gram[319 - x][239 - y]);
+        for (int y = 0; y < 240; y++) up[x][y] = __builtin_bswap16(gram[(319 - x + lcd.top) % 320][239 - y]);
     return up;
 }
 

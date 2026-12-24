@@ -24,6 +24,7 @@ typedef struct { uint8_t first[TILE_W + 2], row[RUNS]; uint16_t depth[RUNS]; } w
 #define SECTOR 512
 #define RBUF_BYTES (14 * SECTOR)
 #define STRIP_W 8
+#define EDGE 6                          /* black columns at each side, see scroll() */
 
 /* The index, in the chip's own flash behind the program. Little endian. */
 typedef struct {
@@ -48,6 +49,7 @@ typedef struct {
     uint32_t expo;                      /* the picture is this much brighter, 256 = as baked */
     uint16_t yaw, shown_yaw;            /* 65536 = a turn, growing to the right, 0 = east */
     int32_t want_spot, shown_spot;
+    uint32_t slides, mixed;             /* times the panel slid the picture; whether the last one slid half drawn */
 } wio_stats_t;
 
 int wio_init(const void *flash, float x, float y, uint16_t yaw, float walk, float turn_deg);
@@ -56,6 +58,8 @@ void wio_frame(void);
  * taken off (or, below 0, added), white staying white; bright: scales it all; eyes: 0 stops
  * them adjusting. */
 void wio_tune(int dark, float bright, int eyes);
+void wio_ease(float up, float down);     /* how fast a turn gathers speed and stops, a second; down 0: dead */
+void wio_slide(int on);                 /* turn by the panel's own scrolling between and during redraws */
 const wio_stats_t *wio_stats(void);
 #ifdef WIO_HOST
 int wio_look(int spot, float x, float y, float z, uint16_t yaw);     /* tests: draw this */

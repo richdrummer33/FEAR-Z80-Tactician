@@ -46,9 +46,13 @@ static struct {
     uint16_t load_yaw;                  /* the view the next picture will need */
     float lead;                         /* how far ahead to load: seconds from one picture to the next */
     float walk, turn;                   /* world units / s, yaw units / s */
+    float spin_up, spin_down;           /* wio_ease() */
     float spin;                         /* yaw units / s now: it eases towards turn */
     float yawf, vx, vy, z;              /* z: eye height, eased over steps */
-    uint32_t last_us;
+    uint32_t last_us, turn_us;
+    int slide, off;                     /* the panel's scrolling: used at all; where it is, always even */
+    uint16_t screen_yaw;                /* the yaw the picture on the panel is lined up with */
+    int first, count;                   /* the tiles in col: the first, and their columns */
     int32_t shown_x, shown_y, shown_z;  /* where the picture was drawn for */
     int which, dirty, turning, flat;
     int dark, eyes;                     /* wio_tune() */
@@ -435,38 +439,140 @@ static void adjust(float dt)
     if ((e - was) * 64 > was || (was - e) * 64 > was) { expose((uint32_t)e); g.dirty = 1; }
 }
 
-static void draw(void)
+static void gather(void)
 {
     int spot = g.st.shown_spot, n, a = view_range(g.st.shown_yaw, &n);
+    g.first = a;
+    g.count = n * TILE_W;
     for (int i = 0; i < n; i++) {
         const uint8_t *t = g.slot[find(KEY(spot, (a + i) & (TILE_N - 1)))];
         for (int k = 0; k < TILE_W; k++) g.col[i * TILE_W + k] = t + k * LCD_H;
     }
-    look_around(n * TILE_W);
-    if (g.eye == 0) adjust(0);
-    /* the player's place relative to the spot: ahead and to the right */
-    float th = g.st.shown_yaw * (6.2831853f / 65536.0f), c = cosf(th), s = sinf(th);
-    float dx = g.st.x * (1.0f / 65536) - (float)(g.cell[spot * 3] * g.ix->spacing);
-    float dy = (float)(g.cell[spot * 3 + 1] * g.ix->spacing) - g.st.y * (1.0f / 65536);
-    float up = g.st.z * (1.0f / 65536) - g.cell[spot * 3 + 2];
-    if (g.flat) dx = dy = up = 0;
-    float ahead = dx * c + dy * s, right = dy * c - dx * s;
-    float last = (float)(n * TILE_W - 1);
-    float at0 = (uint16_t)(g.st.shown_yaw - a * (65536 / TILE_N)) * (1.0f / 64) - 0.5f;
-    find_owners(n * TILE_W, c, s, dx, dy, at0);
-    for (int x = 0; x < LCD_W; x += STRIP_W) {
+}
+
+static struct { float c, s, dx, dy, ahead, right, up; } from;      /* where the player stands, from the spot */
+
+/* Turn the view to shown_yaw, the player staying put. */
+static void face(void)
+{
+    float th = g.st.shown_yaw * (6.2831853f / 65536.0f);
+    from.c = cosf(th);
+    from.s = sinf(th);
+    from.ahead = from.dx * from.c + from.dy * from.s;
+    from.right = from.dy * from.c - from.dx * from.s;
+}
+static void own(void)
+{
+    find_owners(g.count, from.c, from.s, from.dx, from.dy,
+                (uint16_t)(g.st.shown_yaw - g.first * (65536 / TILE_N)) * (1.0f / 64) - 0.5f);
+}
+
+/* Screen columns x to x + n. */
+static void render(uint16_t *d, int x, int n)
+{
+    float last = (float)(g.count - 1);
+    for (int i = x; i < x + n; i++, d += LCD_H) {
+        float ca = g.col_cos[i], sa = ca * ((i + 0.5f - LCD_W / 2) * (1.0f / PANO_R));
+        float at = (uint16_t)(g.st.shown_yaw + g.col_yaw[i] - g.first * (65536 / TILE_N)) * (1.0f / 64) - 0.5f;
+        draw_column(d, g.pal[i & 1], at, ca, from.ahead * ca + from.right * sa, from.right * ca - from.ahead * sa, from.up, last);
+    }
+    uint32_t cy = (uint32_t)n * (LCD_H * CYC_PIXEL + CYC_COLUMN);
+    g.st.cyc_draw += cy;
+    hal_charge(cy);
+}
+
+/* Send them to where the panel shows column x now. Its memory wraps. Waits for the wire first. */
+static void send(const uint16_t *d, int x, int n)
+{
+    int at = (x + g.off + LCD_W) % LCD_W, m = n < LCD_W - at ? n : LCD_W - at;
+    while (!hal_lcd_done()) ;
+    hal_lcd_start(d, at, m);
+    if (m == n) return;
+    while (!hal_lcd_done()) ;
+    hal_lcd_start(d + m * LCD_H, 0, n - m);
+}
+
+static void paint(int x, int n)
+{
+    uint16_t *d = g.strip[g.which];
+    render(d, x, n);
+    do pump(); while (!hal_lcd_done());
+    send(d, x, n);
+    g.which ^= 1;
+}
+
+/* Slide what is on the panel by px columns, to the left if px > 0. The columns that come in
+ * wrap round from the other side: black margins there, and no more at a time than a margin, so
+ * that nothing of the picture ever shows on the wrong side. The new ones are ready before the
+ * slide, to follow at once. */
+static void scroll(int px)
+{
+    while (px) {
+        int by = px > EDGE ? EDGE : px < -EDGE ? -EDGE : px, n = by < 0 ? -by : by;
+        int x = by > 0 ? LCD_W - EDGE - n : EDGE;
         uint16_t *d = g.strip[g.which];
-        for (int i = x; i < x + STRIP_W; i++, d += LCD_H) {
-            float ca = g.col_cos[i], sa = ca * ((i + 0.5f - LCD_W / 2) * (1.0f / PANO_R));
-            float at = (uint16_t)(g.st.shown_yaw + g.col_yaw[i] - a * (65536 / TILE_N)) * (1.0f / 64) - 0.5f;
-            draw_column(d, g.pal[i & 1], at, ca, ahead * ca + right * sa, right * ca - ahead * sa, up, last);
-        }
-        uint32_t cy = STRIP_W * (LCD_H * CYC_PIXEL + CYC_COLUMN);
-        g.st.cyc_draw += cy;
-        hal_charge(cy);
+        px -= by;
+        render(d, x - px, n);           /* where they will be when it is all done */
         do pump(); while (!hal_lcd_done());
-        hal_lcd_start(g.strip[g.which], x, STRIP_W);
-        g.which ^= 1;
+        g.off = (g.off + by + LCD_W) % LCD_W;
+        hal_lcd_scroll(g.off);
+        send(d, x, n);
+        d = g.strip[g.which ^ 1];
+        memset(d, 0, (uint32_t)n * LCD_H * 2);
+        send(d, by > 0 ? EDGE - n : LCD_W - EDGE, n);
+        while (!hal_lcd_done()) ;       /* both strips are free again */
+        g.st.slides++;
+    }
+}
+
+static void steer(void);
+
+#define SLIDE_US 9000                   /* the panel scans every 10 ms: no use sliding more often */
+
+/* A picture takes about 50 ms to send. Turning, the panel slides what it has every 10 ms
+ * meanwhile, which is right in the middle of the screen and a little off near its sides; the
+ * columns that come in are drawn at once and the rest as the picture gets to them. */
+static void draw(void)
+{
+    int spot = g.st.shown_spot, right = 0;
+    gather();
+    look_around(g.count);
+    if (g.eye == 0) adjust(0);
+    from.dx = g.st.x * (1.0f / 65536) - (float)(g.cell[spot * 3] * g.ix->spacing);
+    from.dy = (float)(g.cell[spot * 3 + 1] * g.ix->spacing) - g.st.y * (1.0f / 65536);
+    from.up = g.st.z * (1.0f / 65536) - g.cell[spot * 3 + 2];
+    if (g.flat) from.dx = from.dy = from.up = 0;
+    face();
+    own();
+    g.st.mixed = 0;
+    if (g.slide) {
+        int d = (int16_t)(g.st.shown_yaw - g.screen_yaw), px = (d + (d > 0 ? 64 : -64)) / 128 * 2;     /* a column is 64 */
+        if (px >= -2 * EDGE && px <= 2 * EDGE) scroll(px);
+        right = g.spin > 0;             /* begin on the side that comes in */
+    }
+    g.screen_yaw = g.st.shown_yaw;
+    uint32_t slid = hal_us();
+    const int lo = EDGE, hi = LCD_W - EDGE;
+    for (int x = right ? hi : lo; right ? x > lo : x < hi; ) {
+        int w = right ? x - lo : hi - x;
+        if (w > STRIP_W) w = STRIP_W;
+        if (right) x -= w;
+        paint(x, w);
+        if (!right) x += w;
+        if (!g.slide || hal_us() - slid < SLIDE_US) continue;
+        slid = hal_us();
+        steer();
+        int px = (int16_t)(g.st.yaw - g.st.shown_yaw) / 128 * 2;
+        px = px > 2 * EDGE ? 2 * EDGE : px < -2 * EDGE ? -2 * EDGE : px;
+        uint16_t yaw = (uint16_t)(g.st.shown_yaw + px * 64);
+        if (!px || !complete(spot, yaw)) continue;
+        int n, a = view_range(yaw, &n);
+        g.st.shown_yaw = g.screen_yaw = yaw;
+        g.st.mixed = 1;
+        face();
+        if (a != g.first || n * TILE_W != g.count) { gather(); own(); }
+        scroll(px);
+        x = x - px < lo ? lo : x - px > hi ? hi : x - px;
     }
     g.st.frames++;
 }
@@ -476,8 +582,8 @@ static void draw(void)
 #define FRICTION 3.445f                  /* a second: Doom keeps 0.90625 of the speed each 1/35 s */
 #define STOP_SPEED 3.0f
 #define RUN 2.0f                        /* times the walk, as in Doom */
-#define SPIN_UP 10.0f                   /* a second: how fast a turn gathers speed, and stops */
-#define SPIN_DOWN 20.0f
+#define SPIN_UP 40.0f                   /* a second: how fast a turn gathers speed. It stops dead: coasting made the player queasy */
+#define SPIN_DOWN 0.0f
 #define STEP_EASE 10.0f
 
 static int spot_at(float x, float y)
@@ -489,21 +595,30 @@ static int spot_at(float x, float y)
     return k == 0xFFFF ? -1 : k;
 }
 
-static void simulate(float dt)
+/* Turn, up to now. */
+static void steer(void)
 {
-    uint32_t b = hal_buttons();
-    float turn = (float)(!!(b & BTN_RIGHT) - !!(b & BTN_LEFT));
-    float fwd = (float)(!!(b & BTN_UP) - !!(b & BTN_DOWN));
-    float side = (float)(!!(b & BTN_C) - !!(b & BTN_A));
+    uint32_t b = hal_buttons(), now = hal_us();
+    float turn = (float)(!!(b & BTN_RIGHT) - !!(b & BTN_LEFT)), dt = (float)(now - g.turn_us) * 1e-6f;
+    g.turn_us = now;
+    if (dt > 0.1f) dt = 0.1f;
     /* Doom turns at full speed or not at all. At 19 pictures a second that jerks, so ease */
-    float aim = turn * g.turn, k0 = (turn != 0 ? SPIN_UP : SPIN_DOWN) * dt, was = g.spin;
+    float aim = turn * g.turn, k0 = (turn != 0 ? g.spin_up : g.spin_down) * dt, was = g.spin;
     g.spin += (aim - g.spin) * (k0 / (1 + k0));
+    if (turn == 0 && g.spin_down == 0) g.spin = was = 0;
     if (turn == 0 && fabsf(g.spin) < 500) g.spin = 0;       /* under 3 degrees a second */
     g.turning = turn != 0 ? (int)turn : (g.spin > 0) - (g.spin < 0);
     g.yawf += (was + g.spin) * 0.5f * dt;
     if (g.yawf < 0) g.yawf += 65536.0f;
     if (g.yawf >= 65536.0f) g.yawf -= 65536.0f;
     g.st.yaw = (uint16_t)g.yawf;
+}
+
+static void simulate(float dt)
+{
+    uint32_t b = hal_buttons();
+    float fwd = (float)(!!(b & BTN_UP) - !!(b & BTN_DOWN));
+    float side = (float)(!!(b & BTN_C) - !!(b & BTN_A));
     /* ease the eye up and down steps */
     float dz = g.cell[g.st.want_spot * 3 + 2] - g.z, ease = dt * STEP_EASE;
     if (dz) {
@@ -562,6 +677,10 @@ int wio_init(const void *flash, float x, float y, uint16_t yaw, float walk, floa
     if (g.ix->magic != WIO_MAGIC) return -1;
     g.bright = 1;
     g.eyes = 1;
+    g.slide = 1;
+    g.spin_up = SPIN_UP;
+    g.spin_down = SPIN_DOWN;
+    hal_lcd_scroll(0);
     expose(256);
     g.sector = (const uint32_t *)(g.ix + 1);
     g.len = (const uint8_t *)(g.sector + g.ix->spots);
@@ -587,7 +706,8 @@ int wio_init(const void *flash, float x, float y, uint16_t yaw, float walk, floa
         pump();
         if (g.st.errors > 50) return -3;
     }
-    g.last_us = hal_us();
+    g.last_us = g.turn_us = hal_us();
+    g.screen_yaw = yaw;
     g.dirty = 1;
     return 0;
 }
@@ -598,6 +718,7 @@ void wio_frame(void)
     float dt = (float)(now - g.last_us) * 1e-6f;
     g.last_us = now;
     if (dt > 0.1f) dt = 0.1f;
+    steer();
     simulate(dt);
     if (g.drew) g.lead += (dt - g.lead) * 0.5f;
 
@@ -624,7 +745,7 @@ void wio_frame(void)
 
     adjust(dt);
     g.drew = g.dirty;
-    if (g.dirty) { draw(); g.shown_x = g.st.x; g.shown_y = g.st.y; g.shown_z = g.st.z; g.dirty = 0; }
+    if (g.dirty) { draw(); g.shown_x = g.st.x; g.shown_y = g.st.y; g.shown_z = g.st.z; g.dirty = (int)g.st.mixed; }
     else { hal_charge(12000); pump(); } /* nothing new: 0.1 ms, keep loading */
 }
 
@@ -636,6 +757,9 @@ void wio_tune(int dark, float bright, int eyes)
     expose(g.st.expo);
     g.dirty = 1;
 }
+
+void wio_ease(float up, float down) { g.spin_up = up; g.spin_down = down; }
+void wio_slide(int on) { g.slide = on; }
 
 const wio_stats_t *wio_stats(void) { return &g.st; }
 uint32_t wio_ram_bytes(void) { return sizeof g; }
@@ -654,7 +778,10 @@ int wio_look(int spot, float x, float y, float z, uint16_t yaw)
         pump();
         if (g.st.errors > 50) return -3;
     }
+    int on = g.slide;
+    g.slide = 0;                        /* draws just this */
     draw();
+    g.slide = on;
     return 0;
 }
 void wio_warp(int on) { g.flat = !on; }

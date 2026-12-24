@@ -17,6 +17,9 @@ int hal_sd_done(void);
  * RGB565 pixels, high byte first. One DMA transfer at a time. */
 void hal_lcd_start(const uint16_t *px, int x, int n);
 int hal_lcd_done(void);
+/* Slide the whole picture without sending it again: from the panel's next scan, screen column x
+ * shows column (x + off) % 320 of what was sent. Only between transfers. */
+void hal_lcd_scroll(int off);
 
 /* Simulation only: charge CPU time for work just done. Nothing on hardware. */
 #ifdef WIO_HOST

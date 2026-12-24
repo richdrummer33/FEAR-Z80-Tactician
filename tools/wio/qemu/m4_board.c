@@ -88,6 +88,8 @@ void hal_lcd_start(const uint16_t *px, int x, int n)
     lcd_free = t + d;
     lcd_busy += d;
 }
+static int off;
+void hal_lcd_scroll(int o) { off = o; }
 int hal_lcd_done(void) { driver += DRIVER_POLL; return now() >= lcd_free; }
 
 static uint32_t number(char **p)
@@ -131,10 +133,10 @@ int main(void)
         frames = s->frames;
         uint32_t r[15] = { (uint32_t)((t - t0) / 120), (uint32_t)((t - last) / 120), frames, (uint32_t)drew,
             (uint32_t)s->x, (uint32_t)s->y, (uint32_t)s->z, s->yaw, s->shown_yaw, (uint32_t)s->shown_spot | s->expo << 16,
-            drew && frames % every == 0, s->new_spots, s->tiles, s->errors, hal_buttons() };
+            drew && !s->mixed && frames % every == 0, s->new_spots, s->tiles, s->errors, hal_buttons() };
         if (drew) {
             put(o, r, sizeof r);
-            if (r[10]) put(o, screen, sizeof screen);
+            if (r[10]) { put(o, screen + off * 240, (320 - off) * 480u); if (off) put(o, screen, off * 480u); }
         }
         last = t;
     }

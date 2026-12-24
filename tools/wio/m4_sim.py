@@ -50,6 +50,21 @@ def run(room, name, case):
     return out, r.stdout + r.stderr
 
 
+def compare(w, J, f):
+    """Share of a chip picture's pixels that the PC draws alike. Turning, the panel slides a picture while it
+    is being drawn, by even columns, so each column must match the PC's for one of the yaws on the way."""
+    best = np.zeros(320)
+    for k in sorted(range(-32, 33, 2), key=abs):         # columns slid since: 64 yaw units each
+        w.look(J["x0"] + f["x"] / 65536, J["y0"] + f["y"] / 65536, (f["shown_yaw"] - 64 * k) & 65535, f["spot"], f["z"] / 65536, f["expo"])
+        a, b = max(0, -k), min(320, 320 - k)
+        best[a:b] = np.maximum(best[a:b], np.mean(w.fb[:, a + k:b + k] == f["screen"][:, a:b], 0))
+        if k == 0:
+            whole = best.mean()
+        if best.min() == 1:
+            break
+    return best.mean(), whole
+
+
 def read(out):
     b = np.fromfile(os.path.join(out, "m4.bin"), "<u4")
     frames, i = [], 0
