@@ -38,8 +38,14 @@ The bake output comes from the Doom WAD: keep it in `build/`, never commit it.
 
 ## What is modelled, and how
 
-- LCD: 16 bits a pixel at 60 MHz (LovyanGFX's setting) or 24 MHz (Zephyr's).
-- Card: 2 MB/s plus 1 ms per jump. Both are guesses.
+- LCD: 16 bits a pixel, 50 MHz by default. The SAM D5x datasheet (DS60001507N,
+  table 54-6) rates a SERCOM's input clock at 100 MHz, and SPI runs at half of
+  it at most. The ILI9341's own datasheet rates writes at 10 MHz (100 ns a
+  bit), so every useful speed overclocks the panel: Zephyr uses 24 MHz, Seeed's
+  library 27, LovyanGFX 60 (which also needs the SERCOM clocked past its rating).
+- Card: 2 MB/s plus 1 ms per jump. Adafruit measured 2.4 MB/s reading on a
+  PyPortal, a SAMD51 board with SPI at 24 MHz. The 1 ms is a guess. Seeed's SD
+  library defaults to 4 MHz, 0.5 MB/s at best: raise it.
 - CPU: 10 cycles a pixel, 4 a byte plus 45 a sequence for LZ4. Estimated by
   reading clang's Cortex-M4 output, not timed.
 - Not modelled: interrupts, DMA and CPU competing for RAM, flash wait states,

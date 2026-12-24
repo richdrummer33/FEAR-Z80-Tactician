@@ -41,7 +41,7 @@ DLL = None
 
 
 class Wio:
-    def __init__(self, room, lcd=60e6, sd=2e6, lat=1e-3, cpu=120e6, walk=120, turn=150, stall=(0, 0), sdimg=None):
+    def __init__(self, room, lcd=50e6, sd=2e6, lat=1e-3, cpu=120e6, walk=120, turn=150, stall=(0, 0), sdimg=None):
         global DLL
         DLL = DLL or build()
         self.d = d = C.CDLL(DLL)
@@ -99,8 +99,10 @@ def expected(w, P):
 
 
 CASES = {
-    "expected: LCD 60 MHz, card 2 MB/s": {},
-    "slow LCD: 24 MHz": dict(lcd=24e6),
+    "expected: LCD 50 MHz (the chip's rated limit), card 2 MB/s": {},
+    "LCD 60 MHz, as LovyanGFX runs it": dict(lcd=60e6),
+    "LCD 24 MHz, as Zephyr runs it": dict(lcd=24e6),
+    "LCD 10 MHz, the panel's own datasheet": dict(lcd=10e6),
     "slow card: 1 MB/s, 2 ms a jump": dict(sd=1e6, lat=2e-3),
     "card hiccups: 1 read in 100 takes +60 ms": dict(stall=(100, 0.06)),
     "Doom's own walking speed (291 units/s)": dict(walk=291),
