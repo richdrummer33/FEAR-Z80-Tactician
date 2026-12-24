@@ -46,7 +46,8 @@ static struct {
     uint16_t load_yaw;                  /* the view the next picture will need */
     float lead;                         /* how far ahead to load: seconds from one picture to the next */
     float walk, turn;                   /* world units / s, yaw units / s */
-    float spin_up, spin_down;           /* wio_ease() */
+    float spin_up, spin_down, tap;      /* wio_ease() */
+    float held, held_way;               /* how long the turn button is down, and which */
     float spin;                         /* yaw units / s now: it eases towards turn */
     float yawf, vx, vy, z;              /* z: eye height, eased over steps */
     uint32_t last_us, turn_us;
@@ -583,8 +584,10 @@ static void draw(void)
 #define FRICTION 3.445f                  /* a second: Doom keeps 0.90625 of the speed each 1/35 s */
 #define STOP_SPEED 3.0f
 #define RUN 2.0f                        /* times the walk, as in Doom */
+#define TAP 0.12f                       /* seconds a turn begins slowly for, at once but at this share of its speed */
+#define TAP_SPEED 0.42f                 /* Doom: 0.17 s at half speed */
 #define SPIN_UP 0.0f                    /* a second: how fast a turn gathers speed. 0: at once; easing in felt laggy */
-#define SPIN_DOWN 35.0f                 /* and stops: a light glide of 4 degrees. 20 felt heavy */
+#define SPIN_DOWN 0.0f                  /* and stops: 0: dead. 35 glides on 4 to 5 degrees, 20 felt heavy */
 #define STEP_EASE 10.0f
 
 static int spot_at(float x, float y)
@@ -603,12 +606,17 @@ static void steer(void)
     float turn = (float)(!!(b & BTN_RIGHT) - !!(b & BTN_LEFT)), dt = (float)(now - g.turn_us) * 1e-6f;
     g.turn_us = now;
     if (dt > 0.1f) dt = 0.1f;
-    /* the speed closes on what the buttons ask for by the same share every moment, as walking does */
-    float aim = turn * g.turn, k = turn != 0 ? g.spin_up : g.spin_down, was = g.spin, keep = k == 0 ? 0 : expf(-k * dt);
+    /* a button has no half way, so time stands in for it: a tap nudges, a hold turns fast */
+    if (turn != g.held_way) { g.held_way = turn; g.held = 0; }
+    float slow = g.tap - g.held, full = turn * g.turn, aim = slow > dt ? full * TAP_SPEED : full;
+    slow = slow < 0 ? 0 : slow > dt ? dt : slow;
+    g.held += dt;
+    /* and the speed may close on that by the same share every moment, as walking does */
+    float k = turn != 0 ? g.spin_up : g.spin_down, was = g.spin, keep = k == 0 ? 0 : expf(-k * dt);
     g.spin = aim + (was - aim) * keep;
     if (turn == 0 && fabsf(g.spin) < 500) g.spin = 0;       /* under 3 degrees a second */
     g.turning = turn != 0 ? (int)turn : (g.spin > 0) - (g.spin < 0);
-    g.yawf += aim * dt + (k == 0 ? 0 : (was - aim) * (1 - keep) / k);
+    g.yawf += full * (dt - slow) + full * TAP_SPEED * slow + (k == 0 ? 0 : (was - aim) * (1 - keep) / k);
     if (g.yawf < 0) g.yawf += 65536.0f;
     if (g.yawf >= 65536.0f) g.yawf -= 65536.0f;
     g.st.yaw = (uint16_t)g.yawf;
@@ -679,6 +687,7 @@ int wio_init(const void *flash, float x, float y, uint16_t yaw, float walk, floa
     g.eyes = 1;
     g.spin_up = SPIN_UP;
     g.spin_down = SPIN_DOWN;
+    g.tap = TAP;
     hal_lcd_scroll(0);
     expose(256);
     g.sector = (const uint32_t *)(g.ix + 1);
@@ -757,7 +766,7 @@ void wio_tune(int dark, float bright, int eyes)
     g.dirty = 1;
 }
 
-void wio_ease(float up, float down) { g.spin_up = up; g.spin_down = down; }
+void wio_ease(float up, float down, float tap) { g.spin_up = up; g.spin_down = down; g.tap = tap; }
 void wio_slide(int on)
 {
     g.slide = on;

@@ -104,7 +104,7 @@ int main(void)
     /* which card file this index belongs to: sizes must match */
     const float *start = (const float *)wio_index;      /* x, y, yaw; then the card file's size */
     if (*(const uint32_t *)(wio_index + 12) != size) stop("CARD AND PROGRAM DIFFER");
-    int rc = wio_init(wio_index + 16, start[0], start[1], (uint16_t)start[2], 200, 150);
+    int rc = wio_init(wio_index + 16, start[0], start[1], (uint16_t)start[2], 200, 180);
     if (rc) stop(sd_error() ? sd_error() : rc == -3 ? "CARD DATA BAD" : "BAD INDEX");
 #ifdef WIO_MODEL
     wio_slide(1);                       /* off as shipped, but tested */

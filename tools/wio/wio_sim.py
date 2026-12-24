@@ -43,7 +43,7 @@ DLL = None
 
 
 class Wio:
-    def __init__(self, room, lcd=50e6, sd=2e6, lat=1e-3, cpu=120e6, walk=120, turn=150, stall=(0, 0), sdimg=None):
+    def __init__(self, room, lcd=50e6, sd=2e6, lat=1e-3, cpu=120e6, walk=120, turn=180, stall=(0, 0), sdimg=None):
         global DLL
         DLL = DLL or build()
         self.d = d = C.CDLL(DLL)
@@ -64,7 +64,7 @@ class Wio:
         self.rc = d.wio_init(self.flash.ctypes.data, x - J["x0"], y - J["y0"], int(yaw / 360 * 65536), walk, turn)
         self.st = d.wio_stats().contents
         d.wio_slide.argtypes = [C.c_int]
-        d.wio_ease.argtypes = [C.c_float, C.c_float]
+        d.wio_ease.argtypes = [C.c_float] * 3
         if os.environ.get("WIO_SLIDE"):
             d.wio_slide(int(os.environ["WIO_SLIDE"]))
         self.t0 = d.host_time()
@@ -415,14 +415,14 @@ def play(room):
     import pygame as pg
     pg.init()
     scr = pg.display.set_mode((960, 760))
-    pg.display.set_caption("Pretend Wio Terminal: arrows walk and turn, A/D strafe, Shift sprints, Esc quits.  Light: [ ] darks, - = brightness, E eyes, R reset.  H scroll, T coast")
+    pg.display.set_caption("Pretend Wio Terminal: arrows walk and turn, A/D strafe, Shift sprints, Esc quits.  Light: [ ] darks, - = brightness, E eyes, R reset.  H scroll, T turning")
     font = pg.font.SysFont("arial", 17)
     w, t0 = Wio(room, lcd=25e6, sd=2.1e6, lat=0.8e-3, walk=200), time.perf_counter()
     keys = {pg.K_UP: UP, pg.K_w: UP, pg.K_DOWN: DOWN, pg.K_s: DOWN, pg.K_LEFT: LEFT, pg.K_RIGHT: RIGHT,
             pg.K_a: A, pg.K_d: B, pg.K_LSHIFT: 64, pg.K_RSHIFT: 64}
     limit = float(os.environ.get("WIO_PLAY_SECONDS", 0))
     fps, mark, n0, shown, over = 0, 0, 0, 0, False
-    dark, bright, eyes, slide, soft = 0, 1.0, 1, 0, 1
+    dark, bright, eyes, slide, soft = 0, 1.0, 1, 0, 0
 
     def look():
         """60 times a second, also halfway through a picture as on the real panel: keys in, screen out."""
@@ -438,8 +438,8 @@ def play(room):
                 bright *= {pg.K_EQUALS: 1.1, pg.K_MINUS: 1 / 1.1}.get(e.key, 1)
                 eyes ^= e.key == pg.K_e
                 if e.key == pg.K_t:
-                    soft ^= 1
-                    w.d.wio_ease(0, 35 if soft else 0)
+                    soft = (soft + 1) % 3
+                    w.d.wio_ease(0, 35 * (soft == 2), 0.12 * (soft != 1))
                 if e.key == pg.K_h:
                     slide ^= 1
                     calls.append((w.d.wio_slide, slide))
@@ -454,8 +454,8 @@ def play(room):
             fps, mark, n0 = (w.st.frames - n0) / (w.t - mark), w.t, w.st.frames
         scr.blit(pg.transform.scale(pg.surfarray.make_surface(w.rgb().swapaxes(0, 1)), (960, 720)), (0, 0))
         scr.fill((18, 18, 20), (0, 720, 960, 40))
-        scr.blit(font.render("%2.0f pictures/s (estimated)     H scroll %s     T coast %s     [ ] darks %+d     - = brightness %.2f     E eyes %s     R reset"
-                             % (fps, "on" if slide else "off", "on" if soft else "off", -dark, bright, "x%.1f" % (w.st.expo / 256) if eyes else "off"), True, (230, 230, 230)), (12, 728))
+        scr.blit(font.render("%2.0f pictures/s (estimated)     H scroll %s     T turn: %s     [ ] darks %+d     - = brightness %.2f     E eyes %s     R reset"
+                             % (fps, "on" if slide else "off", ("tap + snap", "snap", "tap + glide")[soft], -dark, bright, "x%.1f" % (w.st.expo / 256) if eyes else "off"), True, (230, 230, 230)), (12, 728))
         shown = w.t
         ahead = w.t - (time.perf_counter() - t0)
         if ahead > 0:
