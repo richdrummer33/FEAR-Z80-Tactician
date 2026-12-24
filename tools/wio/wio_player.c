@@ -582,7 +582,7 @@ static void draw(void)
 #define FRICTION 3.445f                  /* a second: Doom keeps 0.90625 of the speed each 1/35 s */
 #define STOP_SPEED 3.0f
 #define RUN 2.0f                        /* times the walk, as in Doom */
-#define SPIN_UP 40.0f                   /* a second: how fast a turn gathers speed. It stops dead: coasting made the player queasy */
+#define SPIN_UP 0.0f                    /* a second: how fast a turn gathers speed, and stops. 0: at once. Easing felt sloshy */
 #define SPIN_DOWN 0.0f
 #define STEP_EASE 10.0f
 
@@ -602,10 +602,10 @@ static void steer(void)
     float turn = (float)(!!(b & BTN_RIGHT) - !!(b & BTN_LEFT)), dt = (float)(now - g.turn_us) * 1e-6f;
     g.turn_us = now;
     if (dt > 0.1f) dt = 0.1f;
-    /* Doom turns at full speed or not at all. At 19 pictures a second that jerks, so ease */
+    /* like Doom, at full speed or not at all, unless wio_ease() says otherwise */
     float aim = turn * g.turn, k0 = (turn != 0 ? g.spin_up : g.spin_down) * dt, was = g.spin;
     g.spin += (aim - g.spin) * (k0 / (1 + k0));
-    if (turn == 0 && g.spin_down == 0) g.spin = was = 0;
+    if ((turn != 0 ? g.spin_up : g.spin_down) == 0) g.spin = was = aim;
     if (turn == 0 && fabsf(g.spin) < 500) g.spin = 0;       /* under 3 degrees a second */
     g.turning = turn != 0 ? (int)turn : (g.spin > 0) - (g.spin < 0);
     g.yawf += (was + g.spin) * 0.5f * dt;

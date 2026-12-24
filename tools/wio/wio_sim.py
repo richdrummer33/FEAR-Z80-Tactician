@@ -415,7 +415,7 @@ def play(room):
     import pygame as pg
     pg.init()
     scr = pg.display.set_mode((960, 760))
-    pg.display.set_caption("Pretend Wio Terminal: arrows walk and turn, A/D strafe, Shift sprints, Esc quits.  Light: [ ] darks, - = brightness, E eyes, R reset.  H scroll, T coast")
+    pg.display.set_caption("Pretend Wio Terminal: arrows walk and turn, A/D strafe, Shift sprints, Esc quits.  Light: [ ] darks, - = brightness, E eyes, R reset.  H scroll, T easing")
     font = pg.font.SysFont("arial", 17)
     w, t0 = Wio(room, lcd=25e6, sd=2.1e6, lat=0.8e-3, walk=200), time.perf_counter()
     keys = {pg.K_UP: UP, pg.K_w: UP, pg.K_DOWN: DOWN, pg.K_s: DOWN, pg.K_LEFT: LEFT, pg.K_RIGHT: RIGHT,
@@ -439,7 +439,7 @@ def play(room):
                 eyes ^= e.key == pg.K_e
                 if e.key == pg.K_t:
                     soft ^= 1
-                    w.d.wio_ease(*((10, 20) if soft else (40, 0)))
+                    w.d.wio_ease(*((10, 20) if soft else (0, 0)))
                 if e.key == pg.K_h:
                     slide ^= 1
                     w.d.wio_slide(slide)
@@ -454,7 +454,7 @@ def play(room):
             fps, mark, n0 = (w.st.frames - n0) / (w.t - mark), w.t, w.st.frames
         scr.blit(pg.transform.scale(pg.surfarray.make_surface(w.rgb().swapaxes(0, 1)), (960, 720)), (0, 0))
         scr.fill((18, 18, 20), (0, 720, 960, 40))
-        scr.blit(font.render("%2.0f pictures/s (estimated)     H scroll %s     T coast %s     [ ] darks %+d     - = brightness %.2f     E eyes %s     R reset"
+        scr.blit(font.render("%2.0f pictures/s (estimated)     H scroll %s     T easing %s     [ ] darks %+d     - = brightness %.2f     E eyes %s     R reset"
                              % (fps, "on" if slide else "off", "on" if soft else "off", -dark, bright, "x%.1f" % (w.st.expo / 256) if eyes else "off"), True, (230, 230, 230)), (12, 728))
         shown = w.t
         ahead = w.t - (time.perf_counter() - t0)

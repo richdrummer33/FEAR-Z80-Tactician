@@ -170,7 +170,7 @@ the pictures, so the player is unchanged.
 
 ### Turning and sprint
 
-Turns reach full speed almost at once and stop dead (`SPIN_UP`, `SPIN_DOWN`), like Doom's. Easing out (T in the play
+Turns start at full speed and stop dead (`SPIN_UP`, `SPIN_DOWN`), like Doom's. Easing out (T in the play
 window) coasted 8 to 11 degrees and felt sloshy, to the point of motion sickness. Holding B (Shift on the PC) doubles the walk, as in Doom: the route in 18 s in place of 27, at
 the same 18.6 pictures a second (PC simulation). The stick's press is the one input still free.
 
