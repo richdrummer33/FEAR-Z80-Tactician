@@ -403,7 +403,7 @@ def play(room):
     scr = pg.display.set_mode((960, 760))
     pg.display.set_caption("Pretend Wio Terminal: arrows walk and turn, A/D strafe, Esc quits")
     font = pg.font.SysFont("arial", 20)
-    w, t0 = Wio(room), time.perf_counter()
+    w, t0 = Wio(room, lcd=25e6, sd=2.1e6, lat=0.8e-3, walk=200), time.perf_counter()
     keys = {pg.K_UP: UP, pg.K_w: UP, pg.K_DOWN: DOWN, pg.K_s: DOWN, pg.K_LEFT: LEFT, pg.K_RIGHT: RIGHT,
             pg.K_a: A, pg.K_d: B}
     limit = float(os.environ.get("WIO_PLAY_SECONDS", 0))

@@ -148,6 +148,10 @@ the pictures, so the player is unchanged.
   18.8 and 18.6 pictures a second at 25 MHz (PC simulation).
 - Lamps are always on. The map's floor lamps (things, not surfaces) give no light yet. The whole
   route needs a light map for each of its eight sun positions, so `--level` refuses `--bounce`.
+- A lamp's strength is set per panel (`LAMPS`), not worked out from its texels: TLITE6_5 is a few
+  red dots, yet the map sets the floor below it to full brightness. Pot lights aim down (`FOCUS`).
+- `play.bat` opens the start room, the hallway and the second room lit this way, if they are baked
+  (6,157 spots, 927 MB, about 8 minutes); `play.bat route` the whole route with the flat light.
 
 ### Eyes that adjust
 

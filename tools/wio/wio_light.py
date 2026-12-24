@@ -23,8 +23,12 @@ SUN = 1.5                       # linear light of the baker's sun, for each unit
 SKY = (1.10, 1.25, 1.50)        # linear light of an open sky
 LEAST = 0.012                   # light everywhere, so nothing is quite black
 BOOST = 2.2                     # surfaces reflect this much more than their texture says
-# lamps by material: how bright the lit texels are (TLITE6_x ceilings, LITE3 walls)
-LAMPS = {53: 14.0, 54: 14.0, 55: 14.0, 56: 14.0, 20: 5.0}
+# lamps by material: the light a whole panel gives off, averaged over it. Not worked out from
+# the texels: TLITE6_5 is a few red dots, yet the map sets the floor below it to full brightness
+LAMPS = {53: (1.45, 1.27, 1.10), 54: (1.45, 1.27, 1.10),        # TLITE6_1, TLITE6_4: a white diamond
+         55: (3.60, 2.60, 1.95), 56: (3.60, 2.60, 1.95),        # TLITE6_5, TLITE6_6: dots
+         20: (5.0, 5.0, 5.0), 36: (3.0, 3.0, 3.0)}              # light walls
+FOCUS = {55: 2.0, 56: 2.0}      # pot lights: this power of the cosine more light straight ahead
 INSET = 0.75                    # units
 LIT = 0.5                       # a lamp's texel is lit above this brightness
 
@@ -141,7 +145,9 @@ def gather(T, to, frm, rays, batch=1 << 22):
         face = ((T.N[tri] * d).sum(1) > 0).long()
         u, v = tuv[:, 1], tuv[:, 2]
         E = frm.at(tri, u, v, face) + sun_at(T, tri, u, v, face)[:, None] * T.suncol * SUN
-        c = T.albedo[m] * E + T.glow[m]
+        f = T.focus[m]
+        beam = (T.N[tri] * d).sum(1).abs().clamp_min(1e-4) ** f * (f + 2) / 2       # as much light in all
+        c = T.albedo[m] * E + T.glow[m] * beam[:, None]
         c = torch.where((hit & ~T.msky[m])[:, None], c, sky * ((d[:, 2:] > 0) | hit[:, None]))
         out[a:b] = c.reshape(b - a, rays, 3).mean(1) + LEAST
     to.L = out
@@ -154,14 +160,16 @@ def light(T, box, sunsoft=6.0, bounces=4, texel=4.0, rays=512, exposure=2.1, mar
     T.o_sunsoft = sunsoft
     T.albedo, T.glow = torch.zeros((T.nmat, 3), device=dev), torch.zeros((T.nmat, 3), device=dev)
     T.lampk = torch.zeros(T.nmat, device=dev)
+    T.focus = torch.zeros(T.nmat, device=dev)
     for i in range(T.nmat):
         o, w, h = int(T.loff[i, 0]), int(T.lw[i, 0]), int(T.lh[i, 0])
         px = T.atlas[o:o + w * h]
         lin = px ** GAMMA
         T.albedo[i] = (lin.mean(0) * BOOST).clamp_max(0.85)
         if i in LAMPS:
-            T.lampk[i] = LAMPS[i]
-            T.glow[i] = (lin * (px.mean(1) > LIT)[:, None]).mean(0) * LAMPS[i]
+            T.lampk[i] = 1
+            T.focus[i] = FOCUS.get(i, 0)
+            T.glow[i] = torch.tensor(LAMPS[i], device=dev)
     coarse = Grid(T, 24.0)
     for k in range(bounces):
         gather(T, coarse, coarse, 256)
@@ -185,7 +193,7 @@ def lit(T, tri, u, v, face, sun, m, px):
     E = torch.where(near[:, None], T.lmap.at(tri, u, v, face), T.lfar.at(tri, u, v, face))
     sun = torch.where(near, T.lmap.at(tri, u, v, face, T.lmap.sun)[:, 0] * T.msun[m], sun)
     L = ((E + sun[:, None] * T.suncol * SUN) * T.lexp).clamp_min(0) ** (1 / GAMMA)
-    lamp = (T.lampk[m] > 0) & (px.mean(1) > LIT)
+    lamp = (T.lampk[m] > 0) & (px.amax(1) > LIT)
     return torch.where(lamp[:, None], L.clamp_min(1.3), L)
 
 
