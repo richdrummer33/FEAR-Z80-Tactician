@@ -425,9 +425,9 @@ def play(room):
     dark, bright, eyes, slide, soft = 0, 1.0, 1, 1, 0
 
     def look():
-        """60 times a second, also halfway through a picture as on the real panel: keys in, screen out."""
+        """At every scan of the panel, 100 a second, also halfway through a picture as on the real panel: keys in, screen out."""
         nonlocal t0, fps, mark, n0, shown, over, dark, bright, eyes, slide, soft
-        if w.t - shown < 1 / 61:
+        if w.t - shown < 0.0095:
             return
         for e in pg.event.get():
             if e.type == pg.QUIT or e.type == pg.KEYDOWN and e.key == pg.K_ESCAPE:
