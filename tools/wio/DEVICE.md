@@ -18,13 +18,14 @@ All but the check derive from the Doom WAD: never commit or publish them.
 ## The code, in `device/`
 
 `wio_player.c` is the same file the PC and the emulator run. It reaches hardware only
-through the six functions of `wio_hal.h`, which `wio_board.c` provides:
+through the seven functions of `wio_hal.h`, which `wio_board.c` provides:
 
 | Function | On the Wio |
 |---|---|
 | `hal_us` | the CPU's cycle counter over 120 |
 | `hal_buttons` | read ports C and D, flip (pressed = 0) |
 | `hal_lcd_start`, `hal_lcd_done` | set a window, then one DMA transfer of 3,840 bytes |
+| `hal_lcd_scroll` | the display's scroll register, command 37 |
 | `hal_sd_start`, `hal_sd_done` | read command, then it runs by itself: a 20 us tick looks for each block's start token, DMA moves the block, its interrupt goes on to the next |
 
 `wio_main.c` has start-up, the loader and the check. `samd51.h` has the register
@@ -131,7 +132,7 @@ right. The player steps left with the left one and right with the right one.
 
 ## Upload
 
-1. Format a card of 32 GB or less as FAT32 and copy `WIO.BIN` onto it before anything else.
+1. Format a card as FAT32 (Seeed says 16 GB at most) and copy `WIO.BIN` onto it before anything else.
    Put it in the Wio.
 2. Slide the power switch down twice, quickly. The Wio shows up as a USB drive named
    Arduino. Copy `wio_check.uf2` onto it; it restarts into the program.
@@ -139,6 +140,8 @@ right. The player steps left with the left one and right with the right one.
    square. The card's speed shows in green, or a fault in red. Pressing the stick steps
    the display clock through 25, 50 and 16.7 MHz; torn or speckled bars mean too fast.
 4. The same way, `wio_player.uf2`, then `wio_fast.uf2` if 50 MHz looked clean.
+
+In the player, pressing the stick turns the smooth scrolling off and on.
 
 The bootloader stays, so a bad program is replaced the same way. If the screen stays
 dark, the fault is in start-up or the display code. A message on screen names the rest.
