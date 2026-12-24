@@ -1,0 +1,271 @@
+"""Run the Wio Terminal player on this PC, against a pretend Wio.
+
+    python wio_sim.py test   ROOM   check the picture, then walk under several hardware guesses
+    python wio_sim.py record ROOM   the walk as an mp4, beside the Game Gear bake
+    python wio_sim.py play   ROOM   a window you can walk in (arrows, A/D strafe)
+
+ROOM is a folder with sd.bin and flash.bin (wio_bake.py, then wio_pack.py).
+Speeds come from bus rates and estimated CPU cycles. Nothing here was timed on
+a real Wio.
+"""
+import ctypes as C
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+UP, DOWN, LEFT, RIGHT, A, B = 1, 2, 4, 8, 16, 32
+RAM = 192 * 1024
+
+
+class Stats(C.Structure):
+    _fields_ = [(n, C.c_uint32) for n in ("frames", "new_spots", "held", "tiles", "sd_bytes", "errors",
+                                          "cyc_draw", "cyc_unpack")] + \
+               [("x", C.c_int32), ("y", C.c_int32), ("yaw", C.c_uint16), ("shown_yaw", C.c_uint16),
+                ("want_spot", C.c_int32), ("shown_spot", C.c_int32)]
+
+
+def build():
+    out = os.path.join(tempfile.mkdtemp(prefix="wio_"), "wio.dll")
+    subprocess.check_call(["gcc", "-shared", "-O2", "-std=c99", "-Wall", "-Wextra", "-DWIO_HOST", "-static-libgcc",
+                           "-o", out, os.path.join(HERE, "wio_player.c"), os.path.join(HERE, "host_hal.c"), "-lm"])
+    return out
+
+
+DLL = None
+
+
+class Wio:
+    def __init__(self, room, lcd=60e6, sd=2e6, lat=1e-3, cpu=120e6, walk=120, turn=150, stall=(0, 0), sdimg=None):
+        global DLL
+        DLL = DLL or build()
+        self.d = d = C.CDLL(DLL)
+        self.J = J = json.load(open(os.path.join(room, "spots.json")))
+        self.flash = np.fromfile(os.path.join(room, "flash.bin"), np.uint8)
+        self.sd = np.memmap(os.path.join(room, "sd.bin"), np.uint8, "r") if sdimg is None else sdimg
+        d.host_config.argtypes = [C.c_void_p, C.c_uint32] + [C.c_double] * 4 + [C.c_uint32, C.c_double]
+        d.wio_init.argtypes = [C.c_void_p, C.c_float, C.c_float, C.c_uint16, C.c_float, C.c_float]
+        for f in ("host_time", "host_lcd_busy", "host_sd_busy"):
+            getattr(d, f).restype = C.c_double
+        d.wio_stats.restype = C.POINTER(Stats)
+        d.host_fb.restype = C.POINTER(C.c_uint16)
+        d.host_config(self.sd.ctypes.data, len(self.sd) // 512, cpu, lcd, sd, lat, stall[0], stall[1])
+        x, y, yaw = J["start"]
+        self.rc = d.wio_init(self.flash.ctypes.data, x - J["x0"], y - J["y0"], int(yaw / 360 * 65536), walk, turn)
+        self.st = d.wio_stats().contents
+        self.fb = np.ctypeslib.as_array(d.host_fb(), (240, 320))
+        self.t0 = d.host_time()
+
+    @property
+    def t(self):
+        return self.d.host_time() - self.t0
+
+    def frame(self, buttons):
+        self.d.host_buttons(buttons)
+        self.d.wio_frame()
+
+    def rgb(self):
+        v = self.fb
+        return np.stack([(v >> 11) * 255 // 31, (v >> 5 & 63) * 255 // 63, (v & 31) * 255 // 31], -1).astype(np.uint8)
+
+
+# a little tour: seconds, buttons
+TOUR = [(0.5, 0), (1.0, UP), (0.6, LEFT), (0.8, UP), (1.2, RIGHT), (0.7, UP), (1.2, UP | LEFT),
+        (0.8, B), (1.2, RIGHT), (0.8, DOWN), (0.8, UP | RIGHT), (0.6, 0)]
+
+
+def tour(w, each=None, plan=TOUR):
+    end = 0
+    for dt, b in plan:
+        end += dt
+        while w.t < end:
+            w.frame(b)
+            if each:
+                each(w, b)
+
+
+def expected(w, P):
+    """The view worked out separately in numpy from the baked panorama, unpalettised."""
+    R = 1024 / (2 * np.pi)
+    a = np.arctan((np.arange(320) + 0.5 - 160) / R)
+    c = ((w.st.shown_yaw + np.floor(a * 65536 / (2 * np.pi) + 0.5)).astype(int) % 65536) // 64
+    r = np.clip(120 + (np.arange(240)[:, None] + 0.5 - 120) * np.cos(a), 0, 239.99).astype(int)
+    return P[w.st.shown_spot][r, c[None]]
+
+
+CASES = {
+    "expected: LCD 60 MHz, card 2 MB/s": {},
+    "slow LCD: 24 MHz": dict(lcd=24e6),
+    "slow card: 1 MB/s, 2 ms a jump": dict(sd=1e6, lat=2e-3),
+    "card hiccups: 1 read in 100 takes +60 ms": dict(stall=(100, 0.06)),
+    "Doom's own walking speed (291 units/s)": dict(walk=291),
+    "everything slow at once": dict(lcd=24e6, sd=1e6, lat=2e-3, walk=291),
+}
+
+
+def measure(room, kw):
+    w = Wio(room, **kw)
+    assert w.rc == 0, w.rc
+    ticks, moving, held, last = [], [0.0], [0.0], [w.t, w.st.frames, 0]
+    off = []
+
+    def each(w, b):
+        if w.st.frames != last[1]:
+            ticks.append(w.t - last[0])
+        if b & (UP | DOWN | A | B):
+            moving[0] += w.t - last[0]
+        if w.st.held != last[2]:
+            held[0] += w.t - last[0]
+        sx, sy, _ = w.J["spots"][w.st.shown_spot]     # how far you are from where the picture was baked
+        off.append((np.hypot(w.J["x0"] + w.st.x / 65536 - sx, w.J["y0"] + w.st.y / 65536 - sy), w.t - last[0]))
+        last[:] = [w.t, w.st.frames, w.st.held]
+    tour(w, each)
+    s, t = w.st, w.t
+    assert w.d.host_bad() == 0 and s.errors == 0
+    ms = np.array(ticks) * 1000
+    # frames are only drawn when something changed, so rate = 1 / frame time
+    return {"fps while drawing": 1000 / ms.mean(), "slowest frame ms": ms.max(),
+            "new spots/s walking": s.new_spots / moving[0], "turn waits ms in all": 1000 * held[0],
+            "picture off by units": float(np.average([u for u, _ in off], weights=[t for _, t in off])), "worst": max(off)[0], "card KB/s": s.sd_bytes / t / 1000,
+            "card busy %": 100 * w.d.host_sd_busy() / w.d.host_time(),
+            "LCD busy %": 100 * w.d.host_lcd_busy() / w.d.host_time(),
+            "CPU est. %": 100 * (s.cyc_draw + s.cyc_unpack) / 120e6 / t}
+
+
+def test(room):
+    w = Wio(room)
+    n = w.d.wio_ram_bytes()
+    print("RAM: player %.1f KiB of 192, %.1f KiB left for stack, sound, monsters" % (n / 1024, (RAM - n) / 1024))
+    assert n < RAM - 16384
+    P = np.load(os.path.join(room, "pano.npy"), mmap_mode="r")
+    psnr, seen, last = [], set(), [0]
+
+    def each(w, b):
+        k = w.st.frames
+        if k != last[0] and k % 9 == 0:
+            e = np.mean((w.rgb().astype(float) - expected(w, P)) ** 2)
+            psnr.append(10 * np.log10(255 ** 2 / e))
+        last[0] = k
+        seen.add(w.st.shown_spot)
+    tour(w, each)
+    print("picture vs the bake: %d frames checked, PSNR %.1f dB worst, %.1f mean; %d spots visited"
+          % (len(psnr), min(psnr), np.mean(psnr), len(seen)))
+    assert min(psnr) > 34
+    # a rotten card: garbage must be counted, not crash or overrun
+    rot = np.array(w.sd)
+    rng = np.random.default_rng(0)
+    rot[rng.integers(0, len(rot), len(rot) // 400)] ^= 0xFF
+    w = Wio(room, sdimg=rot)
+    print("corrupted card: init returned %d, %d bad tiles caught, no crash" % (w.rc, w.st.errors))
+    if w.rc == 0:
+        tour(w)
+    rows = {k: measure(room, kw) for k, kw in CASES.items()}
+    for k, r in rows.items():
+        print("\n" + k)
+        print("   " + "  ".join("%s %.*f" % (a, 0 if float(b).is_integer() else 1, b) for a, b in r.items()))
+    json.dump(rows, open(os.path.join(room, "results.json"), "w"), indent=1)
+
+
+class GameGear:
+    """The existing Game Gear bake's picture for the same place (its tiles, not its timing)."""
+
+    def __init__(self, bake="G:/Git/FEAR-Z80-Tactician-npc/build/meshbake/route12_rtx_shadow2"):
+        j = lambda f: os.path.join(bake, f)
+        self.nodes = np.loadtxt(j("nodes.txt"))[:, 1:3]
+        self.pal = np.array(json.load(open(j("palettes.json")))["rgb15"], np.uint8)
+        self.vocab = np.load(j("vocab.npy"))
+        self.L = np.load(j("layouts.npy"), mmap_mode="r"), np.load(j("layouts_b.npy"), mmap_mode="r")
+
+    def view(self, x, y, yaw, phase):
+        n = int(np.argmin(((self.nodes - [x, y]) ** 2).sum(1)))
+        h = int(round(yaw / 65536 * 64)) % 64
+        ws = self.L[phase][n * 64 + h].astype(int)
+        t = self.pal[(ws >> 11 & 1)[:, None], self.vocab[ws & 511][:, 1:]].reshape(360, 8, 8, 3)
+        fx, fy = ws >> 9 & 1 == 1, ws >> 10 & 1 == 1
+        t[fx] = t[fx][:, :, ::-1]
+        t[fy] = t[fy][:, ::-1]
+        return (t.reshape(18, 20, 8, 8, 3).transpose(0, 2, 1, 3, 4).reshape(144, 160, 3) * 17).astype(np.uint8)
+
+
+def record(room, fps=60):
+    from PIL import Image, ImageDraw, ImageFont
+    w, gg = Wio(room), GameGear()
+    font = ImageFont.truetype("arial.ttf", 26)
+    out = os.path.join(room, "wio_vs_gamegear.mp4")
+    W, H = 1760, 776
+    ff = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s",
+                           "%dx%d" % (W, H), "-r", str(fps), "-i", "-", "-c:v", "libx264", "-crf", "17",
+                           "-pix_fmt", "yuv420p", "-movflags", "+faststart", out], stdin=subprocess.PIPE)
+    base = Image.new("RGB", (W, H), (18, 18, 20))
+    d = ImageDraw.Draw(base)
+    d.text((12, 12), "Game Gear bake: 160 x 144, 8 x 8 tiles (its pictures, not its speed)", font=font, fill="white")
+    d.text((812, 12), "Simulated Wio Terminal: 320 x 240, speed estimated from the wires", font=font, fill="white")
+    base = np.array(base)
+    k = [0]
+    stills = {}
+
+    def each(w, b):
+        if w.t * fps < k[0]:
+            return
+        J = w.J
+        at = J["x0"] + w.st.x / 65536, J["y0"] + w.st.y / 65536, w.st.yaw
+        # the Game Gear flickers between two pictures; the eye sees about their average
+        g = ((gg.view(*at, 0).astype(np.uint16) + gg.view(*at, 1)) // 2).astype(np.uint8)
+        im = base.copy()
+        im[56:776, 0:800] = g.repeat(5, 0).repeat(5, 1)
+        im[56:776, 800:1760] = w.rgb().repeat(3, 0).repeat(3, 1)
+        while k[0] <= w.t * fps:
+            ff.stdin.write(im.tobytes())
+            if k[0] in (30, 250, 420, 560):
+                stills[k[0]] = im
+            k[0] += 1
+    tour(w, each)
+    ff.stdin.close()
+    assert ff.wait() == 0
+    for n, im in stills.items():
+        Image.fromarray(im).save(os.path.join(room, "still_%03d.png" % n))
+    print(out, "%d video frames, %d pictures drawn" % (k[0], w.st.frames))
+
+
+def play(room):
+    import pygame as pg
+    pg.init()
+    scr = pg.display.set_mode((960, 760))
+    pg.display.set_caption("Pretend Wio Terminal: arrows walk and turn, A/D strafe, Esc quits")
+    font = pg.font.SysFont("arial", 20)
+    w, t0 = Wio(room), time.perf_counter()
+    keys = {pg.K_UP: UP, pg.K_w: UP, pg.K_DOWN: DOWN, pg.K_s: DOWN, pg.K_LEFT: LEFT, pg.K_RIGHT: RIGHT,
+            pg.K_a: A, pg.K_d: B}
+    limit = float(os.environ.get("WIO_PLAY_SECONDS", 0))
+    fps, mark, n0 = 0, 0, 0
+    while not (limit and w.t > limit):
+        for e in pg.event.get():
+            if e.type == pg.QUIT or e.type == pg.KEYDOWN and e.key == pg.K_ESCAPE:
+                return
+        p = pg.key.get_pressed()
+        b = 0
+        for q, v in keys.items():
+            b |= v if p[q] else 0
+        now = time.perf_counter() - t0
+        if now - w.t > 0.25:                     # the window was dragged: don't race to catch up
+            t0 += now - w.t
+            now = w.t
+        while w.t < now:                         # run the pretend Wio up to the present
+            w.frame(b)
+        if w.t - mark > 0.5:
+            fps, mark, n0 = (w.st.frames - n0) / (w.t - mark), w.t, w.st.frames
+        scr.blit(pg.transform.scale(pg.surfarray.make_surface(w.rgb().swapaxes(0, 1)), (960, 720)), (0, 0))
+        scr.fill((18, 18, 20), (0, 720, 960, 40))
+        scr.blit(font.render("%2.0f pictures/s (estimated for a Wio)   %d spots so far   card read %.1f MB"
+                             % (fps, w.st.new_spots, w.st.sd_bytes / 1e6), True, (230, 230, 230)), (12, 728))
+        pg.display.flip()
+        time.sleep(0.002)
+
+
+if __name__ == "__main__":
+    {"test": test, "record": record, "play": play}[sys.argv[1]](sys.argv[2])
