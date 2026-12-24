@@ -20,19 +20,26 @@ def cut(e,cx,cy,ux,uy,half=3.0):
                 o=sorted((x-cx)*ux+(y-cy)*uy for x,y in s.coords);out.append((o[0],o[-1],net[e][i]))
     return out
 def init(d):
-    global L,net,T
+    global L,net,T,WIDE
     L,net,_=pickle.load(open(os.path.join(d,'nets.pkl'),'rb'));T={e:STRtree(L[e][0]) for e in('GL3','GBL')}
-def job(a):
+    a={}
+    for e in L:
+        for g,n in zip(L[e][0],net[e]): a[n]=a.get(n,0)+g.area
+    WIDE={n for n in a if a[n]>60}     # mm2: ground and supplies, by size
+def job(a,full=False):
+    """One slice: line, distance along it, stackup. Conductors: 1 this line, 3 ground or supply on the bottom,
+    4 the same on the line's own layer, 10 up the other display lines, 20 up any other signal."""
     name,s,n=a;me,pts=PATH[name];l=LineString(pts)
     p=l.interpolate(s);q0=l.interpolate(max(0,s-.01));q1=l.interpolate(min(l.length,s+.01))
     d=math.hypot(q1.x-q0.x,q1.y-q0.y);nx,ny=-(q1.y-q0.y)/d,(q1.x-q0.x)/d
     h34,h23,t,er,etch=STACK[n]
-    ids={me:1};code=lambda k:1 if k==me else 10+list(SIG).index(k) if k in SIG else 0
-    c3=[(a-etch/2,b+etch/2,code(k)) for a,b,k in cut('GL3',p.x,p.y,nx,ny)];c4=[(a,b,0 if code(k)!=1 else 1) for a,b,k in cut('GBL',p.x,p.y,nx,ny)]
-    # only the strip under test at the centre is ours
+    other={}
+    code=lambda k,w=4:1 if k==me else 10+list(SIG).index(k) if k in SIG else w if k in WIDE else other.setdefault(k,20+len(other))
+    c3=[(a-etch/2,b+etch/2,code(k)) for a,b,k in cut('GL3',p.x,p.y,nx,ny)];c4=[(a,b,code(k,3)) for a,b,k in cut('GBL',p.x,p.y,nx,ny)]
+    if full: return (p.x,p.y,nx,ny),section(c3,c4,h34,h23,t,er,.089,full=True)
     q,a=section(c3,c4,h34,h23,t,er,.089)
     under=any(a<0<b for a,b,_ in c4)
-    return name,n,s,q[1]*E0,a[1]*E0,{list(SIG)[k-10]:-v*E0 for k,v in q.items() if k>=10},under
+    return name,n,s,q[1]*E0,a[1]*E0,{list(SIG)[k-10]:-v*E0 for k,v in q.items() if 10<=k<20},under
 if __name__=='__main__':
     t0=time.time();jobs=[]
     for name,(me,pts) in PATH.items():
