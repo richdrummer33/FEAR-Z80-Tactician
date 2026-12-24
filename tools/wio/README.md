@@ -14,6 +14,7 @@ hardware. **No real Wio was involved.**
 | `host_hal.c` | Those functions on a simulated clock: LCD wire, card, CPU |
 | `wio_sim.py` | `test`, `record` (mp4 beside the Game Gear bake), `play` (a window) |
 | `m4_sim.py`, `qemu/` | The same player as real ARM code on an emulated Cortex-M4, cycles counted |
+| `wio_light.py`, `rtx_origins.py` | Bounced light for the bake, below |
 | `device/` | The real Wio's drivers, start-up and hardware check, and a pretend Wio to test them on: [DEVICE.md](DEVICE.md) |
 | `board/` | R, L and C of the real Wio's display lines, from Seeed's Gerbers |
 | `armcheck.sh` | Compiles the player for Cortex-M4F with clang in WSL: size and assembly |
@@ -134,6 +135,19 @@ pretend LCD and card (`qemu/m4_board.c`, not counted) run beside it.
 - Not counted: DMA slowing the CPU's RAM accesses, reads of the index in
   flash, interrupts. The drivers in `device/` are not part of this count; each start is
   charged 300 cycles and each poll 10, both guesses.
+
+### Bounced light (one-room test)
+
+`wio_bake.py ... --bounce 4` lights the bake with `wio_light.py` in place of the flat fill light:
+sun, sky and the map's lamp textures, traced with OptiX and passed on four times. All of it is in
+the pictures, so the player is unchanged.
+
+- Start room and the hallway to the lamps: 6.1 million points, 3.7 billion rays, about 15 s on an
+  RTX 3080. No surface of the map slants, so a point grid per triangle is all the light map needs.
+- Average picture level over that walk 92 before, 68 after (0-255); darkest picture 55 and 29.
+  18.8 and 18.6 pictures a second at 25 MHz (PC simulation).
+- Lamps are always on. The map's floor lamps (things, not surfaces) give no light yet. The whole
+  route needs a light map for each of its eight sun positions, so `--level` refuses `--bounce`.
 
 ### Everything at once
 

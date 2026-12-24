@@ -12,6 +12,8 @@ surfaces every column crosses (see Pano.surfaces), for the depth warp.
     --geometry      only surf.npz, for a room already baked
     --truth N       only OUT/truth.npz: N panoramas from random places between the
                     spots, what a perfect warp would show
+    --bounce 4      light traced from sun, sky and lamps and passed on 4 times
+                    (wio_light.py) in place of the flat fill light; one room only
 All of it is derived from the Doom WAD: build output only, never committed.
 """
 import argparse
@@ -34,7 +36,10 @@ ap.add_argument("--limit", type=int, default=0)
 ap.add_argument("--level", action="store_true", help="the whole route: every spot of --lattice, 12 units apart")
 ap.add_argument("--geometry", action="store_true")
 ap.add_argument("--truth", type=int, default=0)
+ap.add_argument("--bounce", type=int, default=0)
 o = ap.parse_args()
+assert not (o.bounce and o.level), "--bounce has one sun, the whole route has eight"
+here = os.path.dirname(os.path.abspath(__file__))
 os.chdir(o.baker)
 sys.path.insert(0, os.path.join(o.baker, "tools", "meshbake"))
 import torch  # noqa: E402
@@ -121,7 +126,14 @@ for j in range(ny):
         grid[j, i] = len(spots)
         spots.append((x, y, sum(zs) / len(zs)))
 print("%d spots, %g units apart" % (len(spots), s), flush=True)
+T_sunsoft = float(args[args.index("-sunsoft") + 1].split(",")[0])
 T = Pano(soup, args, R, PW, PH, 1, "cuda", c_tracer=str(rtx_bake.native_c_tracer()))
+if o.bounce:
+    sys.path.insert(0, here)
+    import rtx_origins
+    import wio_light
+    rtx_origins.patch(os.path.join(here, "..", "..", "build", "wio", "light"))
+    wio_light.light(T, (x0, y0, x1, y1), T_sunsoft, o.bounce)
 n = min(o.limit or len(spots), len(spots))
 pick = range(n) if not o.limit else [int(k) for k in np.linspace(0, len(spots) - 1, n)]
 os.makedirs(o.out, exist_ok=True)
