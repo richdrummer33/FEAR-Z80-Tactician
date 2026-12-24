@@ -82,6 +82,7 @@ says nothing about signal quality or real timing.
   curves from a sister chip scaled to this one's datasheet (`board/ibis.py`), strong drive
   gives full levels at 25 MHz and at worst 2 to 98% at 50; weak drive can fall short of
   valid levels for most of each half clock at 50, so the drivers set strong. The display's input, 10 pF, is a guess.
+- Timing at 50 MHz has 1 ns to spare on paper: the chip's data may settle 9 ns after the falling clock (datasheet 54-56).
 - No tearing signal reaches the processor on the schematic.
 
 ## microSD: SPI only
@@ -89,6 +90,9 @@ says nothing about signal quality or real timing.
 Clock PC17, data to the card PC16, data back PC18, select PC19, card present PD21,
 unit SERCOM6. Only one data line is used, so about 2 MB/s at 25 MHz on the pretend card. It is a
 separate bus from the display, so both can run at once by DMA.
+On paper 25 MHz is too fast for reads: the chip wants data 18 ns before the edge and a card may take 14, about 35 ns with
+the wires (`board/read_budget.py`), while half a clock is 20. 14.4 MHz is safe, and 25 would be if reads were sampled half a
+clock later. In practice Adafruit reads at 24 MHz on this chip. If a card gives garbage, lower SD_BAUD first.
 
 ## Buttons
 
