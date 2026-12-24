@@ -9,8 +9,8 @@ schematic, the SAM D5x and ILI9341 datasheets, Zephyr, TinyGo and LovyanGFX.
 | File | What |
 |---|---|
 | `wio_check.uf2` | hardware check: colour bars, buttons, card speed; nothing of Doom's in it |
-| `wio_player.uf2` | the player, display clock 25 MHz: at most 20 fps |
-| `wio_fast.uf2` | the same at 50 MHz: about 37 fps, if the display takes it |
+| `wio_player.uf2` | the player, display clock 25 MHz: about 18 fps in simulation |
+| `wio_fast.uf2` | the same at 50 MHz: about 32 fps, if the display takes it |
 | `WIO.BIN` | the pictures, for the card |
 
 All but the check derive from the Doom WAD: never commit or publish them.

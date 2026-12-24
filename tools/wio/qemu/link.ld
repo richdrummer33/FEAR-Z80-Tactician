@@ -18,6 +18,7 @@ SECTIONS {
     .player : ALIGN(16) {
         player_start = .;
         *wio_player.o(.text .text.* .rodata .rodata.*)
+        *m_player_*.o(.text .text.* .rodata .rodata.*)
         player_end = .;
     } > FLASH
     .text : { *(.text .text.*) *(.rodata .rodata.*) } > FLASH

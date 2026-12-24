@@ -38,6 +38,22 @@ def bash(cmd):
     return r.stdout
 
 
+def card_image(size, d):
+    """Shell lines that make a real FAT32 card image, $DISK: a partition, some other files in the way, then ours."""
+    return """P=$HOME/wio-emu/root/usr/bin; export DISK=$(mktemp -p $HOME/wio-emu XXXX.img); trap 'rm $DISK $DISK.v $DISK.f' EXIT
+        S=$(( (%d >> 20) + 200 )); [ $S -lt 600 ] && S=600
+        truncate -s ${S}M $DISK.v; /usr/sbin/mkfs.vfat -F 32 -s 8 $DISK.v >/dev/null
+        head -c 70000 /dev/urandom > $DISK; for n in a-long-file-name.txt two.bin; do $P/mtools -c mcopy -i $DISK.v $DISK ::$n; done
+        $P/mtools -c mcopy -i $DISK.v '%s/WIO.BIN' ::WIO.BIN
+        truncate -s 1M $DISK; printf '\\x00\\x20\\x21\\x00\\x0c\\xfe\\xff\\xff\\x00\\x08\\x00\\x00\\x00\\x00\\x40\\x00' | dd of=$DISK bs=1 seek=446 conv=notrunc 2>/dev/null
+        printf '\\x55\\xaa' | dd of=$DISK bs=1 seek=510 conv=notrunc 2>/dev/null; cat $DISK.v >> $DISK
+        # and a small one with no partition table, its file's second link pointing elsewhere
+        truncate -s 70M $DISK.f; /usr/sbin/mkfs.vfat -F 32 -s 2 $DISK.f >/dev/null;
+        head -c 9000 /dev/urandom > $DISK.t; $P/mtools -c mcopy -i $DISK.f $DISK.t ::WIO.BIN; rm $DISK.t
+        printf '\\x09' | dd of=$DISK.f bs=1 seek=$((32*512+16)) conv=notrunc 2>/dev/null
+        """ % (size, d)
+
+
 def main():
     room, test = sys.argv[1], "--test" in sys.argv
     D = os.path.join(room, "device")
@@ -60,20 +76,7 @@ def main():
                 bytes(12) + b"".join(struct.pack("<2I", round(s * 1000), b) for s, b in legs))
         open(os.path.join(D, "ms.txt"), "w", newline="\n").write(str(round(sum(s for s, _ in tour) * 1000)))
     d = m4_sim.wsl(D)
-    # a real FAT32 card image: a partition, some other files in the way, then ours
-    disk = """P=$HOME/wio-emu/root/usr/bin; export DISK=$(mktemp -p $HOME/wio-emu XXXX.img); trap 'rm $DISK $DISK.v $DISK.f' EXIT
-        S=$(( (%d >> 20) + 200 )); [ $S -lt 600 ] && S=600
-        truncate -s ${S}M $DISK.v; /usr/sbin/mkfs.vfat -F 32 -s 8 $DISK.v >/dev/null
-        head -c 70000 /dev/urandom > $DISK; for n in a-long-file-name.txt two.bin; do $P/mtools -c mcopy -i $DISK.v $DISK ::$n; done
-        $P/mtools -c mcopy -i $DISK.v '%s/WIO.BIN' ::WIO.BIN
-        truncate -s 1M $DISK; printf '\\x00\\x20\\x21\\x00\\x0c\\xfe\\xff\\xff\\x00\\x08\\x00\\x00\\x00\\x00\\x40\\x00' | dd of=$DISK bs=1 seek=446 conv=notrunc 2>/dev/null
-        printf '\\x55\\xaa' | dd of=$DISK bs=1 seek=510 conv=notrunc 2>/dev/null; cat $DISK.v >> $DISK
-        # and a small one with no partition table, its file's second link pointing elsewhere
-        truncate -s 70M $DISK.f; /usr/sbin/mkfs.vfat -F 32 -s 2 $DISK.f >/dev/null;
-        head -c 9000 /dev/urandom > $DISK.t; $P/mtools -c mcopy -i $DISK.f $DISK.t ::WIO.BIN; rm $DISK.t
-        printf '\\x09' | dd of=$DISK.f bs=1 seek=$((32*512+16)) conv=notrunc 2>/dev/null
-        """ % (size, d) if test else ""
-    said = bash("set -e; " + disk + "\nbash '%s' '%s' %s" % (m4_sim.wsl(os.path.join(HERE, "build.sh")), d, "run" if test else ""))
+    said = bash("set -e; " + (card_image(size, d) if test else "") + "\nbash '%s' '%s' %s" % (m4_sim.wsl(os.path.join(HERE, "build.sh")), d, "run" if test else ""))
     for n in ("player", "fast", "check"):
         b = open(os.path.join(D, n + ".bin"), "rb").read()
         assert BASE + len(b) <= 512 * 1024 and struct.unpack("<2I", b[:8])[0] == 0x20030000

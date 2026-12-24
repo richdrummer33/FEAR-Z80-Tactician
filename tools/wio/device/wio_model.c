@@ -6,11 +6,17 @@
  *
  * Semihosting command line: ms, then a letter: p player, c hardware check; then,
  * if wanted, f: the card's data has a wrong bit now and then, b: one block is always
- * wrong, e: the DMA's checksum unit works some other way than the datasheet reads.
+ * wrong, e: the DMA's checksum unit works some other way than the datasheet reads,
+ * r: walk path.bin by itself instead of tour.bin's buttons, and note every strip's time.
+ *
+ * Time: under the cycle plugin (full.sh) the program's own instructions count, on
+ * top of the hardware's; long DMA transfers then go in one piece, not byte by byte.
+ * Without the plugin only register accesses pass time.
  * Files: disk.img (FAT32 card), tour.bin (in), model.bin (out, m4.bin's layout). */
 #include "../wio_player.h"
 #include "wio_board.h"
 #include "samd51.h"
+#include <math.h>
 #include <string.h>
 
 extern uint32_t data_load, data_start, data_end, bss_start, bss_end, stack_top, stack_low;
@@ -50,8 +56,20 @@ static int file(const char *name, int mode)
 }
 static void put(int h, const void *p, uint32_t n) { uint32_t a[3] = { (uint32_t)h, (uint32_t)p, n }; host(5, a); }
 
-static uint64_t now;                    /* CPU cycles at 120 MHz; only register accesses pass time */
-static int in_irq, out;
+static uint64_t now, stolen;            /* CPU cycles at 120 MHz; those spent in interrupts */
+static int in_irq, out, strips;
+volatile uint64_t cycles;               /* the plugin's count of the program's own work; 0 without it */
+static uint64_t counted, polls;
+__attribute__((noinline)) void clock_trap(void) { __asm__ volatile("" ::: "memory"); }
+static uint32_t since(uint32_t guess)   /* the program's time since its last register access, and this one */
+{
+    clock_trap();
+    if (!cycles) return guess;
+    uint64_t d = cycles - counted;
+    counted = cycles;
+    polls++;
+    return (uint32_t)d + 6;
+}
 
 /* ---- the screen */
 static uint16_t gram[320][240] __attribute__((section(".lcd"))), up[320][240] __attribute__((section(".lcd")));
@@ -180,7 +198,7 @@ static struct { uint32_t gen[12], chan[48], ratio[2], ctrlb[2], apbd, csr, rvr, 
 static struct { uint32_t out[4], dir[4]; uint8_t pmux[4][16], cfg[4][32]; } port;
 typedef struct { uint32_t ctrla, ctrlb, baud; int full, rxc, txc, lost; uint8_t tx, rx; uint64_t t_done, t_quiet; int busy; } spi_t;
 static spi_t spi[2];                    /* SERCOM6, SERCOM7 */
-static struct { uint32_t ctrla; uint8_t flag, en; uint32_t left, src, dst, ctrl; } ch[4];
+static struct { uint32_t ctrla; uint8_t flag, en; uint32_t left, src, dst, ctrl; uint64_t whole; } ch[4];    /* whole: when a one-piece transfer ends */
 static uint32_t buttons;
 
 static uint32_t hz(int gen)
@@ -255,9 +273,46 @@ static uint8_t spi_read(int i)
     spi[i].rxc = 0;
     return spi[i].rx;
 }
+static uint8_t crc_in(int c, uint8_t v) { if (chip.crcsrc == CRC_CHANNEL + (uint32_t)c) chip.crc = crc16((uint16_t)chip.crc, v); return v; }
+/* counting cycles: a whole strip or block at once, at the time its last byte is through */
+static void one_piece(int c)
+{
+    int i = c == 2;
+    if (!cycles || c == 0) return;      /* the card's two channels go together, on the second */
+    byte_time(i);                       /* checks the set-up */
+    if (spi[i].busy || spi[i].full) bad("DMA on a busy SPI unit", (uint32_t)c);
+    if (i && (lcd.cs || !lcd.dc || lcd.cmd != 0x2C || lcd.n || lcd.pixfmt != 0x55 || lcd.madctl & 0x20
+        || ch[c].left != (uint32_t)(lcd.c1 - lcd.c0 + 1) * (uint32_t)(lcd.p1 - lcd.p0 + 1) * 2)) bad("LCD strip", ch[c].left);
+    if (!i && (!(ch[0].ctrla & 2) || ch[0].left != ch[1].left)) bad("card channels", ch[1].left);
+    ch[c].whole = now + ch[c].left * 16ull * (spi[i].baud + 1) * 120000000 / hz(chip.chan[36 + i] & 15);
+    spi[i].txc = 0;
+}
+static void piece_done(int c)
+{
+    ch[c].whole = 0;
+    if (c == 2) {
+        const uint8_t *s = (const uint8_t *)ch[2].src;
+        for (int p = lcd.p0; p <= lcd.p1; p++)
+            for (int k = lcd.c0; k <= lcd.c1; k++, s += 2)
+                gram[lcd.madctl & 0x80 ? 319 - p : p][lcd.madctl & 0x40 ? 239 - k : k] = (uint16_t)(s[0] << 8 | s[1]);
+        lcd.n = (int)ch[2].left;
+        lcd.p = lcd.p1 + 1;
+        lcd.pixels += ch[2].left / 2;
+        if (strips) { uint32_t r[2] = { (uint32_t)(now / 120), (uint32_t)lcd.p0 }; put(strips, r, sizeof r); }
+    } else {
+        for (uint32_t k = 0; k < ch[0].left; k++) ((uint8_t *)ch[0].dst)[k] = crc_in(0, card_wire(0xFF));
+        ch[0].ctrla &= ~2u;
+        ch[0].flag |= TCMPL;
+    }
+    ch[c].ctrla &= ~2u;
+    ch[c].flag |= TCMPL;
+    spi[c == 2].txc = 1;
+    spi[c == 2].t_quiet = now;
+}
 static void dma_step(int c)
 {
-    if (!(ch[c].ctrla & DMA_ENABLE)) return;
+    if (ch[c].whole) { if (now >= ch[c].whole) piece_done(c); return; }
+    if (!(ch[c].ctrla & DMA_ENABLE) || (c == 0 && ch[1].whole)) return;
     int trig = ch[c].ctrla >> 8 & 127, i = (trig - 16) >> 1, tx = trig & 1;
     if (tx ? spi[i].full : !spi[i].rxc) return;
     uint8_t v = tx ? *(uint8_t *)ch[c].src : 0;
@@ -267,13 +322,16 @@ static void dma_step(int c)
     if (ch[c].ctrl & DESC_DSTINC) ch[c].dst++;
     if (!--ch[c].left) { ch[c].ctrla &= ~2u; ch[c].flag |= TCMPL; }
 }
-static int moving(void) { return spi[0].busy || spi[0].full || spi[1].busy || spi[1].full; }
 static void irqs(void)
 {
     if (in_irq) return;
     in_irq = 1;
+    uint64_t t = now, got = 0;
+    if (ch[0].flag & ch[0].en && chip.iser >> 31 & 1) got = now += 12;
+    else if ((chip.csr & 7) == 7 && now >= chip.t_tick) got = now += 12;
     if (ch[0].flag & ch[0].en && chip.iser >> 31 & 1) DMAC_0_Handler();
     if ((chip.csr & 7) == 7 && now >= chip.t_tick) { chip.t_tick = now + chip.rvr + 1; SysTick_Handler(); }
+    if (got) { if (cycles) now += since(0) + 10; stolen += now - t; }     /* in, out, and what it did after its last register */
     in_irq = 0;
 }
 static uint32_t frames;
@@ -286,18 +344,21 @@ static void pass(uint32_t cycles)
     do {
         uint64_t next = end;            /* go on to whatever happens first */
         for (int i = 0; i < 2; i++) if (spi[i].busy && spi[i].t_done < next) next = spi[i].t_done;
+        for (int c = 1; c < 3; c++) if (ch[c].whole && ch[c].whole < next) next = ch[c].whole;
+        if (chip.csr & 1 && !in_irq && chip.t_tick > now && chip.t_tick < next) next = chip.t_tick;
         if (next > now) now = next;
         for (int i = 0; i < 2; i++) spi_step(i);
         for (int c = 0; c < 4; c++) dma_step(c);
+        uint64_t was = stolen;
         irqs();
+        end += stolen - was;            /* the program waited meanwhile */
         for (int i = 0; i < 2; i++) spi_step(i);
-    } while (now < end && moving());
-    if (now < end) now = end;
+    } while (now < end);
 }
 
 uint32_t model_read(uint32_t a, int bytes)
 {
-    pass(a == DWT_CYCCNT ? 60 : 6);
+    pass(since(a == DWT_CYCCNT ? 60 : 6));
     watch();
     if (a >= 0x41008000 && a < 0x41008200) {
         int g = (a >> 7) & 3, o = a & 127;
@@ -335,7 +396,7 @@ uint32_t model_read(uint32_t a, int bytes)
 
 void model_write(uint32_t a, uint32_t v, int bytes)
 {
-    pass(4);
+    pass(since(4));
     if (a >= 0x41008000 && a < 0x41008200) {
         int g = (a >> 7) & 3, o = a & 127;
         if (o == DIRSET) { port.dir[g] |= v; }
@@ -391,6 +452,7 @@ void model_write(uint32_t a, uint32_t v, int bytes)
                 int trig = v >> 8 & 127;
                 uint32_t reg = trig & 1 ? ch[c].dst : ch[c].src, i = (uint32_t)(trig - 16) >> 1;
                 if (trig < 0x10 || trig > 0x13 || reg != (i ? SERCOM7 : SERCOM6) + S_DATA) bad("DMA trigger", v);
+                one_piece(c);
             }
             return;
         }
@@ -431,6 +493,23 @@ static uint32_t pins(uint32_t b)
     for (int i = 0; i < 8; i++) if (b >> i & 1) v |= 1u << p[i];
     return v;
 }
+/* the route by itself, as wio_sim.py's route() does it */
+static struct { float x, y; } road[2000] __attribute__((section(".lcd")));
+static int road_n, road_at;
+static uint32_t steer(void)
+{
+    const wio_stats_t *s = wio_stats();
+    float x = (float)s->x / 65536, y = (float)s->y / 65536, best = 1e9f;
+    int near = road_at;
+    for (int i = road_at; i < road_at + 30 && i < road_n; i++) {
+        float dx = road[i].x - x, dy = road[i].y - y, d = dx * dx + dy * dy;
+        if (d < best) { best = d; near = i; }
+    }
+    road_at = near;
+    int t = road_at + 6 < road_n ? road_at + 6 : road_n - 1;
+    int turn = (int16_t)(uint16_t)((int)(atan2f(y - road[t].y, road[t].x - x) * 10430.378f) - s->yaw);
+    return (turn < 7282 && turn > -7282 ? BTN_UP : 0u) | (turn > 910 ? BTN_RIGHT : turn < -910 ? BTN_LEFT : 0u);
+}
 static void watch(void)
 {
     if (in_irq) return;
@@ -442,15 +521,21 @@ static void watch(void)
     }
     uint32_t ms = (uint32_t)((now - t_start) / 120000), end = 0, b = 0;
     for (int i = 0; i < legs; i++) if (ms < (end += tour[i].ms)) { b = tour[i].bits; break; }
+    static uint32_t last_ms = ~0u, steered;
+    if (road_n && ms != last_ms) { last_ms = ms; steered = steer(); if (road_at >= road_n - 2) t_end = 0; }
+    if (road_n) b = steered;
     buttons = pins(b);
     const wio_stats_t *s = wio_stats();
+    static uint32_t p_ms;
+    if (road_n && ms - p_ms > 60000) bad("stuck near path point", (uint32_t)road_at);
+    if (road_n) { static int p_at; if (p_at != road_at) { p_at = road_at; p_ms = ms; } }
     int idle = !spi[1].busy && !spi[1].full && !(ch[2].ctrla & 2);
     static uint32_t r[15], waiting;
     if (player && s->frames != frames) {        /* its last strip is on the wire: note what was drawn */
         frames = s->frames;
         waiting = 1;
         uint32_t now_r[15] = { ms * 1000, 0, frames, 1, (uint32_t)s->x, (uint32_t)s->y, (uint32_t)s->z, s->yaw, s->shown_yaw,
-            (uint32_t)s->shown_spot, frames % 3 == 0, s->new_spots, s->tiles, s->errors, b };
+            (uint32_t)s->shown_spot, road_n || frames % 3 == 0, s->new_spots, s->tiles, s->errors, b };
         memcpy(r, now_r, sizeof r);
     }
     if (waiting && idle) {
@@ -459,7 +544,7 @@ static void watch(void)
         if (r[10]) put(out, seen(), sizeof up);
     }
     if (now - t_start > t_end) {
-        uint32_t e[14] = { 0xFFFFFFFF, ms * 1000, card.reads, card.bent, sd_rereads(), 0, 0, s->sd_bytes, 0, wio_ram_bytes(), (uint32_t)(t_start / 120), 0, s->held, s->tiles };
+        uint32_t e[14] = { 0xFFFFFFFF, ms * 1000, card.reads, card.bent, sd_rereads(), 0, 0, s->sd_bytes, 0, wio_ram_bytes(), (uint32_t)(t_start / 120), (uint32_t)(stolen / 120), s->held, s->tiles };
         for (uint32_t *q = &stack_low; q < &stack_top; q++) if (*q != 0xC5C5C5C5u) { e[8] = (uint32_t)((&stack_top - q) * 4); break; }
         if (!player) put(out, seen(), sizeof up);
         put(out, e, sizeof e);
@@ -484,6 +569,12 @@ void reset(void)
     while (*p >= '0' && *p <= '9') ms = ms * 10 + (uint32_t)(*p++ - '0');
     player = p[1] == 'p';
     trouble = p[2];
+    if (trouble == 'r') {
+        int r = file("path.bin", 1);
+        uint32_t k[3] = { (uint32_t)r, (uint32_t)road, sizeof road };
+        road_n = (int)((sizeof road - (uint32_t)host(6, k)) / sizeof road[0]);
+        strips = file("strips.bin", 5);
+    }
     t_end = ms * 120000ull;
     float start[3];
     int f = file("tour.bin", 1);

@@ -134,3 +134,25 @@ pretend LCD and card (`qemu/m4_board.c`, not counted) run beside it.
 - Not counted: DMA slowing the CPU's RAM accesses, reads of the index in
   flash, interrupts. The drivers in `device/` are not part of this count; each start is
   charged 300 cycles and each poll 10, both guesses.
+
+### Everything at once
+
+`device/full_sim.py` joins this cycle count to the pretend screen and card of `device/`: the
+real loader, drivers, interrupts and player on one clock. It needs `device.py ROOM` first.
+
+| Whole route in one walk | display at 25 MHz | 50 MHz |
+|---|---|---|
+| Pictures a second | 18 | 32 |
+| Longest gap between two | 63 ms | 42 ms |
+| Switch-on to first picture | 3.4 s | 3.3 s |
+
+- 12 and 22 pictures compared with the PC build's: at least 99.997% of pixels equal. No card or
+  unpacking errors. In 20 separate pieces the route gives 18 and 33 pictures a second.
+- Most of the 3.4 s is the loader checking the 1.7 GB file's chain in the card's file table, one
+  sector a command.
+- Passing right by a corner, the warp breaks up into steps for a picture or two. The PC build
+  does the same.
+- `device/lcd_look.py` shows that walk as a cheap TN panel would: its colours, contrast, slow
+  crystal and scan, beside a normal monitor. The panel numbers are another maker's (see the
+  file): Seeed's panel has no public datasheet.
+
