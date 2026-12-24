@@ -28,7 +28,7 @@ RAM = 192 * 1024
 class Stats(C.Structure):
     _fields_ = [(n, C.c_uint32) for n in ("frames", "new_spots", "held", "tiles", "sd_bytes", "errors",
                                           "cyc_draw", "cyc_unpack")] + \
-               [("x", C.c_int32), ("y", C.c_int32), ("z", C.c_int32), ("yaw", C.c_uint16), ("shown_yaw", C.c_uint16),
+               [("x", C.c_int32), ("y", C.c_int32), ("z", C.c_int32), ("expo", C.c_uint32), ("yaw", C.c_uint16), ("shown_yaw", C.c_uint16),
                 ("want_spot", C.c_int32), ("shown_spot", C.c_int32)]
 
 
@@ -54,6 +54,7 @@ class Wio:
         d.wio_init.argtypes = [C.c_void_p, C.c_float, C.c_float, C.c_uint16, C.c_float, C.c_float]
         for f in ("host_time", "host_lcd_busy", "host_sd_busy"):
             getattr(d, f).restype = C.c_double
+        d.wio_expose.argtypes = [C.c_uint32]
         d.wio_look.argtypes = [C.c_int] + [C.c_float] * 3 + [C.c_uint16]
         d.wio_stats.restype = C.POINTER(Stats)
         d.host_fb.restype = C.POINTER(C.c_uint16)
@@ -68,14 +69,15 @@ class Wio:
     def t(self):
         return self.d.host_time() - self.t0
 
-    def look(self, x, y, yaw, spot=None, z=None):
+    def look(self, x, y, yaw, spot=None, z=None, expo=256):
         """The picture from world place x, y. spot: which panorama; default the nearest.
-        z: eye height; default that spot's."""
+        z: eye height; default that spot's. expo: how bright, 256 = as baked."""
+        self.d.wio_expose(int(expo))
         J = self.J
         x, y = x - J["x0"], y - J["y0"]
         if spot is None:
             n = int(np.frombuffer(self.flash, "<u2", 1, 8)[0])
-            g = np.frombuffer(self.flash, "<u2", J["nx"] * J["ny"], 524 + n * 26).reshape(J["ny"], J["nx"])
+            g = np.frombuffer(self.flash, "<u2", J["nx"] * J["ny"], 1040 + n * 26).reshape(J["ny"], J["nx"])
             spot = int(g[int(y / J["spacing"] + 0.5), int(x / J["spacing"] + 0.5)])
         assert self.d.wio_look(spot, x, y, J["spots"][spot][2] if z is None else z, int(yaw)) == 0 and self.d.host_bad() == 0
         return self.rgb()

@@ -149,6 +149,20 @@ the pictures, so the player is unchanged.
 - Lamps are always on. The map's floor lamps (things, not surfaces) give no light yet. The whole
   route needs a light map for each of its eight sun positions, so `--level` refuses `--bounce`.
 
+### Eyes that adjust
+
+`wio_pack.py ... --eyes 90,55,48` makes the player brighten dark views and darken bright ones, as
+eyes do: slowly into the dark (about 1.4 s), faster into the light (0.4 s), and only part of the
+way, so dark places stay darker. It samples a few hundred of the view's pixels, then rebuilds the
+256-colour palette when the brightness has moved by a 64th or more. Without `--eyes` nothing changes.
+
+- Start room to the lamps and back: 0.77 times as bright as baked at the windows, up to 1.83
+  times in the dark.
+- No cost that shows: 35.7 and 35.9 pictures a second, one with it and one without (merged simulation,
+  room12 tour, display at 50 MHz).
+- The index is now format WIO5: 8 bits a colour, rounded to the screen's 5-6-5 after the
+  brightness is set. Rooms packed before must be packed again.
+
 ### Everything at once
 
 `device/full_sim.py` joins this cycle count to the pretend screen and card of `device/`: the

@@ -95,7 +95,7 @@ def main():
         same = []
         for f in fr:
             if f["kept"]:
-                w.look(J["x0"] + f["x"] / 65536, J["y0"] + f["y"] / 65536, f["shown_yaw"], f["spot"], f["z"] / 65536)
+                w.look(J["x0"] + f["x"] / 65536, J["y0"] + f["y"] / 65536, f["shown_yaw"], f["spot"], f["z"] / 65536, f["expo"])
                 same.append(np.mean(w.fb == f["screen"]))
         print("%s on the pretend Wio: %d pictures in %.1f s, %d compared with the PC's, %.4f%% of pixels equal in the worst; "
               "%d tiles from the card, %d errors, %d blocks bent and %d read again, stack %d bytes, picture after %.0f ms"

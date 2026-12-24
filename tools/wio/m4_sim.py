@@ -56,6 +56,7 @@ def read(out):
     while b[i] != 0xFFFFFFFF:
         r = dict(zip("us took frame drew x y z yaw shown_yaw spot kept spots tiles errors buttons".split(), map(int, b[i:i + 15])))
         i += 15
+        r["expo"], r["spot"] = r["spot"] >> 16, r["spot"] & 0xFFFF
         for k in "xy":                  # a little below 0 is on the grid too
             r[k] -= (r[k] >> 31) << 32
         if r["kept"]:
@@ -112,7 +113,7 @@ def report(room, name, out, check):
         w = sim.Wio(room)               # the same C, built for this PC (and checked there against the bake)
         kept, same = [f for f in fr if f["kept"]], []
         for f in kept:
-            w.look(J["x0"] + f["x"] / 65536, J["y0"] + f["y"] / 65536, f["shown_yaw"], f["spot"], f["z"] / 65536)
+            w.look(J["x0"] + f["x"] / 65536, J["y0"] + f["y"] / 65536, f["shown_yaw"], f["spot"], f["z"] / 65536, f["expo"])
             same.append(np.mean(w.fb == f["screen"]))
         print("ARM pictures against the PC build's: %d checked, %.4f%% of pixels equal on average, %.4f%% in the worst"
               % (len(kept), 100 * np.mean(same), 100 * min(same)))

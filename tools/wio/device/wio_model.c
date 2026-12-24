@@ -535,7 +535,7 @@ static void watch(void)
         frames = s->frames;
         waiting = 1;
         uint32_t now_r[15] = { ms * 1000, 0, frames, 1, (uint32_t)s->x, (uint32_t)s->y, (uint32_t)s->z, s->yaw, s->shown_yaw,
-            (uint32_t)s->shown_spot, road_n || frames % 3 == 0, s->new_spots, s->tiles, s->errors, b };
+            (uint32_t)s->shown_spot | s->expo << 16, road_n || frames % 3 == 0, s->new_spots, s->tiles, s->errors, b };
         memcpy(r, now_r, sizeof r);
     }
     if (waiting && idle) {

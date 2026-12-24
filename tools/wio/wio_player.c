@@ -50,6 +50,7 @@ static struct {
     uint32_t last_us;
     int32_t shown_x, shown_y, shown_z;  /* where the picture was drawn for */
     int which, dirty, turning, flat;
+    float seen, eye;                    /* the view's mean level, 0 to 255; how much the eye has opened up */
     wio_stats_t st;
 } g;
 
@@ -373,6 +374,49 @@ static void draw_column(uint16_t *d, float at, float cosa, float ahead, float ri
     } while (++i < end);
 }
 
+/* The palette for a brightness. Black and white stay, what is between moves up or
+ * down: v -> v e / (1 + v (e - 1)). Whole numbers, so PC and chip agree. */
+static void expose(uint32_t e)
+{
+    uint8_t t[256];
+    g.st.expo = e;
+    for (uint32_t v = 0; v < 256; v++) t[v] = (uint8_t)(v * e * 255 / (255 * 256 + v * e - v * 256));
+    for (int i = 0; i < 256; i++) {
+        const uint8_t *p = g.ix->pal[i];
+        uint32_t c = (t[p[0]] * 31u + 127) / 255 << 11 | (t[p[1]] * 63u + 127) / 255 << 5 | (t[p[2]] * 31u + 127) / 255;
+        g.pal[i] = (uint16_t)(c >> 8 | c << 8);
+    }
+    hal_charge(12000);
+}
+
+/* How bright is the view, as baked? A few hundred of its pixels tell. */
+static void look_around(int count)
+{
+    uint32_t sum = 0, n = 0;
+    for (int q = 4; q < count; q += 8)
+        for (int y = 12; y < LCD_H; y += 24, n++) {
+            const uint8_t *p = g.ix->pal[g.col[q][y]];
+            sum += p[0] * 5u + p[1] * 9u + p[2] * 2u;
+        }
+    g.seen = (float)sum / (float)(n * 16);
+}
+
+/* The eye opens up in the dark slowly, and closes in the light fast; never all
+ * the way, so dark places stay darker than light ones. */
+#define EYE_OPEN 0.7f                   /* a second */
+#define EYE_CLOSE 2.5f
+static void adjust(float dt)
+{
+    if (!g.ix->eye_strength || g.seen <= 0) return;
+    float want = powf(g.ix->eye_key / g.seen, g.ix->eye_strength * (1.0f / 100)), most = g.ix->eye_most * (1.0f / 16);
+    want = clampf(want, 0.6f, most);
+    float k = dt * (want > g.eye ? EYE_OPEN : EYE_CLOSE);
+    if (g.eye == 0) g.eye = want;       /* the first picture: used to it already */
+    else g.eye += (want - g.eye) * (k < 1 ? k : 1);
+    int e = (int)(g.eye * 256.0f + 0.5f), was = (int)g.st.expo;
+    if ((e - was) * 64 > was || (was - e) * 64 > was) { expose((uint32_t)e); g.dirty = 1; }
+}
+
 static void draw(void)
 {
     int spot = g.st.shown_spot, n, a = view_range(g.st.shown_yaw, &n);
@@ -380,6 +424,8 @@ static void draw(void)
         const uint8_t *t = g.slot[find(KEY(spot, (a + i) & (TILE_N - 1)))];
         for (int k = 0; k < TILE_W; k++) g.col[i * TILE_W + k] = t + k * LCD_H;
     }
+    look_around(n * TILE_W);
+    if (g.eye == 0) adjust(0);
     /* the player's place relative to the spot: ahead and to the right */
     float th = g.st.shown_yaw * (6.2831853f / 65536.0f), c = cosf(th), s = sinf(th);
     float dx = g.st.x * (1.0f / 65536) - (float)(g.cell[spot * 3] * g.ix->spacing);
@@ -489,7 +535,7 @@ int wio_init(const void *flash, float x, float y, uint16_t yaw, float walk, floa
     memset(&g, 0, sizeof g);
     g.ix = flash;
     if (g.ix->magic != WIO_MAGIC) return -1;
-    memcpy(g.pal, g.ix->pal, sizeof g.pal);
+    expose(256);
     g.sector = (const uint32_t *)(g.ix + 1);
     g.len = (const uint8_t *)(g.sector + g.ix->spots);
     g.cell = (const uint16_t *)(g.len + (uint32_t)g.ix->spots * (TILE_N / 2));
@@ -549,6 +595,7 @@ void wio_frame(void)
     if (g.load_spot == g.st.shown_spot || complete(g.load_spot, g.load_yaw)) g.load_spot = spot_ahead();
     g.load_yaw = (uint16_t)(int32_t)(g.yawf + g.turning * g.turn * g.lead);
 
+    adjust(dt);
     g.drew = g.dirty;
     if (g.dirty) { draw(); g.shown_x = g.st.x; g.shown_y = g.st.y; g.shown_z = g.st.z; g.dirty = 0; }
     else { hal_charge(12000); pump(); } /* nothing new: 0.1 ms, keep loading */
@@ -575,4 +622,5 @@ int wio_look(int spot, float x, float y, float z, uint16_t yaw)
     return 0;
 }
 void wio_warp(int on) { g.flat = !on; }
+void wio_expose(uint32_t expo) { g.eye = expo * (1.0f / 256); if (expo != g.st.expo) expose(expo); }
 #endif

@@ -130,7 +130,7 @@ int main(void)
         int drew = s->frames != frames;
         frames = s->frames;
         uint32_t r[15] = { (uint32_t)((t - t0) / 120), (uint32_t)((t - last) / 120), frames, (uint32_t)drew,
-            (uint32_t)s->x, (uint32_t)s->y, (uint32_t)s->z, s->yaw, s->shown_yaw, (uint32_t)s->shown_spot,
+            (uint32_t)s->x, (uint32_t)s->y, (uint32_t)s->z, s->yaw, s->shown_yaw, (uint32_t)s->shown_spot | s->expo << 16,
             drew && frames % every == 0, s->new_spots, s->tiles, s->errors, hal_buttons() };
         if (drew) {
             put(o, r, sizeof r);

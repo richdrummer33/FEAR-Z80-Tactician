@@ -2,6 +2,7 @@
 
     python wio_pack.py ROOM_DIR [--every N] [--out DIR]     (what wio_bake.py wrote)
 
+--eyes 80,50,48 lets the picture adjust to the light, as eyes do.
 --every 2 keeps every second spot each way: a quarter of the card space.
 sd.bin     every panorama as 32 LZ4 tiles, each starting on a 512-byte sector:
            pixels, then the surfaces its columns cross (wio_runs_t in wio_player.h)
@@ -99,6 +100,8 @@ def main():
     ap.add_argument("room")
     ap.add_argument("--every", type=int, default=1)
     ap.add_argument("--out")
+    ap.add_argument("--eyes", help="KEY,STRENGTH,MOST: brighten or darken each view towards the level KEY (0-255)\n"
+                    "by STRENGTH percent (of the ratio, as a power), at most MOST sixteenths")
     o = ap.parse_args()
     D, out = o.room, o.out or o.room
     os.makedirs(out, exist_ok=True)
@@ -111,11 +114,11 @@ def main():
     s = np.concatenate([P[k].reshape(-1, 3)[rng.integers(0, W * H, 1500)] for k in range(0, n, max(1, n // 200))])
     cv2.setRNGSeed(1)
     _, _, pal = cv2.kmeans(s.astype(np.float32), 256, None, (3, 20, 1), 1, cv2.KMEANS_PP_CENTERS)
-    # the LCD shows 5-6-5 bits: round first, so colours are matched to what is really shown
-    q = np.array([31, 63, 31])
-    c565 = np.unique(np.round(pal / 255 * q).astype(int), axis=0)
-    c565 = c565[np.argsort(c565 / q @ [0.3, 0.6, 0.1])]
-    rgb = c565 / q * 255
+    # the LCD shows 5-6-5 bits: round first, so colours are matched to what is really shown.
+    # With --eyes the player rounds, after it has set the brightness
+    q = np.array([255, 255, 255]) if o.eyes else np.array([31, 63, 31])
+    rgb = np.unique(np.round(pal / 255 * q).astype(int), axis=0) / q * 255
+    rgb = rgb[np.argsort(rgb @ [0.3, 0.6, 0.1])]
     g = (np.arange(64) * 4 + 1.5).astype(np.float32)
     cube = np.stack(np.meshgrid(g, g, g, indexing="ij"), -1).reshape(-1, 3)
     from scipy.spatial import cKDTree
@@ -142,18 +145,18 @@ def main():
                 sizes[k, i] = len(b)
                 f.write(b + bytes(-len(b) % 512))
                 pos += (len(b) + 511) // 512
-    v = (c565[:, 0] << 11) | (c565[:, 1] << 5) | c565[:, 2]
-    pal16 = np.zeros(256, np.uint16)
-    pal16[:len(v)] = v
+    v = np.zeros((256, 4), np.uint8)
+    v[:len(rgb), :3] = np.round(rgb)
+    eyes = [int(a) for a in o.eyes.split(",")] + [0] if o.eyes else [0] * 4
     length = ((sizes + 511) // 512).astype(np.uint8)   # sectors a tile, 1 to 14
     head = np.array([J["nx"], J["ny"], n, int(J["spacing"])], np.uint16)
-    flash = b"WIO4" + head.tobytes() + pal16.byteswap().tobytes() + sector.tobytes() + (length[:, ::2] | length[:, 1::2] << 4).tobytes() \
+    flash = b"WIO5" + head.tobytes() + bytes(eyes) + v.tobytes() + sector.tobytes() + (length[:, ::2] | length[:, 1::2] << 4).tobytes() \
         + np.column_stack([cell[keep], np.round([J["spots"][k][2] for k in keep])]).astype("<u2").tobytes() + grid.tobytes()
     open(os.path.join(out, "flash.bin"), "wb").write(flash)
     if out != D:
         json.dump(dict(J, room=os.path.abspath(D), spots=[J["spots"][k] for k in keep]), open(os.path.join(out, "spots.json"), "w"))
     r = {"spots": n, "farthest from a spot": round(float(reach), 1), "surfaces_per_column": round(float(np.mean(count)) / T, 2),
-         "surfaces_per_tile_max": max(count), "colours": len(v), "psnr_db": round(10 * np.log10(255 ** 2 / err), 1),
+         "surfaces_per_tile_max": max(count), "colours": len(rgb), "psnr_db": round(10 * np.log10(255 ** 2 / err), 1),
          "sd_mb": round(pos * 512 / 1e6, 1), "flash_kb": round(len(flash) / 1024, 1),
          "tile_bytes_mean": round(float(sizes.mean())), "tile_bytes_max": int(sizes.max()),
          "kb_per_spot": round(pos * 512 / n / 1000, 1), "seconds": round(time.time() - t0, 1)}

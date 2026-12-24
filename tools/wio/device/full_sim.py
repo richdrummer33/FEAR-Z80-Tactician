@@ -54,7 +54,7 @@ def check(room, name, fr, e, every):
     w = sim.Wio(room)
     J, same = w.J, []
     for f in [f for f in fr if f["kept"]][::every]:
-        w.look(J["x0"] + f["x"] / 65536, J["y0"] + f["y"] / 65536, f["shown_yaw"], f["spot"], f["z"] / 65536)
+        w.look(J["x0"] + f["x"] / 65536, J["y0"] + f["y"] / 65536, f["shown_yaw"], f["spot"], f["z"] / 65536, f["expo"])
         same.append(np.mean(w.fb == f["screen"]))
     assert min(same) > 0.99 and fr[-1]["errors"] == 0 and e["undecoded"] == 0 and e["sd_us"] == 0, (name, min(same), fr[-1]["errors"], e)
     return same
