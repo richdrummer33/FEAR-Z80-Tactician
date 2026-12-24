@@ -11,12 +11,12 @@
 #include <math.h>
 #include <string.h>
 
-/* Modelled Cortex-M4 cycles, from the ARM code clang makes of these loops
- * (see README.md). Only the simulation uses them. */
-#define CYC_PIXEL 10
+/* Cortex-M4 cycles, fitted to m4_sim.py's count of this file's ARM code (slow
+ * case for every instruction). Only the PC simulation uses them. */
+#define CYC_PIXEL 13
 #define CYC_COLUMN 40
-#define CYC_LZ_OUT 4                    /* per byte written */
-#define CYC_LZ_SEQ 45                   /* per literal-run + match pair */
+#define CYC_LZ_OUT 8                    /* per byte written */
+#define CYC_LZ_SEQ 68                   /* per literal-run + match pair */
 
 #define NONE 0xFFFFFFFFu
 #define KEY(spot, tile) (((uint32_t)(spot) << 5) | (uint32_t)(tile))

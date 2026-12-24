@@ -13,6 +13,7 @@ hardware. **No real Wio was involved.**
 | `wio_hal.h` | The six functions it needs from hardware |
 | `host_hal.c` | Those functions on a simulated clock: LCD wire, card, CPU |
 | `wio_sim.py` | `test`, `record` (mp4 beside the Game Gear bake), `play` (a window) |
+| `m4_sim.py`, `qemu/` | The same player as real ARM code on an emulated Cortex-M4, cycles counted |
 | `armcheck.sh` | Compiles the player for Cortex-M4F with clang in WSL: size and assembly |
 
 ## Run
@@ -22,6 +23,13 @@ hardware. **No real Wio was involved.**
 python tools\wio\wio_pack.py build\wio\room
 python tools\wio\wio_sim.py test build\wio\room
 tools\wio\play.bat
+```
+
+On the emulated Cortex-M4 (WSL; the first line once, no admin rights):
+
+```
+wsl bash tools/wio/qemu/setup.sh
+python tools\wio\m4_sim.py build\wio\room
 ```
 
 The bake output comes from the Doom WAD: keep it in `build/`, never commit it.
@@ -49,11 +57,36 @@ The bake output comes from the Doom WAD: keep it in `build/`, never commit it.
   PyPortal, a SAMD51 board with SPI at 24 MHz. The 1 ms is a guess, near the
   0.78 ms (some cards 1 ms) Alkgrove timed for one block on a SAMD51. Seeed's SD
   library defaults to 4 MHz, 0.5 MB/s at best: raise it.
-- CPU: 10 cycles a pixel, 4 a byte plus 45 a sequence for LZ4. Estimated by
-  reading clang's Cortex-M4 output, not timed. Internal flash needs 5 wait states
-  at 120 MHz (tables 54-38/39); the 4 KB cache has to hide them in the hot loops.
+- CPU: counted, see below. The PC simulation uses constants fitted to that count.
 - Look-ahead: only turning has it (`read_ahead`). It cut the tour's waits from
   244 to 72 ms. A trial that also loaded the next spot along the walking
   direction moved the picture's mean position error from 3.1 to 2.7 units; not kept.
 - Not modelled: interrupts, DMA and CPU competing for RAM, flash wait states,
   sound, monsters.
+
+## On an emulated Cortex-M4
+
+`m4_sim.py` compiles `wio_player.c` with Arm's gcc and runs it on QEMU's
+`mps2-an386`, a generic Cortex-M4F board, linked into the Wio's 512 KiB of flash
+and 192 KiB of RAM. The idea, the cycle table (`m4_timing.c`) and the QEMU recipe
+are [cyclebench-m4](https://github.com/oreparaz/cyclebench-m4)'s. Our plugin adds a
+clock the program can read, so the player lives on its own counted time while the
+pretend LCD and card (`qemu/m4_board.c`, not counted) run beside it.
+
+| Counted on the 10 s tour | Slowest-case cycles | My earlier estimate |
+|---|---|---|
+| One pixel | 13.0 (7.0 instructions) | 10 |
+| Drawing a picture | 8.8 ms | 6.5 ms |
+| Unpacking a slice | 0.95 ms | 0.55 ms |
+| Pictures a second, LCD at 50 MHz | 40.2 | 40.7 |
+
+- 29 pictures compared with the card image: every pixel equal.
+- On cyclebench-m4's own SHA-256 benchmark, our plugin and theirs agree: 9,504,370
+  and 9,504,365 cycles.
+- Every load and store costs two cycles and every taken branch three extra, so the
+  real core should need fewer.
+- The player's code fits the SAMD51's 4 KiB cache: about 280 misses in the whole run,
+  at an assumed 10 cycles each.
+- Not counted: DMA slowing the CPU's RAM accesses, reads of the index in external
+  flash, interrupts. The real drivers are not written; each start is charged 300
+  cycles and each poll 10, both guesses.
